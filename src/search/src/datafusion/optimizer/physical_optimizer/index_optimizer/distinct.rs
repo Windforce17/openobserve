@@ -23,15 +23,16 @@ use datafusion::{
     },
     physical_expr::{ScalarFunctionExpr, split_conjunction},
     physical_plan::{
-        ExecutionPlan, PhysicalExpr, aggregates::AggregateExec, filter::FilterExec,
-        projection::ProjectionExec, sorts::sort_preserving_merge::SortPreservingMergeExec,
+        ExecutionPlan, PhysicalExpr, aggregates::AggregateExec, expressions::Column,
+        filter::FilterExec, projection::ProjectionExec,
+        sorts::sort_preserving_merge::SortPreservingMergeExec,
     },
 };
 use hashbrown::HashSet;
 
 use crate::datafusion::optimizer::physical_optimizer::{
-    index_optimizer::utils::is_complex_plan,
-    utils::{get_column_name, is_column, is_only_timestamp_filter},
+    index_optimizer::utils::{is_complex_plan, raw_string_group_column},
+    utils::{get_column_name, is_only_timestamp_filter},
 };
 
 #[rustfmt::skip]
@@ -50,8 +51,19 @@ use crate::datafusion::optimizer::physical_optimizer::{
 ///                 FilterExec: _timestamp@0 >= 17296550822151 AND _timestamp@0 < 172965508891538700, projection=[kubernetes_namespace_name@1]
 ///                   CooperativeExec
 ///                     NewEmptyExec: name="default", projection=["_timestamp", "kubernetes_namespace_name"]
-pub fn is_simple_distinct(plan: Arc<dyn ExecutionPlan>, index_fields: HashSet<String>) -> Option<IndexOptimizeMode> {
-    let mut visitor = SimpleDistinctVisitor::new(index_fields);
+///
+/// Field eligibility: the group field must be in `index_fields` (the stream's
+/// column-store fields, servable per file from the docs columns under any
+/// condition), or in `unfiltered_index_fields` (term-indexed string fields,
+/// served from the term dictionary — whole-field values when unfiltered,
+/// per-value postings∩bitmap when the str_match filter applies; per-file
+/// ineligibility falls back to the scan at execution).
+pub fn is_simple_distinct(
+    plan: Arc<dyn ExecutionPlan>,
+    index_fields: HashSet<String>,
+    unfiltered_index_fields: HashSet<String>,
+) -> Option<IndexOptimizeMode> {
+    let mut visitor = SimpleDistinctVisitor::new(index_fields, unfiltered_index_fields);
     let _ = plan.visit(&mut visitor);
     if let Some((field, fetch, ascend)) = visitor.simple_distinct {
             Some(IndexOptimizeMode::SimpleDistinct(
@@ -67,13 +79,15 @@ pub fn is_simple_distinct(plan: Arc<dyn ExecutionPlan>, index_fields: HashSet<St
 struct SimpleDistinctVisitor {
     pub simple_distinct: Option<(String, usize, bool)>,
     pub index_fields: HashSet<String>,
+    unfiltered_index_fields: HashSet<String>,
 }
 
 impl SimpleDistinctVisitor {
-    pub fn new(index_fields: HashSet<String>) -> Self {
+    pub fn new(index_fields: HashSet<String>, unfiltered_index_fields: HashSet<String>) -> Self {
         Self {
             simple_distinct: None,
             index_fields,
+            unfiltered_index_fields,
         }
     }
 }
@@ -86,8 +100,8 @@ impl<'n> TreeNodeVisitor<'n> for SimpleDistinctVisitor {
             if let Some(fetch) = sort_merge.fetch()
                 && fetch > 0
                 && sort_merge.expr().len() == 1
-                && sort_merge.expr().iter().collect::<Vec<_>>().len() == 1
-                && is_column(&sort_merge.expr().first().expr)
+                && let Some(column) = sort_merge.expr().first().expr.downcast_ref::<Column>()
+                && column.index() == 0
             {
                 self.simple_distinct = Some((
                     "".to_string(), // Will be set when we find the group by field
@@ -106,8 +120,10 @@ impl<'n> TreeNodeVisitor<'n> for SimpleDistinctVisitor {
                 && aggregate.aggr_expr().is_empty()
                 && let Some((group_expr, _)) = aggregate.group_expr().expr().first()
             {
-                let column_name = get_column_name(group_expr);
-                if is_column(group_expr) && self.index_fields.contains(column_name) {
+                if let Some(column_name) = raw_string_group_column(group_expr, aggregate.input())
+                    && (self.index_fields.contains(column_name)
+                        || self.unfiltered_index_fields.contains(column_name))
+                {
                     // Update the simple_distinct with the correct field name
                     if let Some(simple_distinct) = &mut self.simple_distinct {
                         self.simple_distinct = Some((
@@ -125,7 +141,9 @@ impl<'n> TreeNodeVisitor<'n> for SimpleDistinctVisitor {
         } else if let Some(projection) = node.downcast_ref::<ProjectionExec>() {
             // Check ProjectionExec for the structure: [index_field]
             let exprs = projection.expr();
-            if exprs.len() == 1 {
+            if exprs.len() == 1
+                && raw_string_group_column(&exprs[0].expr, projection.input()).is_some()
+            {
                 // First expression should be the index field
                 // We'll validate this in the AggregateExec
                 return Ok(TreeNodeRecursion::Continue);
@@ -139,11 +157,25 @@ impl<'n> TreeNodeVisitor<'n> for SimpleDistinctVisitor {
             if exprs.len() == 2 && is_only_timestamp_filter(&exprs) {
                 return Ok(TreeNodeRecursion::Continue);
             }
+            // DF55+ evaluates cheap timestamp comparisons before scalar UDFs.
+            // Conjunct order is not semantic: still require exactly one eligible
+            // str_match and the same two timestamp bounds, in any order.
             if exprs.len() == 3
-                && is_only_timestamp_filter(&exprs[1..])
-                && let Some(column_name) = is_simple_str_match(exprs[0])
+                && let Some((position, column_name)) = exprs
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, expr)| is_simple_str_match(expr).map(|name| (i, name)))
                 && self.index_fields.contains(&column_name)
+                && is_only_timestamp_filter(
+                    &exprs
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, expr)| (i != position).then_some(*expr))
+                        .collect::<Vec<_>>(),
+                )
             {
+                // a real condition: dictionary-only group fields serve via
+                // the filtered postings∩bitmap path at execution
                 return Ok(TreeNodeRecursion::Continue);
             }
             // If projection doesn't have exactly 2 expressions, stop visiting
@@ -247,14 +279,101 @@ mod tests {
             let physical_plan = ctx.state().create_physical_plan(&plan).await.unwrap();
 
             let index_fields = HashSet::from(["name".to_string(), "id".to_string()]);
-            assert_eq!(expected, is_simple_distinct(physical_plan, index_fields));
+            assert_eq!(
+                expected,
+                is_simple_distinct(physical_plan, index_fields, HashSet::new())
+            );
+        }
+    }
+
+    /// Pilot fix B: term-indexed (non-column-store) fields are eligible only
+    /// when the query's sole filter is the `_timestamp` range.
+    #[tokio::test]
+    async fn test_is_simple_distinct_unfiltered_term_field() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("_timestamp", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, false),
+            Field::new("status", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(StringArray::from(vec!["openobserve"])),
+                Arc::new(StringArray::from(vec!["success"])),
+            ],
+        )
+        .unwrap();
+        let ctx = SessionContext::new();
+        let provider = MemTable::try_new(schema, vec![vec![batch.clone()], vec![batch]]).unwrap();
+        ctx.register_table("t", Arc::new(provider)).unwrap();
+        ctx.register_udf(str_match_udf::STR_MATCH_UDF.clone());
+
+        // `status` is column-store, `name` only term-indexed
+        let cases = vec![
+            // no filter at all: the term field is eligible
+            (
+                "select distinct name from t order by name limit 10",
+                Some(IndexOptimizeMode::SimpleDistinct(
+                    "name".to_string(),
+                    10,
+                    true,
+                )),
+            ),
+            // a bare `_timestamp` range still counts as unfiltered
+            (
+                "select name from t where _timestamp >= 1 and _timestamp < 100 group by name order by name asc limit 10",
+                Some(IndexOptimizeMode::SimpleDistinct(
+                    "name".to_string(),
+                    10,
+                    true,
+                )),
+            ),
+            // a str_match on a NON-column-store column still rejects (the
+            // filter-column gate, unrelated to group-field eligibility)
+            (
+                "select name from t where str_match(name, 'a') and _timestamp >= 1 and _timestamp < 100 group by name order by name asc limit 10",
+                None,
+            ),
+            // a column-store-filtered query grouping a term-only field is
+            // eligible: execution serves it via postings∩bitmap
+            (
+                "select name from t where str_match(status, 'a') and _timestamp >= 1 and _timestamp < 100 group by name order by name asc limit 10",
+                Some(IndexOptimizeMode::SimpleDistinct(
+                    "name".to_string(),
+                    10,
+                    true,
+                )),
+            ),
+            // a column-store group field under a condition (existing behavior)
+            (
+                "select status from t where str_match(status, 'a') and _timestamp >= 1 and _timestamp < 100 group by status order by status asc limit 10",
+                Some(IndexOptimizeMode::SimpleDistinct(
+                    "status".to_string(),
+                    10,
+                    true,
+                )),
+            ),
+        ];
+
+        for (sql, expected) in cases {
+            let plan = ctx.state().create_logical_plan(sql).await.unwrap();
+            let physical_plan = ctx.state().create_physical_plan(&plan).await.unwrap();
+
+            let index_fields = HashSet::from(["status".to_string()]);
+            let unfiltered_index_fields = HashSet::from(["name".to_string()]);
+            assert_eq!(
+                expected,
+                is_simple_distinct(physical_plan, index_fields, unfiltered_index_fields),
+                "Failed for SQL: {sql}"
+            );
         }
     }
 
     #[test]
     fn test_simple_distinct_visitor_initial_state() {
         let fields = HashSet::from(["col".to_string()]);
-        let visitor = SimpleDistinctVisitor::new(fields.clone());
+        let visitor = SimpleDistinctVisitor::new(fields.clone(), HashSet::new());
         assert!(visitor.simple_distinct.is_none());
         assert_eq!(visitor.index_fields, fields);
     }
@@ -262,7 +381,7 @@ mod tests {
     #[test]
     fn test_simple_distinct_visitor_empty_fields() {
         let fields: HashSet<String> = HashSet::new();
-        let visitor = SimpleDistinctVisitor::new(fields);
+        let visitor = SimpleDistinctVisitor::new(fields, HashSet::new());
         assert!(visitor.simple_distinct.is_none());
         assert!(visitor.index_fields.is_empty());
     }
@@ -278,6 +397,6 @@ mod tests {
         let plan: Arc<dyn datafusion::physical_plan::ExecutionPlan> =
             Arc::new(EmptyExec::new(schema));
         let index_fields = HashSet::from(["a".to_string()]);
-        assert!(is_simple_distinct(plan, index_fields).is_none());
+        assert!(is_simple_distinct(plan, index_fields, HashSet::new()).is_none());
     }
 }

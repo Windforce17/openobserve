@@ -15,9 +15,11 @@
 
 use std::{collections::HashMap, sync::LazyLock as Lazy};
 
+pub mod file_list;
+
 use prometheus::{
-    CounterVec, Encoder, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Opts,
-    Registry, TextEncoder,
+    CounterVec, Encoder, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge,
+    IntGaugeVec, Opts, Registry, TextEncoder,
 };
 
 pub const NAMESPACE: &str = "zo";
@@ -104,6 +106,41 @@ pub static GRPC_RESPONSE_TIME: Lazy<HistogramVec> = Lazy::new(|| {
     .expect("Metric created")
 });
 
+// Flight transport stats
+pub static FLIGHT_ENCODE_RESERVED_BYTES: Lazy<IntGauge> = Lazy::new(|| {
+    IntGauge::with_opts(
+        Opts::new(
+            "flight_encode_reserved_bytes",
+            "Flight IPC byte permits held by encoders and queued or active groups",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+    )
+    .expect("Metric created")
+});
+pub static FLIGHT_ENCODED_BYTES: Lazy<IntGauge> = Lazy::new(|| {
+    IntGauge::with_opts(
+        Opts::new(
+            "flight_encoded_bytes",
+            "Retained Arrow Flight IPC payload bytes, including queued and active groups",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+    )
+    .expect("Metric created")
+});
+pub static FLIGHT_ENCODED_PEAK_BYTES: Lazy<IntGauge> = Lazy::new(|| {
+    IntGauge::with_opts(
+        Opts::new(
+            "flight_encoded_peak_bytes",
+            "Process high-water mark of retained Arrow Flight IPC payload bytes",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+    )
+    .expect("Metric created")
+});
+
 // ingester stats
 pub static INGEST_RECORDS: Lazy<IntCounterVec> = Lazy::new(|| {
     IntCounterVec::new(
@@ -135,6 +172,20 @@ pub static INGEST_ERRORS: Lazy<IntCounterVec> = Lazy::new(|| {
         .namespace(NAMESPACE)
         .const_labels(create_const_labels()),
         &["organization", "stream_type", "stream", "error_type"],
+    )
+    .expect("Metric created")
+});
+/// Bounded-cardinality visibility for pinned-schema scalar normalization.
+/// Field and stream names are deliberately excluded.
+pub static INGEST_SCHEMA_CASTS: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "ingest_schema_casts_total",
+            "Scalar values converted or nulled by first-seen canonical schema ingestion",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["stream_type", "source_type", "target_type", "outcome"],
     )
     .expect("Metric created")
 });
@@ -220,6 +271,32 @@ pub static INGEST_MEMTABLE_FILES: Lazy<IntGaugeVec> = Lazy::new(|| {
         .namespace(NAMESPACE)
         .const_labels(create_const_labels()),
         &[],
+    )
+    .expect("Metric created")
+});
+
+pub static INGEST_ADMISSION_RESERVED_BYTES: Lazy<IntGaugeVec> = Lazy::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "ingest_admission_reserved_bytes",
+            "Projected in-flight ingest request bytes reserved against the memory envelope."
+                .to_owned(),
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &[],
+    )
+    .expect("Metric created")
+});
+pub static INGEST_ADMISSION_REJECTED_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "ingest_admission_rejected_total",
+            "Ingest requests rejected for size or memory backpressure, by reason (oversize/memory/resource).".to_owned(),
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["reason"],
     )
     .expect("Metric created")
 });
@@ -397,6 +474,281 @@ pub static QUERY_DISK_CACHE_FILES: Lazy<IntGaugeVec> = Lazy::new(|| {
     .expect("Metric created")
 });
 
+pub static DISK_CACHE_SEGMENT_USED_BYTES: Lazy<IntGauge> = Lazy::new(|| {
+    IntGauge::with_opts(
+        Opts::new(
+            "disk_cache_segment_used_bytes",
+            "Indexed WAL segment bytes in the whole-file result pool",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+    )
+    .expect("Metric created")
+});
+
+pub static DISK_CACHE_SEGMENT_FILES: Lazy<IntGauge> = Lazy::new(|| {
+    IntGauge::with_opts(
+        Opts::new(
+            "disk_cache_segment_files",
+            "Indexed WAL segment files in the whole-file result pool",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+    )
+    .expect("Metric created")
+});
+
+pub static DISK_CACHE_WRITTEN_BYTES_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "disk_cache_written_bytes_total",
+            "Bytes newly published to the whole-file cache, excluding startup adoption",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["cache_type"],
+    )
+    .expect("Metric created")
+});
+
+pub static DISK_CACHE_READS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "disk_cache_reads_total",
+            "Completed whole-file cache read API calls by outcome, including size lookups",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["cache_type", "outcome"],
+    )
+    .expect("Metric created")
+});
+
+pub static DISK_CACHE_SEGMENT_STARTUP_RECENT_FILES_TOTAL: Lazy<IntCounter> = Lazy::new(|| {
+    IntCounter::with_opts(
+        Opts::new(
+            "disk_cache_segment_startup_recent_files_total",
+            "WAL segment files deleted by the startup recent-file rule",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+    )
+    .expect("Metric created")
+});
+
+pub static DISK_CACHE_SEGMENT_STARTUP_RECENT_BYTES_TOTAL: Lazy<IntCounter> = Lazy::new(|| {
+    IntCounter::with_opts(
+        Opts::new(
+            "disk_cache_segment_startup_recent_bytes_total",
+            "WAL segment bytes deleted by the startup recent-file rule",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+    )
+    .expect("Metric created")
+});
+
+pub static DISK_CACHE_EVICTED_BYTES_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "disk_cache_evicted_bytes_total",
+            "Exact bytes evicted from the whole-file disk cache",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["cache_type"],
+    )
+    .expect("Metric created")
+});
+
+pub static DISK_CACHE_PENDING_DELETES: Lazy<IntGaugeVec> = Lazy::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "disk_cache_pending_deletes",
+            "Pending whole-file disk cache eviction deletions",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["cache_type"],
+    )
+    .expect("Metric created")
+});
+
+pub static DISK_CACHE_DELETE_ERRORS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "disk_cache_delete_errors_total",
+            "Whole-file disk cache eviction deletion errors",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["cache_type"],
+    )
+    .expect("Metric created")
+});
+
+// querier disk block cache stats (block-granular tier behind the whole-file
+// disk cache; see infra::cache::file_data::block)
+pub static QUERY_DISK_BLOCK_CACHE_EVICTION_BATCHES_TOTAL: Lazy<IntCounter> = Lazy::new(|| {
+    IntCounter::with_opts(
+        Opts::new(
+            "query_disk_block_cache_eviction_batches_total",
+            "Block cache capacity eviction sweeps that acquired the bucket eviction gate",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+    )
+    .expect("Metric created")
+});
+
+pub static QUERY_DISK_BLOCK_CACHE_EVICTION_BYTES_TOTAL: Lazy<IntCounter> = Lazy::new(|| {
+    IntCounter::with_opts(
+        Opts::new(
+            "query_disk_block_cache_eviction_bytes_total",
+            "Sum of present bytes released by block cache capacity eviction sweeps",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+    )
+    .expect("Metric created")
+});
+
+pub static QUERY_DISK_BLOCK_CACHE_BUCKET_USED_BYTES_MIN: Lazy<IntGauge> = Lazy::new(|| {
+    IntGauge::with_opts(
+        Opts::new(
+            "query_disk_block_cache_bucket_used_bytes_min",
+            "Minimum block cache bucket usage, sampled every 15 seconds",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+    )
+    .expect("Metric created")
+});
+
+pub static QUERY_DISK_BLOCK_CACHE_BUCKET_USED_BYTES_MAX: Lazy<IntGauge> = Lazy::new(|| {
+    IntGauge::with_opts(
+        Opts::new(
+            "query_disk_block_cache_bucket_used_bytes_max",
+            "Maximum block cache bucket usage, sampled every 15 seconds",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+    )
+    .expect("Metric created")
+});
+
+pub static QUERY_DISK_BLOCK_CACHE_USED_BYTES: Lazy<IntGaugeVec> = Lazy::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "query_disk_block_cache_used_bytes",
+            "Querier disk block cache used bytes (present blocks).".to_owned() + HELP_SUFFIX,
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["organization", "stream_type"],
+    )
+    .expect("Metric created")
+});
+pub static QUERY_DISK_BLOCK_CACHE_FILES: Lazy<IntGaugeVec> = Lazy::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "query_disk_block_cache_files",
+            "Querier disk block cache entries (objects with at least one block).".to_owned()
+                + HELP_SUFFIX,
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["organization", "stream_type"],
+    )
+    .expect("Metric created")
+});
+/// `outcome`: `hit` = every block present, `partial` = some fetched,
+/// `miss` = all fetched (cold object or cold region).
+pub static QUERY_DISK_BLOCK_CACHE_REQUESTS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "query_disk_block_cache_requests_total",
+            "Range reads served through the disk block cache by outcome",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["outcome"],
+    )
+    .expect("Metric created")
+});
+/// `source`: `block` = logical bytes served from present blocks, `remote` =
+/// bytes fetched from object storage for fills (block-aligned, so >= the
+/// logical miss bytes).
+pub static QUERY_DISK_BLOCK_CACHE_BYTES_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "query_disk_block_cache_bytes_total",
+            "Bytes moved through the disk block cache by source",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["source"],
+    )
+    .expect("Metric created")
+});
+/// Fixed labels: event = hit/fill/evict; age = lt1h/1h_6h/6h_24h/
+/// 1d_3d/3d_7d/gt7d/unknown. No object, organization or stream labels.
+pub static QUERY_DISK_BLOCK_CACHE_AGE_BYTES_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "query_disk_block_cache_age_bytes_total",
+            "Block cache bytes by data age: local logical hits, remote fetches, capacity evictions",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["event", "age"],
+    )
+    .expect("Metric created")
+});
+/// Fetched bytes waiting for the block cache's fill writers (write-behind
+/// queue); bounded by `ZO_DISK_CACHE_BLOCK_FILL_QUEUE_SIZE`.
+pub static QUERY_DISK_BLOCK_CACHE_FILL_QUEUE_BYTES: Lazy<IntGauge> = Lazy::new(|| {
+    IntGauge::with_opts(
+        Opts::new(
+            "query_disk_block_cache_fill_queue_bytes",
+            "Querier disk block cache fetched bytes queued for the fill writers",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+    )
+    .expect("Metric created")
+});
+/// `outcome`: `written` = the fill landed and its blocks are present,
+/// `dropped` = the fill queue was over budget (blocks stay absent),
+/// `failed` = the local write failed (entry dropped), `skipped` = the entry
+/// was evicted before the write.
+pub static QUERY_DISK_BLOCK_CACHE_FILLS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "query_disk_block_cache_fills_total",
+            "Block cache fills (fetched block runs) by outcome",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["outcome"],
+    )
+    .expect("Metric created")
+});
+/// Bytes of the fills counted by [`QUERY_DISK_BLOCK_CACHE_FILLS_TOTAL`],
+/// same `outcome` labels.
+pub static QUERY_DISK_BLOCK_CACHE_FILL_BYTES_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "query_disk_block_cache_fill_bytes_total",
+            "Block cache fill bytes by outcome",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["outcome"],
+    )
+    .expect("Metric created")
+});
+
 // querier disk result cache stats
 pub static QUERY_DISK_RESULT_CACHE_USED_BYTES: Lazy<IntGaugeVec> = Lazy::new(|| {
     IntGaugeVec::new(
@@ -497,6 +849,42 @@ pub static QUERY_PARQUET_METADATA_CACHE_USED_BYTES: Lazy<IntGaugeVec> = Lazy::ne
     )
     .expect("Metric created")
 });
+pub static QUERY_PARQUET_METADATA_CACHE_QUEUE_LENGTH: Lazy<IntGaugeVec> = Lazy::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "query_parquet_metadata_cache_queue_length",
+            "Querier file statistics cache FIFO entries.",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &[],
+    )
+    .expect("Metric created")
+});
+pub static QUERY_RUNTIME_CACHE_USED_BYTES: Lazy<IntGaugeVec> = Lazy::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "query_runtime_cache_used_bytes",
+            "Live opt-in RuntimeEnv cache entry bytes (keys and values).",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["cache_type"],
+    )
+    .expect("Metric created")
+});
+pub static QUERY_RUNTIME_CACHE_REQUESTS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "query_runtime_cache_requests_total",
+            "Opt-in RuntimeEnv cache lookups.",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["cache_type", "result"],
+    )
+    .expect("Metric created")
+});
 pub static QUERY_PARQUET_METADATA_CACHE_HITS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
     IntCounterVec::new(
         Opts::new(
@@ -588,6 +976,138 @@ pub static BLOOM_PRUNE_DURATION: Lazy<HistogramVec> = Lazy::new(|| {
     .expect("Metric created")
 });
 
+// Search-side per-file bloom probes: files no group `.bf` covered yet,
+// tested against the bloom blob in their own sidecar (`bloom_pruner` stage
+// 2). `outcome` ∈ dropped (proven absent), hit (every predicate maybe),
+// no_info (a predicate had no filter in the file), no_blob (sidecar without a
+// bloom blob), no_sidecar (index-off file), failed (open/fetch error, kept),
+// timed_out (stage deadline, kept).
+pub static VIX_FILE_BLOOM_PROBE_FILES_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "vix_file_bloom_probe_files_total",
+            "Files without a group .bf probed against their own sidecar bloom, by outcome",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["outcome"],
+    )
+    .expect("Metric created")
+});
+
+// How those probes got the filter blocks they checked. `source` ∈ memory
+// (a section held in memory, no read), loaded (the section read whole in one
+// range, to be held), blocks (the addressed blocks read: nothing is held,
+// the section is over the per-section limit, or the bound is taken by files
+// probed lately), load_failed (the whole-section read failed, the addressed
+// blocks were read instead).
+pub static VIX_FILE_BLOOM_PROBE_READS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "vix_file_bloom_probe_reads_total",
+            "Per-file bloom section probes, by where the filter blocks came from",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["source"],
+    )
+    .expect("Metric created")
+});
+/// Per-file bloom sections held in memory
+/// (`ZO_VIX_FILE_BLOOM_CACHE_MAX_SIZE`), bytes and sections.
+pub static VIX_FILE_BLOOM_RESIDENT_BYTES: Lazy<IntGaugeVec> = Lazy::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "vix_file_bloom_resident_bytes",
+            "Accounted bytes of per-file bloom sections held in memory",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &[],
+    )
+    .expect("Metric created")
+});
+pub static VIX_FILE_BLOOM_RESIDENT_SECTIONS: Lazy<IntGaugeVec> = Lazy::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "vix_file_bloom_resident_sections",
+            "Per-file bloom sections held in memory",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &[],
+    )
+    .expect("Metric created")
+});
+
+pub static QUERY_EMPTY_QUERIER_REQUESTS_SKIPPED_TOTAL: Lazy<IntCounter> = Lazy::new(|| {
+    IntCounter::with_opts(
+        Opts::new(
+            "query_empty_querier_requests_skipped_total",
+            "Empty querier partitions returned locally without a Flight request (including the legacy fast path)",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+    )
+    .expect("Metric created")
+});
+
+pub static QUERY_TIME_BOUND_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "query_time_bound_total",
+            "Leader searches that asked the queriers for candidate timestamps first, by outcome",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["outcome"],
+    )
+    .expect("Metric created")
+});
+
+/// Chunks of row-selected scans that ran under `ZO_VIX_SELECTION_DECODE_CHUNKS`,
+/// by where they were decoded: `pool` (a CPU leaf worker, several at once) or
+/// `scan_thread` (not admitted, or no worker free: the serial path).
+pub static VIX_SELECTION_DECODE_CHUNKS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "vix_selection_decode_chunks_total",
+            "Chunks of row-selected scans decoded several at once, by where they were decoded",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["where"],
+    )
+    .expect("Metric created")
+});
+pub static QUERY_STAR_HITS_BATCHES_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "query_star_hits_batches_total",
+            "Row-store star batches converted by the direct or fallback path",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["path"],
+    )
+    .expect("Metric created")
+});
+
+// Follower storage scan branch capped by ZO_STORAGE_SCAN_MAX_BYTES: the
+// query kept the newest files within the budget and was marked partial.
+pub static QUERY_STORAGE_SCAN_CAPPED_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "query_storage_scan_capped_total",
+            "Follower queries whose storage scan branch exceeded ZO_STORAGE_SCAN_MAX_BYTES and was truncated (partial result)",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["organization", "stream_type"],
+    )
+    .expect("Metric created")
+});
+
 // compactor stats
 pub static COMPACT_USED_TIME: Lazy<CounterVec> = Lazy::new(|| {
     CounterVec::new(
@@ -634,6 +1154,78 @@ pub static COMPACT_PENDING_JOBS: Lazy<IntGaugeVec> = Lazy::new(|| {
         .namespace(NAMESPACE)
         .const_labels(create_const_labels()),
         &["organization", "stream_type"],
+    )
+    .expect("Metric created")
+});
+pub static COMPACT_DROPPED_ZERO_TS_ROWS: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "compact_dropped_zero_ts_rows",
+            "Rows with a degenerate (zero/negative) _timestamp dropped by core-file cleansing \
+             at compaction merge or WAL move."
+                .to_owned()
+                + HELP_SUFFIX,
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["organization", "stream_type", "stream"],
+    )
+    .expect("Metric created")
+});
+/// Merge batches the indexed fast path refused for an input-bound reason
+/// (no readable sidecar, a dictionary the field plan cannot merge, poison
+/// rows) — retried only after the refusal backoff. A non-zero rate is the
+/// signal that an hour is wedged behind inputs only a heal can fix.
+pub static COMPACT_MERGE_REFUSED: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "compact_merge_refused_total",
+            "Core merge batches refused by the required indexed fast path (input-bound, \
+             backed off before retry)."
+                .to_owned()
+                + HELP_SUFFIX,
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["organization", "stream_type", "stream"],
+    )
+    .expect("Metric created")
+});
+/// Low-cardinality VIX compaction phase latency.  Keep stream/field names
+/// out of labels: production wide streams would otherwise turn the
+/// observability intended to diagnose compaction into another hot path.
+pub static COMPACT_VIX_PHASE_DURATION: Lazy<HistogramVec> = Lazy::new(|| {
+    HistogramVec::new(
+        HistogramOpts::new(
+            "compact_vix_phase_duration_seconds",
+            "VIX compaction wall time by bounded phase and merge shape.".to_owned() + HELP_SUFFIX,
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels())
+        .buckets(vec![
+            0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+            120.0, 300.0,
+        ]),
+        &["phase", "shape"],
+    )
+    .expect("Metric created")
+});
+
+/// Low-cardinality Segment-WAL L0 builder phase latency. One batch spans
+/// multiple organizations and streams, so only a fixed phase label is safe.
+pub static SEGMENT_BUILD_PHASE_DURATION: Lazy<HistogramVec> = Lazy::new(|| {
+    HistogramVec::new(
+        HistogramOpts::new(
+            "segment_build_phase_duration_seconds",
+            "Segment-WAL L0 builder wall time by bounded phase.",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels())
+        .buckets(vec![
+            0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+            120.0, 300.0,
+        ]),
+        &["phase"],
     )
     .expect("Metric created")
 });
@@ -1145,13 +1737,130 @@ pub static NODE_MEMORY_TOTAL: Lazy<IntGaugeVec> = Lazy::new(|| {
 });
 pub static NODE_MEMORY_USAGE: Lazy<IntGaugeVec> = Lazy::new(|| {
     IntGaugeVec::new(
-        Opts::new("node_memory_usage", "Memory usage")
+        Opts::new("node_memory_usage", "Process resident memory (RSS), bytes")
             .namespace(NAMESPACE)
             .const_labels(create_const_labels()),
         &[],
     )
     .expect("Metric created")
 });
+
+/// Process-wide shared-query pool only; per-context wrappers must not double count.
+pub static DATAFUSION_SHARED_RESERVED_BYTES: Lazy<IntGauge> = Lazy::new(|| {
+    IntGauge::with_opts(
+        Opts::new(
+            "datafusion_shared_reserved_bytes",
+            "Bytes reserved in the process shared query pool",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+    )
+    .expect("Metric created")
+});
+pub static DATAFUSION_SHARED_REJECTIONS_TOTAL: Lazy<IntCounter> = Lazy::new(|| {
+    IntCounter::with_opts(
+        Opts::new(
+            "datafusion_shared_rejections_total",
+            "Shared query pool try_grow refusals, including inner fair-share refusals",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+    )
+    .expect("Metric created")
+});
+pub static NODE_CGROUP_MEMORY_BYTES: Lazy<IntGaugeVec> = Lazy::new(|| {
+    IntGaugeVec::new(Opts::new("node_cgroup_memory_bytes", "Own cgroup memory: current, working_set (current minus inactive_file) and the v2 memory.stat fields anon, file, active_file, inactive_file, file_dirty, file_writeback, anon_thp, shmem, slab, sock, kernel; unavailable samples omitted")
+        .namespace(NAMESPACE).const_labels(create_const_labels()), &["kind"]).expect("Metric created")
+});
+pub static NODE_CGROUP_MEMORY_EVENTS: Lazy<IntGaugeVec> = Lazy::new(|| {
+    IntGaugeVec::new(Opts::new("node_cgroup_memory_events", "Own cgroup v2 memory.events counters (high, max, oom, oom_kill) since the cgroup was created; unavailable samples omitted")
+        .namespace(NAMESPACE).const_labels(create_const_labels()), &["event"]).expect("Metric created")
+});
+pub static NODE_MEMORY_BUDGET_CEILING_BYTES: Lazy<IntGaugeVec> = Lazy::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "node_memory_budget_ceiling_bytes",
+            "Sum of the configured search RAM ceilings resolved at startup (DataFusion pool, VIX evaluation and fetch gates, VIX reader cache, index result cache, file statistics cache, bloom footer cache, segment scan pool, background downloads, memory cache); absent on nodes without the querier role",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &[],
+    )
+    .expect("Metric created")
+});
+pub static NODE_MEMORY_UNACCOUNTED_BYTES: Lazy<IntGaugeVec> = Lazy::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "node_memory_unaccounted_bytes",
+            "Memory usage minus the bytes the tracked search budgets hold (shared DataFusion pool, VIX evaluation gate, VIX reader cache, index result cache, file statistics cache, bloom footer cache, memory cache, segment scan retention, Flight payloads). basis: cgroup_anon (own cgroup v2 anon) or process_rss. The tracked budgets overlap, so this is a lower bound and can be negative; unavailable samples omitted; absent on nodes without the querier role",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["basis"],
+    )
+    .expect("Metric created")
+});
+pub static DATAFUSION_SPILL_DISK: Lazy<IntGaugeVec> = Lazy::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "datafusion_spill_disk",
+            "Process-wide DataFusion spill directory (ZO_DATAFUSION_SPILL_DIR): used_bytes, active_files and limit_bytes; absent when the directory is not configured",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["kind"],
+    )
+    .expect("Metric created")
+});
+pub static FOLLOWER_ADMISSION_ACTIVE: Lazy<IntGaugeVec> = Lazy::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "follower_admission_active",
+            "Follower requests holding execution admission, including setup and response streaming",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["class"],
+    )
+    .expect("Metric created")
+});
+pub static FOLLOWER_ADMISSION_QUEUED: Lazy<IntGaugeVec> = Lazy::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "follower_admission_queued",
+            "Follower requests awaiting weighted budget or low memory watermark",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["class"],
+    )
+    .expect("Metric created")
+});
+pub static FOLLOWER_ADMISSION_WAIT_SECONDS: Lazy<HistogramVec> = Lazy::new(|| {
+    HistogramVec::new(
+        HistogramOpts::new(
+            "follower_admission_wait_seconds",
+            "Follower admission wait including failed and cancelled waits",
+        )
+        .buckets(vec![0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 2.0, 5.0])
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["class"],
+    )
+    .expect("Metric created")
+});
+pub static FOLLOWER_ADMISSION_TIMEOUTS_TOTAL: Lazy<IntCounter> = Lazy::new(|| {
+    IntCounter::with_opts(
+        Opts::new(
+            "follower_admission_timeouts_total",
+            "Follower heavy admission waits that expired and proceeded without a permit",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+    )
+    .expect("Metric created")
+});
+
 pub static NODE_DISK_TOTAL: Lazy<IntGaugeVec> = Lazy::new(|| {
     IntGaugeVec::new(
         Opts::new("node_disk_total", "Total disk space")
@@ -1216,6 +1925,103 @@ pub static QUERY_DISK_CACHE_MISS_COUNT: Lazy<IntCounterVec> = Lazy::new(|| {
 });
 
 // file downloader metrics
+// No object, tenant or query labels: the IO phase label has four fixed values.
+pub static FILE_DOWNLOAD_DEVICE_CHECK_ERRORS: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "file_download_device_check_errors_total",
+            "Download tmp/cache device mismatches or failed device checks",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &[],
+    )
+    .expect("Metric created")
+});
+pub static FILE_DOWNLOAD_BODY_CHUNK_BYTES: Lazy<HistogramVec> = Lazy::new(|| {
+    HistogramVec::new(
+        HistogramOpts::new(
+            "file_download_body_chunk_bytes",
+            "Download body chunk bytes; sample_count counts chunks",
+        )
+        .namespace(NAMESPACE)
+        .buckets(vec![
+            1024.0, 8192.0, 16384.0, 65536.0, 262144.0, 1048576.0, 8388608.0, 67108864.0,
+        ])
+        .const_labels(create_const_labels()),
+        &[],
+    )
+    .expect("Metric created")
+});
+pub static FILE_DOWNLOAD_IO_SECONDS: Lazy<HistogramVec> = Lazy::new(|| {
+    HistogramVec::new(
+        HistogramOpts::new("file_download_io_seconds", "Download IO time in seconds: body_wait excludes sink wait; tmp_write measures physical writes; publish includes cache lock wait")
+            .namespace(NAMESPACE)
+            .buckets(vec![0.00001, 0.0001, 0.001, 0.01, 0.1, 1.0, 10.0, 60.0])
+            .const_labels(create_const_labels()),
+        &["phase"],
+    ).expect("Metric created")
+});
+pub static FILE_DOWNLOAD_RANGE_RETRIES: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "file_download_range_retries_total",
+            "Range request/body retries, at most one per segment",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &[],
+    )
+    .expect("Metric created")
+});
+pub static FILE_DOWNLOAD_LEDGER_EVENTS: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "file_download_ledger_events_total",
+            "Download admission attempts, outcomes, upgrades and completions",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["class", "outcome"],
+    )
+    .expect("Metric created")
+});
+pub static FILE_DOWNLOAD_LEDGER_BYTES: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "file_download_ledger_bytes_total",
+            "Logical object bytes at admission and completed payload bytes",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["class", "outcome"],
+    )
+    .expect("Metric created")
+});
+pub static FILE_DOWNLOAD_LEDGER_ITEMS: Lazy<IntGaugeVec> = Lazy::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "file_download_ledger_items",
+            "Download queued and worker-owned items, not a memory byte gauge",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["class", "state"],
+    )
+    .expect("Metric created")
+});
+pub static FILE_DOWNLOAD_LEDGER_SECONDS: Lazy<HistogramVec> = Lazy::new(|| {
+    HistogramVec::new(
+        HistogramOpts::new(
+            "file_download_ledger_seconds",
+            "Download queue, budget and service seconds",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["class", "phase"],
+    )
+    .expect("Metric created")
+});
 pub static FILE_DOWNLOADER_NORMAL_QUEUE_SIZE: Lazy<IntGaugeVec> = Lazy::new(|| {
     IntGaugeVec::new(
         Opts::new(
@@ -1373,12 +2179,12 @@ pub static QUERY_AGGREGATION_CACHE_ITEMS: Lazy<IntGaugeVec> = Lazy::new(|| {
     .expect("Metric created")
 });
 
-// metrics for tantivy result cache
-pub static TANTIVY_RESULT_CACHE_MEMORY_USAGE: Lazy<IntGaugeVec> = Lazy::new(|| {
+// metrics for the vix reader cache (parsed .vix readers on queriers)
+pub static VIX_READER_CACHE_ENTRIES: Lazy<IntGaugeVec> = Lazy::new(|| {
     IntGaugeVec::new(
         Opts::new(
-            "tantivy_result_cache_memory_usage",
-            "Total memory usage (bytes) of tantivy result cache",
+            "vix_reader_cache_entries",
+            "Number of parsed .vix readers held by the reader cache",
         )
         .namespace(NAMESPACE)
         .const_labels(create_const_labels()),
@@ -1387,11 +2193,11 @@ pub static TANTIVY_RESULT_CACHE_MEMORY_USAGE: Lazy<IntGaugeVec> = Lazy::new(|| {
     .expect("Metric created")
 });
 
-pub static TANTIVY_RESULT_CACHE_GC_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
-    IntCounterVec::new(
+pub static VIX_READER_CACHE_MEMORY_BYTES: Lazy<IntGaugeVec> = Lazy::new(|| {
+    IntGaugeVec::new(
         Opts::new(
-            "tantivy_result_cache_gc_total",
-            "Total number of GC of tantivy result cache",
+            "vix_reader_cache_memory_bytes",
+            "Total memory usage (bytes) of the vix reader cache (ZO_VIX_READER_CACHE_MAX_SIZE)",
         )
         .namespace(NAMESPACE)
         .const_labels(create_const_labels()),
@@ -1400,11 +2206,11 @@ pub static TANTIVY_RESULT_CACHE_GC_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
     .expect("Metric created")
 });
 
-pub static TANTIVY_RESULT_CACHE_REQUESTS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+pub static VIX_READER_CACHE_HITS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
     IntCounterVec::new(
         Opts::new(
-            "tantivy_result_cache_requests_total",
-            "Total number of search of tantivy result cache",
+            "vix_reader_cache_hits_total",
+            "Total number of vix reader cache hits",
         )
         .namespace(NAMESPACE)
         .const_labels(create_const_labels()),
@@ -1413,15 +2219,451 @@ pub static TANTIVY_RESULT_CACHE_REQUESTS_TOTAL: Lazy<IntCounterVec> = Lazy::new(
     .expect("Metric created")
 });
 
-pub static TANTIVY_RESULT_CACHE_HITS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+pub static VIX_READER_CACHE_MISSES_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
     IntCounterVec::new(
         Opts::new(
-            "tantivy_result_cache_hits_total",
-            "Total number of hit of tantivy result cache",
+            "vix_reader_cache_misses_total",
+            "Total number of vix reader cache misses",
         )
         .namespace(NAMESPACE)
         .const_labels(create_const_labels()),
         &[],
+    )
+    .expect("Metric created")
+});
+
+/// Reader-cache entries by tier: label `tier` = `full` (lazy structures
+/// retained) or `metadata` (demoted; only per-file metadata retained).
+pub static VIX_READER_CACHE_TIER_ENTRIES: Lazy<IntGaugeVec> = Lazy::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "vix_reader_cache_tier_entries",
+            "Number of parsed .vix readers held by the reader cache, by tier \
+             (full vs metadata-only demoted)",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["tier"],
+    )
+    .expect("Metric created")
+});
+
+/// Reader-cache retained bytes by tier: label `tier` = `full` or `metadata`.
+pub static VIX_READER_CACHE_TIER_BYTES: Lazy<IntGaugeVec> = Lazy::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "vix_reader_cache_tier_memory_bytes",
+            "Retained reader bytes held by the reader cache, by tier (full vs \
+             metadata-only demoted)",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["tier"],
+    )
+    .expect("Metric created")
+});
+
+pub static VIX_READER_CACHE_REJECTIONS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "vix_reader_cache_rejections_total",
+            "Readers the reader cache declined to admit: the candidate had no reuse \
+             distance shorter than the LRU victim's age (reuse-distance admission)",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &[],
+    )
+    .expect("Metric created")
+});
+
+pub static VIX_READER_CACHE_EVICTIONS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "vix_reader_cache_evictions_total",
+            "Resident readers the reader cache evicted, by reason: `admission` (a \
+             candidate with a shorter reuse distance displaced the LRU victim), \
+             `overflow` (main trimmed LRU-first to its share of the budget after \
+             demotion could not absorb a cached reader's growth)",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["reason"],
+    )
+    .expect("Metric created")
+});
+
+pub static VIX_READER_CACHE_DEMOTIONS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "vix_reader_cache_demotions_total",
+            "Total number of readers demoted from full to metadata-only by the \
+             reader cache",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &[],
+    )
+    .expect("Metric created")
+});
+pub static VIX_READER_CACHE_DEMOTION_ATTEMPTS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "vix_reader_cache_demotion_attempts_total",
+            "Exclusive-access attempts to demote full readers with one observed strong owner",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &[],
+    )
+    .expect("Metric created")
+});
+
+pub static VIX_READER_CACHE_DEMOTION_WEAK_SKIPS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "vix_reader_cache_demotion_weak_skips_total",
+            "Demotion attempts blocked by weak handles or their concurrent upgrades",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &[],
+    )
+    .expect("Metric created")
+});
+
+pub static VIX_READER_CACHE_DEMOTION_RELEASED_BYTES_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "vix_reader_cache_demotion_released_bytes_total",
+            "Reader allocation bytes released by successful demotions, excluding accounting resync",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &[],
+    )
+    .expect("Metric created")
+});
+
+// metrics for .vix range fetches (label `path`: `search` = index evaluation
+// through the cache ladder, `scan` = the DataFusion docs scan)
+pub static VIX_FETCH_COUNT_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "vix_fetch_count_total",
+            "Total number of .vix range fetches issued",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["path"],
+    )
+    .expect("Metric created")
+});
+
+pub static VIX_FETCH_BYTES_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "vix_fetch_bytes_total",
+            "Total bytes fetched by .vix range fetches",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["path"],
+    )
+    .expect("Metric created")
+});
+
+/// Completed coalesced reads; backend retries/HTTP attempts are not counted.
+pub static VIX_PHYSICAL_READS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "vix_physical_reads_total",
+            "Completed VIX coalesced reads by actual source",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["path", "source"],
+    )
+    .expect("Metric created")
+});
+
+pub static VIX_PHYSICAL_BYTES_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "vix_physical_bytes_total",
+            "Completed VIX coalesced bytes including gaps by actual source",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["path", "source"],
+    )
+    .expect("Metric created")
+});
+
+pub static VIX_FETCH_TIME_MICROS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "vix_fetch_time_micros_total",
+            "VIX range admission queue and active IO microseconds",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["path", "phase"],
+    )
+    .expect("Metric created")
+});
+
+// metrics for the vix per-file result cache
+pub static VIX_RESULT_CACHE_MEMORY_USAGE: Lazy<IntGaugeVec> = Lazy::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "vix_result_cache_memory_usage",
+            "Total memory usage (bytes) of the vix per-file result cache",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &[],
+    )
+    .expect("Metric created")
+});
+
+pub static VIX_RESULT_CACHE_GC_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "vix_result_cache_gc_total",
+            "Total number of GC of the vix per-file result cache",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &[],
+    )
+    .expect("Metric created")
+});
+
+pub static VIX_RESULT_CACHE_REQUESTS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "vix_result_cache_requests_total",
+            "Total number of search of the vix per-file result cache",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &[],
+    )
+    .expect("Metric created")
+});
+
+pub static VIX_RESULT_CACHE_HITS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "vix_result_cache_hits_total",
+            "Total number of hit of the vix per-file result cache",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &[],
+    )
+    .expect("Metric created")
+});
+/// Bytes of measured reader memory currently charged to the VIX evaluation
+/// memory pool (`ZO_VIX_EVAL_MAX_BYTES`). Admission is by count
+/// (`ZO_VIX_SEARCH_CONCURRENCY`); this gauge shows how close the pool gets.
+pub static VIX_EVAL_MEMORY_BYTES: Lazy<IntGaugeVec> = Lazy::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "vix_eval_memory_bytes",
+            "Measured reader memory charged to the VIX evaluation memory pool",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &[],
+    )
+    .expect("Metric created")
+});
+/// Evaluation memory growths that waited the full grace period on a full
+/// pool and were refused; the file takes the scan branch
+/// (`vix_fast_path_fallback_total{reason="pool_exhausted"}`). Non-zero means
+/// `ZO_VIX_SEARCH_CONCURRENCY` × per-evaluation memory exceeds
+/// `ZO_VIX_EVAL_MAX_BYTES` (or an accounting regression inflated the latter).
+pub static VIX_EVAL_GROWTH_TIMEOUTS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "vix_eval_growth_timeouts_total",
+            "VIX evaluation memory growths refused after the wait grace period",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &[],
+    )
+    .expect("Metric created")
+});
+/// VIX range fetches that waited a whole `ZO_VIX_FETCH_TIMEOUT` for
+/// admission (fetch bytes or a fetch slot) and failed. A healthy gate turns
+/// over in milliseconds: non-zero means its holders stopped releasing.
+pub static VIX_FETCH_ADMISSION_TIMEOUTS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "vix_fetch_admission_timeouts_total",
+            "VIX range fetches failed after waiting the fetch timeout for admission",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &[],
+    )
+    .expect("Metric created")
+});
+/// Bytes of not-yet-sealed live data currently retained by segment scans on
+/// this node, against `ZO_SEGMENT_SCAN_POOL_BYTES`.
+pub static SEGMENT_SCAN_RETAINED_BYTES: Lazy<IntGaugeVec> = Lazy::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "segment_scan_retained_bytes",
+            "Live-data bytes retained by concurrent segment scans against the process-wide pool",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &[],
+    )
+    .expect("Metric created")
+});
+pub static SEGMENT_SCAN_REGIONS_TOTAL: Lazy<IntCounter> = Lazy::new(|| {
+    IntCounter::with_opts(
+        Opts::new(
+            "segment_scan_regions_total",
+            "Version-2 directory regions considered by query filters, including skipped regions",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+    )
+    .expect("Metric created")
+});
+pub static SEGMENT_SCAN_REGIONS_SKIPPED_TOTAL: Lazy<IntCounter> = Lazy::new(|| {
+    IntCounter::with_opts(
+        Opts::new(
+            "segment_scan_regions_skipped_total",
+            "Version-2 regions skipped before reading any frame header",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+    )
+    .expect("Metric created")
+});
+/// Segment scans that waited for pool bytes (`waited`) or gave up after the
+/// full wait (`timed_out`). `waited` non-zero means concurrent scans
+/// oversubscribed the pool and were serialized instead of OOM-killing the
+/// pod; `timed_out` means a query failed for it.
+pub static SEGMENT_SCAN_POOL_WAITS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "segment_scan_pool_waits_total",
+            "Segment scans that waited for the live-data retention pool, by outcome",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["outcome"],
+    )
+    .expect("Metric created")
+});
+/// Parsed `.bf` footers resident in the pruner's footer cache
+/// (`ZO_BLOOM_FOOTER_CACHE_MAX_SIZE`), bytes and entries.
+pub static BLOOM_FOOTER_CACHE_BYTES: Lazy<IntGaugeVec> = Lazy::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "bloom_footer_cache_bytes",
+            "Accounted bytes of parsed .bf footers in the bloom footer cache",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &[],
+    )
+    .expect("Metric created")
+});
+pub static BLOOM_FOOTER_CACHE_ENTRIES: Lazy<IntGaugeVec> = Lazy::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "bloom_footer_cache_entries",
+            "Parsed .bf footers in the bloom footer cache",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &[],
+    )
+    .expect("Metric created")
+});
+/// Footer cache lookups by outcome (`hit` / `miss`); a miss is one suffix
+/// GET per `.bf` group on the query path.
+pub static BLOOM_FOOTER_CACHE_LOOKUPS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "bloom_footer_cache_lookups_total",
+            "Bloom footer cache lookups by outcome",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["outcome"],
+    )
+    .expect("Metric created")
+});
+/// Files a VIX index search (an index-optimized aggregate or a plain row-id
+/// search) could not answer from the index and handed to the DataFusion scan
+/// branch instead, by reason.
+/// `dense_row_ids`/`dense_exact_term` are measured densities above
+/// `ZO_INVERTED_INDEX_SKIP_THRESHOLD`; `skipped_condition`/`partial_fields`/
+/// `missing_column`/`native_docs_unservable`/`unservable` are query shapes
+/// the file's index cannot serve exactly; `budget_refused` is a fetch batch
+/// larger than `ZO_VIX_FETCH_MAX_BYTES`; `pool_exhausted` is a growth the
+/// full evaluation memory pool refused; `bailed_out` is a file that was not
+/// evaluated because the search had given the index up; `error` is a failed
+/// evaluation. Other values are the refusals of an aggregate evaluation.
+pub static VIX_FAST_PATH_FALLBACK_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "vix_fast_path_fallback_total",
+            "Files a VIX index search moved to the scan branch, by reason",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["reason"],
+    )
+    .expect("Metric created")
+});
+
+pub static WARMUP_FILES_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "warmup_files_total",
+            "Supervised index warmup terminal file outcomes",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["outcome"],
+    )
+    .expect("Metric created")
+});
+
+pub static WARMUP_EVENTS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "warmup_events_total",
+            "Supervised index warmup lifecycle and retry events",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["event"],
+    )
+    .expect("Metric created")
+});
+
+pub static WARMUP_PASS_SECONDS: Lazy<HistogramVec> = Lazy::new(|| {
+    HistogramVec::new(
+        HistogramOpts::new(
+            "warmup_pass_seconds",
+            "Supervised index warmup pass duration",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels())
+        .buckets(vec![1.0, 5.0, 30.0, 60.0, 300.0, 900.0]),
+        &["status"],
     )
     .expect("Metric created")
 });
@@ -1850,6 +3092,15 @@ fn register_metrics(registry: &Registry) {
     registry
         .register(Box::new(GRPC_RESPONSE_TIME.clone()))
         .expect("Metric registered");
+    registry
+        .register(Box::new(FLIGHT_ENCODE_RESERVED_BYTES.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(FLIGHT_ENCODED_BYTES.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(FLIGHT_ENCODED_PEAK_BYTES.clone()))
+        .expect("Metric registered");
 
     // ingester stats
     registry
@@ -1860,6 +3111,9 @@ fn register_metrics(registry: &Registry) {
         .expect("Metric registered");
     registry
         .register(Box::new(INGEST_ERRORS.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(INGEST_SCHEMA_CASTS.clone()))
         .expect("Metric registered");
     registry
         .register(Box::new(INGEST_WAL_USED_BYTES.clone()))
@@ -1884,6 +3138,12 @@ fn register_metrics(registry: &Registry) {
         .expect("Metric registered");
     registry
         .register(Box::new(INGEST_MEMTABLE_LOCK_TIME.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(INGEST_ADMISSION_RESERVED_BYTES.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(INGEST_ADMISSION_REJECTED_TOTAL.clone()))
         .expect("Metric registered");
     registry
         .register(Box::new(INGEST_WAL_LOCK_TIME.clone()))
@@ -1925,6 +3185,81 @@ fn register_metrics(registry: &Registry) {
         .register(Box::new(QUERY_DISK_CACHE_FILES.clone()))
         .expect("Metric registered");
     registry
+        .register(Box::new(DISK_CACHE_SEGMENT_USED_BYTES.clone()))
+        .unwrap();
+    registry
+        .register(Box::new(DISK_CACHE_SEGMENT_FILES.clone()))
+        .unwrap();
+    registry
+        .register(Box::new(DISK_CACHE_WRITTEN_BYTES_TOTAL.clone()))
+        .unwrap();
+    registry
+        .register(Box::new(DISK_CACHE_READS_TOTAL.clone()))
+        .unwrap();
+    registry
+        .register(Box::new(
+            DISK_CACHE_SEGMENT_STARTUP_RECENT_FILES_TOTAL.clone(),
+        ))
+        .unwrap();
+    registry
+        .register(Box::new(
+            DISK_CACHE_SEGMENT_STARTUP_RECENT_BYTES_TOTAL.clone(),
+        ))
+        .unwrap();
+    registry
+        .register(Box::new(DISK_CACHE_EVICTED_BYTES_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(DISK_CACHE_PENDING_DELETES.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(DISK_CACHE_DELETE_ERRORS_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(
+            QUERY_DISK_BLOCK_CACHE_EVICTION_BATCHES_TOTAL.clone(),
+        ))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(
+            QUERY_DISK_BLOCK_CACHE_EVICTION_BYTES_TOTAL.clone(),
+        ))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(
+            QUERY_DISK_BLOCK_CACHE_BUCKET_USED_BYTES_MIN.clone(),
+        ))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(
+            QUERY_DISK_BLOCK_CACHE_BUCKET_USED_BYTES_MAX.clone(),
+        ))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(QUERY_DISK_BLOCK_CACHE_USED_BYTES.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(QUERY_DISK_BLOCK_CACHE_FILES.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(QUERY_DISK_BLOCK_CACHE_REQUESTS_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(QUERY_DISK_BLOCK_CACHE_BYTES_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(QUERY_DISK_BLOCK_CACHE_AGE_BYTES_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(QUERY_DISK_BLOCK_CACHE_FILL_QUEUE_BYTES.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(QUERY_DISK_BLOCK_CACHE_FILLS_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(QUERY_DISK_BLOCK_CACHE_FILL_BYTES_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
         .register(Box::new(QUERY_DISK_RESULT_CACHE_USED_BYTES.clone()))
         .expect("Metric registered");
     registry
@@ -1944,6 +3279,15 @@ fn register_metrics(registry: &Registry) {
         .expect("Metric registered");
     registry
         .register(Box::new(QUERY_PARQUET_METADATA_CACHE_USED_BYTES.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(QUERY_PARQUET_METADATA_CACHE_QUEUE_LENGTH.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(QUERY_RUNTIME_CACHE_USED_BYTES.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(QUERY_RUNTIME_CACHE_REQUESTS_TOTAL.clone()))
         .expect("Metric registered");
     registry
         .register(Box::new(QUERY_PARQUET_METADATA_CACHE_HITS_TOTAL.clone()))
@@ -1985,6 +3329,18 @@ fn register_metrics(registry: &Registry) {
     registry
         .register(Box::new(COMPACT_PENDING_JOBS.clone()))
         .expect("Metric registered");
+    registry
+        .register(Box::new(COMPACT_DROPPED_ZERO_TS_ROWS.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(COMPACT_MERGE_REFUSED.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(COMPACT_VIX_PHASE_DURATION.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(SEGMENT_BUILD_PHASE_DURATION.clone()))
+        .expect("Metric registered");
 
     // bloom filter prune metrics
     registry
@@ -1992,6 +3348,33 @@ fn register_metrics(registry: &Registry) {
         .expect("Metric registered");
     registry
         .register(Box::new(BLOOM_PRUNE_DURATION.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(VIX_FILE_BLOOM_PROBE_FILES_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(VIX_FILE_BLOOM_PROBE_READS_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(VIX_FILE_BLOOM_RESIDENT_BYTES.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(VIX_FILE_BLOOM_RESIDENT_SECTIONS.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(QUERY_STORAGE_SCAN_CAPPED_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(QUERY_EMPTY_QUERIER_REQUESTS_SKIPPED_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(QUERY_TIME_BOUND_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(VIX_SELECTION_DECODE_CHUNKS_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(QUERY_STAR_HITS_BATCHES_TOTAL.clone()))
         .expect("Metric registered");
 
     // stream stats aggregation metrics
@@ -2132,6 +3515,39 @@ fn register_metrics(registry: &Registry) {
         .register(Box::new(NODE_MEMORY_USAGE.clone()))
         .expect("Metric registered");
     registry
+        .register(Box::new(DATAFUSION_SHARED_RESERVED_BYTES.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(DATAFUSION_SHARED_REJECTIONS_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(NODE_CGROUP_MEMORY_BYTES.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(NODE_CGROUP_MEMORY_EVENTS.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(NODE_MEMORY_BUDGET_CEILING_BYTES.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(NODE_MEMORY_UNACCOUNTED_BYTES.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(DATAFUSION_SPILL_DISK.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(FOLLOWER_ADMISSION_ACTIVE.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(FOLLOWER_ADMISSION_QUEUED.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(FOLLOWER_ADMISSION_WAIT_SECONDS.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(FOLLOWER_ADMISSION_TIMEOUTS_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
         .register(Box::new(NODE_DISK_TOTAL.clone()))
         .expect("Metric registered");
     registry
@@ -2152,6 +3568,30 @@ fn register_metrics(registry: &Registry) {
         .register(Box::new(QUERY_DISK_CACHE_MISS_COUNT.clone()))
         .expect("Metric registered");
     // file downloader metrics
+    registry
+        .register(Box::new(FILE_DOWNLOAD_LEDGER_EVENTS.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(FILE_DOWNLOAD_LEDGER_BYTES.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(FILE_DOWNLOAD_LEDGER_ITEMS.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(FILE_DOWNLOAD_LEDGER_SECONDS.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(FILE_DOWNLOAD_DEVICE_CHECK_ERRORS.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(FILE_DOWNLOAD_BODY_CHUNK_BYTES.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(FILE_DOWNLOAD_IO_SECONDS.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(FILE_DOWNLOAD_RANGE_RETRIES.clone()))
+        .expect("Metric registered");
     registry
         .register(Box::new(FILE_DOWNLOADER_NORMAL_QUEUE_SIZE.clone()))
         .expect("Metric registered");
@@ -2189,18 +3629,116 @@ fn register_metrics(registry: &Registry) {
         .register(Box::new(QUERY_AGGREGATION_CACHE_BYTES.clone()))
         .expect("Metric registered");
 
-    // metrics for tantivy result cache
+    // metrics for the vix reader cache + range fetches
     registry
-        .register(Box::new(TANTIVY_RESULT_CACHE_MEMORY_USAGE.clone()))
+        .register(Box::new(VIX_READER_CACHE_ENTRIES.clone()))
         .expect("Metric registered");
     registry
-        .register(Box::new(TANTIVY_RESULT_CACHE_GC_TOTAL.clone()))
+        .register(Box::new(VIX_READER_CACHE_MEMORY_BYTES.clone()))
         .expect("Metric registered");
     registry
-        .register(Box::new(TANTIVY_RESULT_CACHE_REQUESTS_TOTAL.clone()))
+        .register(Box::new(VIX_READER_CACHE_HITS_TOTAL.clone()))
         .expect("Metric registered");
     registry
-        .register(Box::new(TANTIVY_RESULT_CACHE_HITS_TOTAL.clone()))
+        .register(Box::new(VIX_READER_CACHE_MISSES_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(VIX_READER_CACHE_TIER_ENTRIES.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(VIX_READER_CACHE_TIER_BYTES.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(VIX_READER_CACHE_DEMOTIONS_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(VIX_READER_CACHE_DEMOTION_ATTEMPTS_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(VIX_READER_CACHE_DEMOTION_WEAK_SKIPS_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(
+            VIX_READER_CACHE_DEMOTION_RELEASED_BYTES_TOTAL.clone(),
+        ))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(VIX_READER_CACHE_REJECTIONS_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(VIX_READER_CACHE_EVICTIONS_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(VIX_FETCH_COUNT_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(VIX_FETCH_BYTES_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(VIX_PHYSICAL_READS_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(VIX_PHYSICAL_BYTES_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(VIX_FETCH_TIME_MICROS_TOTAL.clone()))
+        .expect("Metric registered");
+
+    // metrics for the vix per-file result cache
+    registry
+        .register(Box::new(VIX_RESULT_CACHE_MEMORY_USAGE.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(VIX_RESULT_CACHE_GC_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(VIX_RESULT_CACHE_REQUESTS_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(VIX_RESULT_CACHE_HITS_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(VIX_EVAL_MEMORY_BYTES.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(VIX_EVAL_GROWTH_TIMEOUTS_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(VIX_FETCH_ADMISSION_TIMEOUTS_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(VIX_FAST_PATH_FALLBACK_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(WARMUP_FILES_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(WARMUP_EVENTS_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(WARMUP_PASS_SECONDS.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(SEGMENT_SCAN_RETAINED_BYTES.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(SEGMENT_SCAN_REGIONS_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(SEGMENT_SCAN_REGIONS_SKIPPED_TOTAL.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(SEGMENT_SCAN_POOL_WAITS_TOTAL.clone()))
+        .expect("Metric registered");
+    file_list::register(registry).expect("File-list metrics registered");
+    registry
+        .register(Box::new(BLOOM_FOOTER_CACHE_BYTES.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(BLOOM_FOOTER_CACHE_ENTRIES.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(BLOOM_FOOTER_CACHE_LOOKUPS_TOTAL.clone()))
         .expect("Metric registered");
 
     // metrics for generic bytes cache
@@ -2328,6 +3866,15 @@ pub fn gather() -> String {
 
 pub fn init() {
     register_metrics(prometheus::default_registry());
+    register_memory_ledger_metrics(prometheus::default_registry())
+        .expect("Static memory ledger metrics registered once");
+}
+
+pub fn register_memory_ledger_metrics(registry: &Registry) -> Result<(), prometheus::Error> {
+    if crate::memory_ledger::global().is_some() {
+        crate::memory_ledger::metrics::METRICS.register(registry)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2366,6 +3913,37 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
+    fn star_direct_hits_metrics_registered_with_fixed_labels() {
+        for path in ["direct", "fallback"] {
+            QUERY_STAR_HITS_BATCHES_TOTAL
+                .with_label_values(&[path])
+                .inc();
+        }
+        let registry = Registry::new();
+        register_metrics(&registry);
+        let metrics = registry.gather();
+        let family = metrics
+            .iter()
+            .find(|metric| metric.name() == "zo_query_star_hits_batches_total")
+            .unwrap();
+        let mut paths: Vec<_> = family
+            .get_metric()
+            .iter()
+            .map(|metric| {
+                let labels = metric.get_label();
+                assert_eq!(labels.len(), 4);
+                labels
+                    .iter()
+                    .find(|label| label.name() == "path")
+                    .unwrap()
+                    .value()
+            })
+            .collect();
+        paths.sort_unstable();
+        assert_eq!(paths, ["direct", "fallback"]);
+    }
+
+    #[test]
     fn test_gather_returns_string() {
         // Should not panic; may be empty if no metrics were recorded yet
         let output = gather();
@@ -2402,6 +3980,74 @@ mod tests {
         assert!(!gathered.is_empty());
     }
 
+    #[test]
+    fn test_segment_region_counters_registered_with_fixed_labels() {
+        let registry = Registry::new();
+        register_metrics(&registry);
+        let gathered = registry.gather();
+        for name in [
+            "segment_scan_regions_total",
+            "segment_scan_regions_skipped_total",
+        ] {
+            let expected = format!("{NAMESPACE}_{name}");
+            let family = gathered
+                .iter()
+                .find(|family| family.name() == expected)
+                .expect("segment region counter must be registered");
+            assert_eq!(
+                family.get_field_type(),
+                prometheus::proto::MetricType::COUNTER
+            );
+            assert_eq!(family.get_metric().len(), 1);
+            let mut labels = family.get_metric()[0]
+                .get_label()
+                .iter()
+                .map(|label| label.name())
+                .collect::<Vec<_>>();
+            labels.sort_unstable();
+            assert_eq!(labels, ["cluster", "instance", "role"]);
+        }
+    }
+
+    #[test]
+    fn test_reader_demotion_counters_registered_with_fixed_labels() {
+        for counter in [
+            &*VIX_READER_CACHE_DEMOTION_ATTEMPTS_TOTAL,
+            &*VIX_READER_CACHE_DEMOTIONS_TOTAL,
+            &*VIX_READER_CACHE_DEMOTION_WEAK_SKIPS_TOTAL,
+            &*VIX_READER_CACHE_DEMOTION_RELEASED_BYTES_TOTAL,
+        ] {
+            counter.with_label_values::<&str>(&[]).inc_by(0);
+        }
+        let registry = Registry::new();
+        register_metrics(&registry);
+        let gathered = registry.gather();
+        for name in [
+            "vix_reader_cache_demotion_attempts_total",
+            "vix_reader_cache_demotions_total",
+            "vix_reader_cache_demotion_weak_skips_total",
+            "vix_reader_cache_demotion_released_bytes_total",
+        ] {
+            let expected = format!("{NAMESPACE}_{name}");
+            let family = gathered
+                .iter()
+                .find(|family| family.name() == expected)
+                .expect("reader demotion counter must be registered");
+            assert_eq!(
+                family.get_field_type(),
+                prometheus::proto::MetricType::COUNTER
+            );
+            assert_eq!(family.get_metric().len(), 1);
+            let mut labels = family.get_metric()[0]
+                .get_label()
+                .iter()
+                .map(|label| label.name())
+                .collect::<Vec<_>>();
+            labels.sort_unstable();
+            assert_eq!(labels, ["cluster", "instance", "role"]);
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Force-initialise every LazyLock static so the coverage tool sees the
     // closure bodies as executed.  We clone each one (cheap — Arc clone for
@@ -2421,6 +4067,7 @@ mod tests {
         let _ = INGEST_RECORDS.clone();
         let _ = INGEST_BYTES.clone();
         let _ = INGEST_ERRORS.clone();
+        let _ = INGEST_SCHEMA_CASTS.clone();
         let _ = INGEST_WAL_USED_BYTES.clone();
         let _ = INGEST_PARQUET_FILES.clone();
         let _ = INGEST_WAL_WRITE_BYTES.clone();
@@ -2429,6 +4076,8 @@ mod tests {
         let _ = INGEST_MEMTABLE_ARROW_BYTES.clone();
         let _ = INGEST_MEMTABLE_FILES.clone();
         let _ = INGEST_MEMTABLE_LOCK_TIME.clone();
+        let _ = INGEST_ADMISSION_RESERVED_BYTES.clone();
+        let _ = INGEST_ADMISSION_REJECTED_TOTAL.clone();
         let _ = INGEST_WAL_LOCK_TIME.clone();
     }
 
@@ -2463,6 +4112,10 @@ mod tests {
         let _ = QUERY_DISK_CACHE_LIMIT_BYTES.clone();
         let _ = QUERY_DISK_CACHE_USED_BYTES.clone();
         let _ = QUERY_DISK_CACHE_FILES.clone();
+        let _ = DISK_CACHE_EVICTED_BYTES_TOTAL.clone();
+        let _ = DISK_CACHE_PENDING_DELETES.clone();
+        let _ = DISK_CACHE_DELETE_ERRORS_TOTAL.clone();
+
         let _ = QUERY_DISK_RESULT_CACHE_USED_BYTES.clone();
         let _ = QUERY_DISK_METRICS_CACHE_USED_BYTES.clone();
         let _ = QUERY_PARQUET_CACHE_RATIO.clone();
@@ -2486,6 +4139,10 @@ mod tests {
         let _ = COMPACT_MERGED_FILES.clone();
         let _ = COMPACT_MERGED_BYTES.clone();
         let _ = COMPACT_PENDING_JOBS.clone();
+        let _ = COMPACT_DROPPED_ZERO_TS_ROWS.clone();
+        let _ = COMPACT_MERGE_REFUSED.clone();
+        let _ = COMPACT_VIX_PHASE_DURATION.clone();
+        let _ = SEGMENT_BUILD_PHASE_DURATION.clone();
         let _ = STREAM_STATS_SCAN_DURATION.clone();
         let _ = STREAM_STATS_SCAN_TOTAL.clone();
         let _ = STREAM_STATS_SCAN_ERRORS_TOTAL.clone();
@@ -2551,6 +4208,8 @@ mod tests {
         let _ = NODE_CPU_USAGE.clone();
         let _ = NODE_MEMORY_TOTAL.clone();
         let _ = NODE_MEMORY_USAGE.clone();
+        let _ = NODE_MEMORY_BUDGET_CEILING_BYTES.clone();
+        let _ = NODE_MEMORY_UNACCOUNTED_BYTES.clone();
         let _ = NODE_DISK_TOTAL.clone();
         let _ = NODE_DISK_USAGE.clone();
         let _ = NODE_TCP_CONNECTIONS.clone();
@@ -2572,11 +4231,39 @@ mod tests {
     }
 
     #[test]
-    fn test_statics_tantivy_and_tokio() {
-        let _ = TANTIVY_RESULT_CACHE_MEMORY_USAGE.clone();
-        let _ = TANTIVY_RESULT_CACHE_GC_TOTAL.clone();
-        let _ = TANTIVY_RESULT_CACHE_REQUESTS_TOTAL.clone();
-        let _ = TANTIVY_RESULT_CACHE_HITS_TOTAL.clone();
+    fn test_statics_vix_and_tokio() {
+        let _ = VIX_READER_CACHE_ENTRIES.clone();
+        let _ = VIX_READER_CACHE_MEMORY_BYTES.clone();
+        let _ = VIX_READER_CACHE_HITS_TOTAL.clone();
+        let _ = VIX_READER_CACHE_MISSES_TOTAL.clone();
+        let _ = VIX_READER_CACHE_TIER_ENTRIES.clone();
+        let _ = VIX_READER_CACHE_TIER_BYTES.clone();
+        let _ = VIX_READER_CACHE_DEMOTIONS_TOTAL.clone();
+        let _ = VIX_READER_CACHE_DEMOTION_ATTEMPTS_TOTAL.clone();
+        let _ = VIX_READER_CACHE_DEMOTION_WEAK_SKIPS_TOTAL.clone();
+        let _ = VIX_READER_CACHE_DEMOTION_RELEASED_BYTES_TOTAL.clone();
+        let _ = VIX_READER_CACHE_REJECTIONS_TOTAL.clone();
+        let _ = VIX_READER_CACHE_EVICTIONS_TOTAL.clone();
+        let _ = VIX_FETCH_COUNT_TOTAL.clone();
+        let _ = VIX_FETCH_BYTES_TOTAL.clone();
+        let _ = VIX_RESULT_CACHE_MEMORY_USAGE.clone();
+        let _ = VIX_RESULT_CACHE_GC_TOTAL.clone();
+        let _ = VIX_RESULT_CACHE_REQUESTS_TOTAL.clone();
+        let _ = VIX_RESULT_CACHE_HITS_TOTAL.clone();
+        let _ = VIX_FAST_PATH_FALLBACK_TOTAL.clone();
+        let _ = VIX_EVAL_GROWTH_TIMEOUTS_TOTAL.clone();
+        let _ = VIX_FETCH_ADMISSION_TIMEOUTS_TOTAL.clone();
+        let _ = VIX_EVAL_MEMORY_BYTES.clone();
+        let _ = SEGMENT_SCAN_RETAINED_BYTES.clone();
+        let _ = SEGMENT_SCAN_POOL_WAITS_TOTAL.clone();
+        let _ = BLOOM_FOOTER_CACHE_BYTES.clone();
+        let _ = BLOOM_FOOTER_CACHE_ENTRIES.clone();
+        let _ = BLOOM_FOOTER_CACHE_LOOKUPS_TOTAL.clone();
+        let _ = VIX_FILE_BLOOM_PROBE_FILES_TOTAL.clone();
+        let _ = VIX_FILE_BLOOM_PROBE_READS_TOTAL.clone();
+        let _ = VIX_FILE_BLOOM_RESIDENT_BYTES.clone();
+        let _ = VIX_FILE_BLOOM_RESIDENT_SECTIONS.clone();
+        let _ = QUERY_STORAGE_SCAN_CAPPED_TOTAL.clone();
         let _ = BYTES_CACHE_MEMORY_SIZE.clone();
         let _ = BYTES_CACHE_ENTRY_COUNT.clone();
         let _ = BYTES_CACHE_GC_TIME.clone();

@@ -24,11 +24,13 @@ use infra::errors::Result;
 use super::{datafusion::exec::TableBuilder, index::IndexCondition};
 
 pub mod flight;
+pub mod segments_prefetch;
+pub mod segments_scan;
 pub mod storage;
 pub mod wal;
 pub use ::search::{file_cache::calc_target_partitions, types::QueryParams};
 
-pub use super::tantivy::cache as tantivy_result_cache;
+pub use super::vix::cache as index_result_cache;
 
 pub type SearchTable = Result<(Vec<Arc<dyn TableProvider>>, ScanStats, HashSet<u64>)>;
 
@@ -42,7 +44,8 @@ pub async fn create_tables_from_files<F>(
     query: Arc<QueryParams>,
     schema_ref: Arc<Schema>,
     sorted_by_time: bool,
-    file_stat_cache: Option<Arc<dyn FileStatisticsCache>>,
+    collect_stat: bool,
+    file_stat_cache: Option<Arc<FileStatisticsCache>>,
     index_condition: Option<IndexCondition>,
     fst_fields: Vec<String>,
     on_error: F,
@@ -55,11 +58,13 @@ where
         schema_ref
             .as_ref()
             .clone()
-            .with_metadata(Default::default()),
+            .with_metadata(arrow_schema::Metadata::default()),
     );
 
+    let scan_file_count = std::num::NonZeroUsize::new(files.len());
     // Helper to create table with common configuration
     let create_table = |files: Vec<FileKey>, timestamp_filter: Option<(i64, i64)>| {
+        let registry_owner = query.trace_id.clone();
         let mut session = session.clone();
         // Note: avoid the files be replaced by the same session id in file_list::set
         session.id = format!("{}-{}", session.id, timestamp_filter.is_some());
@@ -71,7 +76,10 @@ where
 
         async move {
             let mut builder = TableBuilder::new()
+                .registry_owner(registry_owner)
                 .sorted_by_time(sorted_by_time)
+                .scan_file_count(scan_file_count)
+                .collect_stat(collect_stat)
                 .file_stat_cache(file_stat_cache)
                 .index_condition(index_condition)
                 .fst_fields(fst_fields);

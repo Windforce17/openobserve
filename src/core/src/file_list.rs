@@ -18,7 +18,7 @@ use config::{
     get_config,
     meta::{
         search::ScanStats,
-        stream::{FileKey, PartitionTimeLevel, StreamType},
+        stream::{FileKey, FileListBookKeepMode, PartitionTimeLevel, StreamType},
     },
     metrics::{FILE_LIST_CACHE_HIT_COUNT, FILE_LIST_ID_SELECT_COUNT},
     utils::file::get_file_meta as util_get_file_meta,
@@ -52,7 +52,6 @@ pub async fn query(
         stream_name,
         time_level,
         (time_min, time_max),
-        None,
     )
     .await?;
     let dumped_files = file_list_dump::query(
@@ -86,12 +85,14 @@ pub async fn query_for_merge(
     stream_name: &str,
     date_start: &str,
     date_end: &str,
+    include_oversize: bool,
 ) -> Result<Vec<FileKey>> {
     let files = infra_file_list::query_for_merge(
         org_id,
         stream_type,
         stream_name,
         (date_start.to_string(), date_end.to_string()),
+        include_oversize,
     )
     .await?;
     // we don't need to query from dump here, because
@@ -260,15 +261,56 @@ pub async fn query_ids(
     stream_name: &str,
     time_range: (i64, i64),
 ) -> Result<Vec<infra_file_list::FileId>> {
+    use config::metrics::file_list::Phase;
+
+    let db_timer = Phase::SnapshotDb.start();
     let mut files =
         infra_file_list::query_ids(org_id, stream_type, stream_name, time_range).await?;
+    drop(db_timer);
+    let dump_timer = Phase::SnapshotDump.start();
     let dumped_files =
         super::file_list_dump::query_ids(trace_id, org_id, stream_type, stream_name, time_range)
             .await?;
+    drop(dump_timer);
+    let _merge_timer = Phase::SnapshotMerge.start();
     files.extend(dumped_files);
     files.par_sort_unstable_by(|a, b| a.id.cmp(&b.id));
     files.dedup_by(|a, b| a.id == b.id);
     Ok(files)
+}
+
+#[tracing::instrument(
+    name = "service::file_list::query_ids_with_file",
+    skip_all,
+    fields(org_id = org_id, stream_name = stream_name)
+)]
+pub async fn query_ids_with_file(
+    trace_id: &str,
+    org_id: &str,
+    stream_type: StreamType,
+    stream_name: &str,
+    time_range: (i64, i64),
+) -> Result<Vec<infra_file_list::FileIdWithFile>> {
+    use config::metrics::file_list::Phase;
+
+    let db_timer = Phase::SnapshotDb.start();
+    let mut files =
+        infra_file_list::query_ids_with_file(org_id, stream_type, stream_name, time_range).await?;
+    drop(db_timer);
+    let dump_timer = Phase::SnapshotDump.start();
+    let dumped_files =
+        file_list_dump::query_ids_with_file(trace_id, org_id, stream_type, stream_name, time_range)
+            .await?;
+    drop(dump_timer);
+    let _merge_timer = Phase::SnapshotMerge.start();
+    files.extend(dumped_files);
+    sort_dedup_file_ids_with_file(&mut files);
+    Ok(files)
+}
+
+fn sort_dedup_file_ids_with_file(files: &mut Vec<infra_file_list::FileIdWithFile>) {
+    files.par_sort_unstable_by_key(|file| file.id);
+    files.dedup_by_key(|file| file.id);
 }
 
 #[inline]
@@ -297,22 +339,41 @@ pub fn calculate_local_files_size(files: &[String]) -> Result<u64> {
     Ok(size)
 }
 
-// Delete one parquet file and update the file list
+// Delete one parquet/core file and update the file list.
 pub async fn delete_parquet_file(account: &str, key: &str, file_list_only: bool) -> Result<()> {
-    // delete from file list in metastore
-    infra_file_list::batch_process(&[FileKey::new(
-        0,
-        account.to_string(),
-        key.to_string(),
-        Default::default(),
-        true,
-    )])
+    // Read the active generation before removing the row: a versioned sidecar
+    // key cannot be recovered from the data key alone.
+    // If the row is already gone, preserve the operation's idempotent legacy
+    // cleanup of the data/canonical pair without inventing a version.
+    let meta = match infra_file_list::get(key).await {
+        Ok(meta) => meta,
+        Err(get_error) => match infra_file_list::contains(key).await {
+            Ok(false) => {
+                if !file_list_only {
+                    let mut keys = vec![(account, key)];
+                    let canonical = config::vix_sidecar_key(key, 0);
+                    if let Some(sidecar) = canonical.as_deref() {
+                        keys.push((account, sidecar));
+                    }
+                    _ = storage::del(keys).await;
+                }
+                return Ok(());
+            }
+            Ok(true) | Err(_) => return Err(get_error),
+        },
+    };
+    let snapshot = FileKey::new(0, account.to_string(), key.to_string(), meta, true);
+    let mode = if file_list_only {
+        FileListBookKeepMode::None
+    } else {
+        FileListBookKeepMode::Deleted
+    };
+    infra_file_list::retire_files(
+        std::slice::from_ref(&snapshot),
+        mode,
+        config::utils::time::now_micros(),
+    )
     .await?;
-
-    // delete the parquet whaterever the file is exists or not
-    if !file_list_only {
-        _ = storage::del(vec![(account, key)]).await;
-    }
     Ok(())
 }
 
@@ -354,11 +415,141 @@ mod tests {
                 index_size,
                 flattened: false,
                 bloom_ver: 0,
+                ..Default::default()
             },
             deleted: false,
             selection: None,
             row_group_size: None,
+            selection_exact: false,
+            native_predicate: Default::default(),
         }
+    }
+
+    /// `delete_parquet_file(.., file_list_only=false)` atomically retires the
+    /// live row with a generation-aware deletion tombstone. The delayed
+    /// sweeper then removes the data object and exact active sidecar.
+    #[tokio::test]
+    async fn delete_parquet_file_removes_active_generation_sidecar_and_row() {
+        // shared sqlite tables: serialize on the crate-wide lock
+        let _guard = crate::compact::jobs_test_support::setup().await;
+        std::fs::create_dir_all(&get_config().common.data_stream_dir)
+            .expect("create data_stream_dir for tests");
+
+        let run = config::utils::time::now_micros();
+        let org = format!("m19dpforg{run}");
+        let key = format!("files/{org}/logs/s1/2021/01/02/00/pair.vix");
+        infra::storage::put("", &key, bytes::Bytes::from_static(b"data"))
+            .await
+            .expect("put data object");
+        let meta = config::meta::stream::FileMeta {
+            min_ts: 1,
+            max_ts: 2,
+            records: 10,
+            original_size: 100,
+            compressed_size: 4,
+            index_size: 0,
+            ..Default::default()
+        };
+        let mut file = FileKey::new(0, String::new(), key.clone(), meta, false);
+        crate::compact::jobs_test_support::retry_busy("seed file_list row", || {
+            infra_file_list::batch_add(std::slice::from_ref(&file))
+        })
+        .await;
+        assert!(infra_file_list::contains(&key).await.unwrap());
+        let staged_at = config::utils::time::now_micros();
+        let generation = infra_file_list::stage_index_generation(&file, staged_at)
+            .await
+            .unwrap();
+        let sidecar = config::vix_sidecar_key(&key, generation).unwrap();
+        infra::storage::put_if_absent("", &sidecar, bytes::Bytes::from_static(b"sidecar"), false)
+            .await
+            .unwrap();
+        assert!(
+            infra_file_list::publish_index_generation(&file, 7, generation, staged_at)
+                .await
+                .unwrap()
+        );
+        file.meta.index_generation = generation;
+        file.meta.index_size = 7;
+        let swept_intent = crate::compact::deleted::delete(
+            &org,
+            config::utils::time::now_micros() + config::utils::time::hour_micros(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(swept_intent, 0);
+        assert!(
+            infra::storage::head("", &sidecar).await.is_ok(),
+            "GC must not delete a staged candidate that became active"
+        );
+        assert!(infra_file_list::contains(&key).await.unwrap());
+
+        let orphan_generation = infra_file_list::stage_index_generation(&file, staged_at)
+            .await
+            .unwrap();
+        let orphan_sidecar = config::vix_sidecar_key(&key, orphan_generation).unwrap();
+        infra::storage::put(
+            "",
+            &orphan_sidecar,
+            bytes::Bytes::from_static(b"rowless candidate"),
+        )
+        .await
+        .unwrap();
+        let swept_orphan = crate::compact::deleted::delete(
+            &org,
+            config::utils::time::now_micros() + config::utils::time::hour_micros(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(swept_orphan, 1);
+        assert!(infra::storage::head("", &orphan_sidecar).await.is_err());
+        assert!(infra::storage::head("", &sidecar).await.is_ok());
+        assert!(
+            !infra_file_list::publish_index_generation(&file, 17, orphan_generation, staged_at,)
+                .await
+                .unwrap(),
+            "a publisher delayed beyond cleanup must not expose a deleted generation"
+        );
+        assert_eq!(
+            infra_file_list::get(&key).await.unwrap().index_generation,
+            generation
+        );
+
+        crate::compact::jobs_test_support::retry_busy("delete_parquet_file", || {
+            delete_parquet_file("", &key, false)
+        })
+        .await;
+        assert!(
+            !infra_file_list::contains(&key).await.unwrap(),
+            "the file_list row must be removed"
+        );
+        let pending = infra_file_list::list_deleted().await.unwrap();
+        let tombstone = pending
+            .iter()
+            .find(|entry| entry.file == key)
+            .expect("retired data row must have a deletion tombstone");
+        assert_eq!(tombstone.index_generation, generation);
+        let swept = crate::compact::deleted::delete(
+            &org,
+            config::utils::time::now_micros() + config::utils::time::hour_micros(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(swept, 1);
+        assert!(
+            infra::storage::head("", &key).await.is_err(),
+            "the .vix data object must be deleted"
+        );
+        assert!(
+            infra::storage::head("", &sidecar).await.is_err(),
+            "the .vxi sidecar object must be deleted with it"
+        );
+
+        // idempotent: both objects already gone (the external-delete case)
+        crate::compact::jobs_test_support::retry_busy("repeat delete_parquet_file", || {
+            delete_parquet_file("", &key, false)
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -539,5 +730,45 @@ mod tests {
         assert_eq!(stats.original_size, 10000); // 5000 + 5000
         assert_eq!(stats.compressed_size, 5000); // 2500 + 2500
         assert_eq!(stats.idx_scan_size, 500); // 250 + 250
+    }
+
+    #[test]
+    fn test_sort_dedup_file_ids_with_file() {
+        let mut files = vec![
+            infra_file_list::FileIdWithFile {
+                id: 2,
+                file: "second.parquet".to_string(),
+                records: 20,
+                original_size: 200,
+                deleted: false,
+                bloom_ver: None,
+            },
+            infra_file_list::FileIdWithFile {
+                id: 1,
+                file: "first.parquet".to_string(),
+                records: 10,
+                original_size: 100,
+                deleted: false,
+                bloom_ver: None,
+            },
+            infra_file_list::FileIdWithFile {
+                id: 2,
+                file: "second.parquet".to_string(),
+                records: 20,
+                original_size: 200,
+                deleted: false,
+                bloom_ver: None,
+            },
+        ];
+
+        sort_dedup_file_ids_with_file(&mut files);
+
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].id, 1);
+        assert_eq!(files[0].file, "first.parquet");
+        assert_eq!(files[1].id, 2);
+        assert_eq!(files[1].records, 20);
+        assert_eq!(files[1].original_size, 200);
+        assert!(!files[1].deleted);
     }
 }

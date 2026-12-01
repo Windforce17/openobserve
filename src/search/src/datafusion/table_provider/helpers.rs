@@ -15,11 +15,13 @@
 
 use std::{ops::Range, sync::Arc};
 
-use arrow::buffer::BooleanBuffer;
-use arrow_schema::{DataType, SchemaRef};
-use config::{FileFormat, TIMESTAMP_COL_NAME, meta::stream::FileSelection};
+use arrow_schema::SchemaRef;
+use config::{
+    FileFormat, TIMESTAMP_COL_NAME,
+    meta::stream::{FileSelection, RowIdBitmap},
+};
 use datafusion::{
-    common::{DataFusionError, Result, project_schema, stats::Precision},
+    common::{DataFusionError, Result, stats::Precision},
     datasource::{listing::PartitionedFile, physical_plan::parquet::ParquetAccessPlan},
     logical_expr::Operator,
     parquet::arrow::arrow_reader::RowSelection,
@@ -32,39 +34,58 @@ use datafusion::{
     },
     scalar::ScalarValue,
 };
-use hashbrown::HashMap;
 #[cfg(feature = "enterprise")]
 use o2_enterprise::enterprise::search::sampling::execution::generate_row_group_access_plan;
-#[cfg(all(feature = "enterprise", feature = "vortex"))]
-use o2_enterprise::enterprise::search::vortex::generate_vortex_access_plan;
 
-use crate::{datafusion::storage, index::IndexCondition};
+use crate::{
+    datafusion::{
+        storage, vix_format::VixScanSelection, vortex_support::generate_vortex_access_plan,
+    },
+    index::IndexCondition,
+};
 
-/// Row group size used by writers before the `row_group_size` puffin property
-/// existed. Any .ttv file without the property was produced with this value.
+/// Fallback row-group size when a file's scan selection carries none.
 const LEGACY_ROW_GROUP_SIZE: usize = 1024 * 1024;
 
-/// Attach the access plan for this file as a typed [`PartitionedFile`] extension.
-pub fn generate_access_plan(file: &mut PartitionedFile) {
+/// Attach the access plan and report whether it enforces an exact selection.
+/// A missing/unsupported access plan must retain the residual predicate.
+pub fn generate_access_plan(file: &mut PartitionedFile) -> bool {
     let Some(storage::file_list::ScanSelection {
         selection,
         row_group_size,
+        exact,
+        native_predicate,
     }) = storage::file_list::get_scan_selection(file.path().as_ref())
     else {
-        return;
+        return false;
     };
 
     let Some(file_format) = FileFormat::from_extension(file.path().as_ref()) else {
-        return;
+        return false;
     };
-
-    match file_format {
+    if file_format == FileFormat::Vix {
+        let row_ids = match &selection {
+            Some(FileSelection::Rows(rows)) if !rows.selects_all() => Some(Arc::clone(rows)),
+            _ => None,
+        };
+        file.extensions.insert(VixScanSelection {
+            row_ids,
+            native_predicate,
+        });
+    }
+    let Some(selection) = selection else {
+        return false;
+    };
+    let applied = match file_format {
         FileFormat::Parquet => match selection {
             FileSelection::Rows(row_ids) => {
                 if let Some(access_plan) =
                     generate_parquet_access_plan(file, &row_ids, row_group_size)
                 {
                     file.extensions.insert(access_plan);
+                    true
+                } else {
+                    false
                 }
             }
             #[cfg(feature = "enterprise")]
@@ -77,29 +98,44 @@ pub fn generate_access_plan(file: &mut PartitionedFile) {
                         file.path().as_ref(),
                     );
                     file.extensions.insert_arc(access_plan);
+                    true
+                } else {
+                    false
                 }
             }
             #[cfg(not(feature = "enterprise"))]
-            FileSelection::RowGroups(_) => {}
+            FileSelection::RowGroups(_) => false,
         },
-        #[cfg(all(feature = "enterprise", feature = "vortex"))]
         FileFormat::Vortex => match selection {
             FileSelection::Rows(row_ids) => {
                 if let Some(access_plan) = generate_vortex_access_plan(&row_ids) {
                     file.extensions.insert(access_plan);
                 }
+                true
             }
-            // row-group sampling is parquet only; vortex falls back to a full scan
-            FileSelection::RowGroups(_) => {}
+            FileSelection::RowGroups(_) => false,
         },
-        #[cfg(not(all(feature = "enterprise", feature = "vortex")))]
-        FileFormat::Vortex => {}
+        // The bitmap universe is validated against the file by vix_search.
+        // Strategy-only extensions above do not prove selection exactness.
+        FileFormat::Vix => match selection {
+            FileSelection::Rows(_) => true,
+            FileSelection::RowGroups(_) => false,
+        },
+    };
+    if applied && let Some(statistics) = &mut file.statistics {
+        let statistics = Arc::make_mut(statistics);
+        statistics.num_rows = statistics.num_rows.to_inexact();
+        statistics.total_byte_size = statistics.total_byte_size.to_inexact();
+        for column in &mut statistics.column_statistics {
+            *column = std::mem::take(column).to_inexact();
+        }
     }
+    applied && exact
 }
 
 fn generate_parquet_access_plan(
     file: &PartitionedFile,
-    row_ids: &BooleanBuffer,
+    row_ids: &RowIdBitmap,
     row_group_size: Option<u32>,
 ) -> Option<ParquetAccessPlan> {
     let (num_rows, row_group_size) = parquet_file_layout(file, row_group_size)?;
@@ -109,7 +145,7 @@ fn generate_parquet_access_plan(
     let mut row_group_selection =
         RowGroupSelectionBuilder::new(&mut access_plan, row_group_size, num_rows);
 
-    for (start, end) in row_ids.set_slices() {
+    for (start, end) in row_ids.runs() {
         if end > num_rows {
             unreachable!("row_ids set slice end {end} exceeds num_rows {num_rows}");
         }
@@ -207,30 +243,55 @@ fn parquet_file_layout(
     Some((num_rows, row_group_size))
 }
 
-pub fn apply_projection(
-    schema: &SchemaRef,
-    diff_rules: &HashMap<String, DataType>,
-    projection: Option<&Vec<usize>>,
-    memory_exec: Arc<dyn ExecutionPlan>,
+/// Adapt a RAW memtable scan to the PLAN schema, per streamed batch:
+/// - a plan field present in the raw input becomes a column reference (cast when the types differ,
+///   e.g. Utf8 -> Utf8View),
+/// - `_source` is SYNTHESIZED from the raw input's own columns ([`SynthesizeSourceExpr`]; cast to
+///   the plan's type when it is not Utf8) — lazily, so a star query pays for one batch at a time
+///   instead of the memtable's whole JSON image (eager synthesis OOMKilled prod ingesters,
+///   2026-07-30),
+/// - a plan field absent from the raw input becomes a typed NULL literal.
+///
+/// `plan_indices` selects WHICH plan-schema fields the output carries (in
+/// the given order) — the caller passes the union of the requested
+/// projection and the filter columns.
+pub fn adapt_memtable_projection(
+    plan_schema: &SchemaRef,
+    plan_indices: &[usize],
+    raw_input: Arc<dyn ExecutionPlan>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    if diff_rules.is_empty() {
-        return Ok(memory_exec);
-    }
-    let projected_schema = project_schema(schema, projection)?;
-    let mut exprs: Vec<(Arc<dyn PhysicalExpr>, String)> =
-        Vec::with_capacity(projected_schema.fields().len());
-    for (idx, field) in projected_schema.fields().iter().enumerate() {
+    use crate::datafusion::source_synthesis::SynthesizeSourceExpr;
+
+    let raw_schema = raw_input.schema();
+    let mut exprs: Vec<(Arc<dyn PhysicalExpr>, String)> = Vec::with_capacity(plan_indices.len());
+    for &plan_idx in plan_indices {
+        let field = plan_schema.field(plan_idx);
         let name = field.name().to_string();
-        let col = Arc::new(datafusion::physical_expr::expressions::Column::new(
-            &name, idx,
-        ));
-        if let Some(data_type) = diff_rules.get(&name) {
-            exprs.push((Arc::new(CastExpr::new(col, data_type.clone(), None)), name));
+        let base: Arc<dyn PhysicalExpr> = if let Ok(raw_idx) = raw_schema.index_of(&name) {
+            Arc::new(datafusion::physical_expr::expressions::Column::new(
+                &name, raw_idx,
+            ))
+        } else if name == vortex_index::SOURCE_COL_NAME {
+            Arc::new(SynthesizeSourceExpr::from_file_schema(raw_schema.as_ref()))
         } else {
-            exprs.push((col, name));
-        }
+            let scalar = datafusion::scalar::ScalarValue::try_from(field.data_type())?;
+            exprs.push((
+                Arc::new(datafusion::physical_expr::expressions::Literal::new(scalar)),
+                name,
+            ));
+            continue;
+        };
+        // match the plan's type exactly — the synthesized column is Utf8 and
+        // raw columns may predate a type evolution; an uncast mismatch breaks
+        // IPC encoding ("Missing variadic count for Utf8View column")
+        let expr = if base.data_type(raw_schema.as_ref())? == *field.data_type() {
+            base
+        } else {
+            Arc::new(CastExpr::new(base, field.data_type().clone(), None))
+        };
+        exprs.push((expr, name));
     }
-    Ok(Arc::new(ProjectionExec::try_new(exprs, memory_exec)?))
+    Ok(Arc::new(ProjectionExec::try_new(exprs, raw_input)?))
 }
 
 pub fn apply_combined_filter(
@@ -239,7 +300,7 @@ pub fn apply_combined_filter(
     schema: &arrow_schema::Schema,
     fst_fields: &[String],
     exec_plan: Arc<dyn ExecutionPlan>,
-    filter_projection: Option<&Vec<usize>>,
+    filter_projection: Option<&[usize]>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     if index_condition.is_none() && timestamp_filter.is_none() {
         return Ok(exec_plan);
@@ -281,7 +342,7 @@ pub fn apply_combined_filter(
 
     Ok(Arc::new(
         FilterExecBuilder::new(combined_expr, exec_plan)
-            .apply_projection(filter_projection.cloned())?
+            .apply_projection(filter_projection.map(<[usize]>::to_vec))?
             .build()?,
     ))
 }
@@ -301,11 +362,66 @@ mod tests {
         file
     }
 
+    #[tokio::test]
+    async fn strategy_only_files_retain_residual_and_all_row_selections_prove_exactness() {
+        use config::meta::{
+            search::StorageType,
+            stream::{FileKey, NativePredicateStrategy},
+        };
+        let schema = Arc::new(Schema::empty());
+        let mut strategy_only = FileKey::from_file_name("strategy.vix");
+        strategy_only.native_predicate = NativePredicateStrategy::NativeStringEq;
+        // Even stale/excessively optimistic exactness cannot turn a strategy
+        // without a usable row selection into proof of the predicate.
+        strategy_only.selection_exact = true;
+        let mut all_rows = FileKey::from_file_name("all.vix");
+        all_rows.native_predicate = NativePredicateStrategy::DirectResidual;
+        all_rows.selection_exact = true;
+        all_rows.selection = Some(FileSelection::Rows(Arc::new(RowIdBitmap::from_row_ids(
+            3,
+            [0, 1, 2],
+        ))));
+        let mut selected = all_rows.clone();
+        selected.key = "selected.vix".into();
+        selected.selection = Some(FileSelection::Rows(Arc::new(RowIdBitmap::from_row_ids(
+            3,
+            [1],
+        ))));
+        storage::file_list::set(
+            "access-strategies",
+            "access-strategies",
+            "s",
+            "vix",
+            vec![strategy_only, all_rows, selected],
+            StorageType::Memory,
+            schema,
+        )
+        .await;
+        let objects = storage::file_list::get("access-strategies/schema=s/format=vix").unwrap();
+        for (object, exact, expected_rows) in [
+            (&objects[0], false, None),
+            (&objects[1], true, None),
+            (&objects[2], true, Some(vec![1])),
+        ] {
+            let mut file = PartitionedFile::new(object.location.to_string(), object.size);
+            assert_eq!(generate_access_plan(&mut file), exact);
+            let selection = file.extensions.get::<VixScanSelection>().unwrap();
+            assert_eq!(
+                selection
+                    .row_ids
+                    .as_ref()
+                    .map(|rows| rows.iter().collect::<Vec<_>>()),
+                expected_rows
+            );
+        }
+        storage::file_list::clear("access-strategies");
+    }
+
     #[test]
     fn test_generate_parquet_access_plan_from_sorted_row_ids() {
         // 10 rows, row groups of 4: rg0=[0..4), rg1=[4..8), rg2=[8..10)
         let file = make_partitioned_file(10);
-        let row_ids = BooleanBuffer::from_iter((0..10u32).map(|i| [0u32, 1, 5, 9].contains(&i)));
+        let row_ids = RowIdBitmap::from_row_ids(10, [0u32, 1, 5, 9]);
 
         let plan = generate_parquet_access_plan(&file, &row_ids, Some(4)).unwrap();
 
@@ -336,7 +452,7 @@ mod tests {
     fn test_generate_parquet_access_plan_skips_untouched_row_groups() {
         // only the middle row group has matches
         let file = make_partitioned_file(12);
-        let row_ids = BooleanBuffer::from_iter((0..12u32).map(|i| [4u32, 5, 6, 7].contains(&i)));
+        let row_ids = RowIdBitmap::from_row_ids(12, [4u32, 5, 6, 7]);
 
         let plan = generate_parquet_access_plan(&file, &row_ids, Some(4)).unwrap();
 
@@ -349,7 +465,7 @@ mod tests {
     #[test]
     fn test_generate_parquet_access_plan_keeps_disjoint_ranges_in_same_row_group() {
         let file = make_partitioned_file(8);
-        let row_ids = BooleanBuffer::from_iter((0..8u32).map(|i| [0u32, 2].contains(&i)));
+        let row_ids = RowIdBitmap::from_row_ids(8, [0u32, 2]);
 
         let plan = generate_parquet_access_plan(&file, &row_ids, Some(4)).unwrap();
 
@@ -372,7 +488,7 @@ mod tests {
         // a consecutive run 2..=5 spans rg0 [0..4) and rg1 [4..8); it must be
         // split at the boundary so both row groups get their own selection
         let file = make_partitioned_file(10);
-        let row_ids = BooleanBuffer::from_iter((0..10u32).map(|i| [2u32, 3, 4, 5].contains(&i)));
+        let row_ids = RowIdBitmap::from_row_ids(10, [2u32, 3, 4, 5]);
 
         let plan = generate_parquet_access_plan(&file, &row_ids, Some(4)).unwrap();
 
@@ -408,19 +524,6 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_projection_empty_diff_rules_returns_input() {
-        use hashbrown::HashMap;
-
-        let exec = make_exec();
-        let schema = exec.schema();
-        let diff_rules: HashMap<String, DataType> = HashMap::new();
-        let result = apply_projection(&schema, &diff_rules, None, exec.clone());
-        assert!(result.is_ok());
-        let plan = result.unwrap();
-        assert_eq!(plan.name(), "EmptyExec");
-    }
-
-    #[test]
     fn test_apply_combined_filter_timestamp_only_wraps_filter() {
         use arrow_schema::{Field, Schema};
         let schema = Arc::new(Schema::new(vec![
@@ -434,20 +537,5 @@ mod tests {
         let result = apply_combined_filter(None, Some((1000, 2000)), &schema_ref, &[], exec, None);
         assert!(result.is_ok());
         assert_eq!(result.unwrap().name(), "FilterExec");
-    }
-
-    #[test]
-    fn test_apply_projection_with_diff_rules_produces_projection() {
-        use arrow_schema::{Field, Schema};
-        use hashbrown::HashMap;
-        let schema = Arc::new(Schema::new(vec![Field::new("col", DataType::Utf8, false)]));
-        let exec = Arc::new(datafusion::physical_plan::empty::EmptyExec::new(
-            schema.clone(),
-        )) as Arc<dyn ExecutionPlan>;
-        let mut diff_rules: HashMap<String, DataType> = HashMap::new();
-        diff_rules.insert("col".to_string(), DataType::LargeUtf8);
-        let result = apply_projection(&schema, &diff_rules, None, exec);
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap().name(), "ProjectionExec");
     }
 }

@@ -37,6 +37,7 @@ pub mod enrichment_exec;
 pub mod node;
 pub mod remote_scan_exec;
 pub mod rewrite;
+pub mod time_bound;
 
 mod utils;
 
@@ -124,6 +125,30 @@ mod tests {
         }
     }
     impl ExecutionPlan for MockExecPlan {
+        // Still required by DF56; callers use replace_children.
+        fn with_new_children(
+            self: Arc<Self>,
+            children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+            self.replace_children(
+                children,
+                datafusion::physical_plan::execution_plan::ReplaceChildrenOptions::new(
+                    datafusion::physical_plan::execution_plan::ChildrenPropertiesMode::Recompute,
+                ),
+            )
+        }
+
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(
+                &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+            ) -> datafusion::common::Result<
+                datafusion::common::tree_node::TreeNodeRecursion,
+            >,
+        ) -> datafusion::common::Result<datafusion::common::tree_node::TreeNodeRecursion> {
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        }
+
         fn name(&self) -> &'static str {
             "NewEmptyExec"
         }
@@ -133,9 +158,10 @@ mod tests {
         fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
             vec![]
         }
-        fn with_new_children(
+        fn replace_children(
             self: Arc<Self>,
             _: Vec<Arc<dyn ExecutionPlan>>,
+            _options: datafusion::physical_plan::execution_plan::ReplaceChildrenOptions,
         ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
             Ok(self)
         }

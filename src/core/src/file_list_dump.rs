@@ -15,7 +15,7 @@
 
 use std::sync::{Arc, LazyLock as Lazy};
 
-use arrow::array::{BooleanArray, Int64Array, RecordBatch, StringArray};
+use arrow::array::{Array, BooleanArray, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use config::{
     get_config, ider,
@@ -27,7 +27,7 @@ use config::{
 use hashbrown::HashMap;
 use infra::{
     errors,
-    file_list::{FileId, FileRecord, calculate_max_ts_upper_bound},
+    file_list::{FileId, FileIdWithFile, FileRecord, calculate_max_ts_upper_bound},
 };
 use itertools::Itertools;
 use rayon::slice::ParallelSliceMut;
@@ -53,6 +53,7 @@ pub static FILE_LIST_SCHEMA: Lazy<Arc<Schema>> = Lazy::new(|| {
         Field::new("original_size", DataType::Int64, false),
         Field::new("compressed_size", DataType::Int64, false),
         Field::new("index_size", DataType::Int64, false),
+        Field::new("index_generation", DataType::Int64, false),
         Field::new("bloom_ver", DataType::Int64, false),
         Field::new("updated_at", DataType::Int64, false),
     ]))
@@ -61,6 +62,7 @@ pub static FILE_LIST_SCHEMA: Lazy<Arc<Schema>> = Lazy::new(|| {
 enum QueryType {
     FileRecord,
     FileId,
+    FileIdWithFile,
 }
 
 macro_rules! get_col {
@@ -89,11 +91,16 @@ pub fn record_batch_to_file_record(rb: RecordBatch) -> Vec<FileRecord> {
     get_col!(original_size_col, "original_size", Int64Array, rb);
     get_col!(compressed_size_col, "compressed_size", Int64Array, rb);
     get_col!(index_size_col, "index_size", Int64Array, rb);
+    // Generation is optional on read for legacy dumps and may be nullable
+    // after schema reconciliation. Both missing and null mean generation 0.
+    let index_generation_col = rb
+        .column_by_name("index_generation")
+        .and_then(|c| c.as_any().downcast_ref::<Int64Array>());
     get_col!(updated_at_col, "updated_at", Int64Array, rb);
     // bloom_ver is OPTIONAL on read — dump parquets written before the
     // bloom-filter pruning layer was added don't have this column.
     // Missing → 0 (the "no .bf" sentinel), so search for those legacy
-    // rows falls through to the original tantivy path.
+    // rows falls through to the non-bloom path.
     let bloom_ver_col = rb
         .column_by_name("bloom_ver")
         .and_then(|c| c.as_any().downcast_ref::<Int64Array>());
@@ -114,6 +121,10 @@ pub fn record_batch_to_file_record(rb: RecordBatch) -> Vec<FileRecord> {
             original_size: original_size_col.value(idx),
             compressed_size: compressed_size_col.value(idx),
             index_size: index_size_col.value(idx),
+            index_generation: index_generation_col
+                .filter(|c| !c.is_null(idx))
+                .map(|c| c.value(idx))
+                .unwrap_or(0),
             bloom_ver: bloom_ver_col.map(|c| c.value(idx)).unwrap_or(0),
             updated_at: updated_at_col.value(idx),
         };
@@ -136,8 +147,31 @@ fn record_batch_to_file_id(rb: RecordBatch) -> Vec<FileId> {
             records: records_col.value(idx),
             original_size: original_size_col.value(idx),
             deleted: false,
+            bloom_ver: None,
         };
         ret.push(t);
+    }
+    ret.par_sort_unstable_by_key(|f| f.id);
+    ret.dedup_by_key(|f| f.id);
+    ret
+}
+
+fn record_batch_to_file_id_with_file(rb: RecordBatch) -> Vec<FileIdWithFile> {
+    get_col!(id_col, "id", Int64Array, rb);
+    get_col!(file_col, "file", StringArray, rb);
+    get_col!(records_col, "records", Int64Array, rb);
+    get_col!(original_size_col, "original_size", Int64Array, rb);
+
+    let mut ret = Vec::with_capacity(rb.num_rows());
+    for idx in 0..rb.num_rows() {
+        ret.push(FileIdWithFile {
+            id: id_col.value(idx),
+            file: file_col.value(idx).to_string(),
+            records: records_col.value(idx),
+            original_size: original_size_col.value(idx),
+            deleted: false,
+            bloom_ver: None,
+        });
     }
     ret.par_sort_unstable_by_key(|f| f.id);
     ret.dedup_by_key(|f| f.id);
@@ -327,6 +361,39 @@ pub async fn query_ids(
     Ok(ret)
 }
 
+pub async fn query_ids_with_file(
+    trace_id: &str,
+    org_id: &str,
+    stream_type: StreamType,
+    stream_name: &str,
+    range: (i64, i64),
+) -> Result<Vec<FileIdWithFile>, errors::Error> {
+    let cfg = get_config();
+    if !cfg.compact.file_list_dump_enabled {
+        return Ok(vec![]);
+    }
+    let start = std::time::Instant::now();
+    let batches = query_inner(
+        trace_id,
+        org_id,
+        stream_type,
+        stream_name,
+        range,
+        &[],
+        QueryType::FileIdWithFile,
+    )
+    .await?;
+    let ret = batches
+        .into_iter()
+        .flat_map(record_batch_to_file_id_with_file)
+        .collect();
+    log::info!(
+        "[FILE_LIST_DUMP {trace_id}] query_ids_with_file took {} ms",
+        start.elapsed().as_millis()
+    );
+    Ok(ret)
+}
+
 async fn query_inner(
     trace_id: &str,
     org_id: &str,
@@ -344,7 +411,6 @@ async fn query_inner(
         &dump_stream_name,
         PartitionTimeLevel::Hourly,
         range,
-        None,
     )
     .await?;
     if dump_files.is_empty() {
@@ -357,6 +423,7 @@ async fn query_inner(
     let fields = match query_type {
         QueryType::FileRecord => "*",
         QueryType::FileId => "id, records, original_size",
+        QueryType::FileIdWithFile => "id, file, records, original_size",
     };
     let query = if !ids.is_empty() && ids.len() <= 1000 {
         format!(
@@ -698,6 +765,41 @@ mod tests {
         assert_eq!(file_ids[1].id, 102);
     }
 
+    #[test]
+    fn test_record_batch_to_file_id_with_file_conversion_and_deduplication() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("file", DataType::Utf8, false),
+            Field::new("records", DataType::Int64, false),
+            Field::new("original_size", DataType::Int64, false),
+        ]));
+        let rb = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![102, 101, 101])),
+                Arc::new(StringArray::from(vec![
+                    "second.parquet",
+                    "first.parquet",
+                    "first.parquet",
+                ])),
+                Arc::new(Int64Array::from(vec![2000, 1000, 1000])),
+                Arc::new(Int64Array::from(vec![20000, 10000, 10000])),
+            ],
+        )
+        .unwrap();
+
+        let files = record_batch_to_file_id_with_file(rb);
+
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].id, 101);
+        assert_eq!(files[0].file, "first.parquet");
+        assert_eq!(files[0].records, 1000);
+        assert_eq!(files[0].original_size, 10000);
+        assert!(!files[0].deleted);
+        assert_eq!(files[1].id, 102);
+        assert_eq!(files[1].file, "second.parquet");
+    }
+
     fn create_test_stats_record_batch() -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![
             Field::new("stream", DataType::Utf8, false),
@@ -810,7 +912,7 @@ mod tests {
 
     /// A dump parquet written before the bloom-filter pruning layer was
     /// added has no `bloom_ver` column. The reader must tolerate that and
-    /// default the field to 0 so search just falls back to tantivy for
+    /// default the field to 0 so search just takes the non-bloom path for
     /// those legacy rows instead of panicking.
     #[test]
     fn test_legacy_dump_without_bloom_ver_column_reads_with_zero() {
@@ -858,53 +960,37 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].id, 7);
         assert_eq!(records[0].bloom_ver, 0);
+        assert_eq!(records[0].index_generation, 0);
     }
 
     #[test]
     fn test_generate_dump_stream_name() {
-        // Test with different stream types
         let result = generate_dump_stream_name(StreamType::Logs, "my_stream");
         assert_eq!(result, "my_stream_logs");
-
         let result = generate_dump_stream_name(StreamType::Metrics, "metric_stream");
         assert_eq!(result, "metric_stream_metrics");
-
         let result = generate_dump_stream_name(StreamType::Traces, "trace_stream");
         assert_eq!(result, "trace_stream_traces");
-
-        // Test with stream name containing special characters
         let result = generate_dump_stream_name(StreamType::Logs, "my-stream_2024");
         assert_eq!(result, "my-stream_2024_logs");
-
-        // Test with empty stream name
         let result = generate_dump_stream_name(StreamType::Logs, "");
         assert_eq!(result, "_logs");
     }
 
     #[test]
     fn test_file_list_schema() {
-        // Verify the schema has the expected fields
         let schema = FILE_LIST_SCHEMA.clone();
-
-        // 14 historical fields + bloom_ver + updated_at = 16
-        assert_eq!(schema.fields().len(), 16);
-
-        // Check key field names and types
+        assert_eq!(schema.fields().len(), 17);
         assert_eq!(schema.field(0).name(), "id");
         assert_eq!(schema.field(0).data_type(), &DataType::Int64);
-
         assert_eq!(schema.field(1).name(), "account");
         assert_eq!(schema.field(1).data_type(), &DataType::Utf8);
-
         assert_eq!(schema.field(2).name(), "org");
         assert_eq!(schema.field(2).data_type(), &DataType::Utf8);
-
         assert_eq!(schema.field(3).name(), "stream");
         assert_eq!(schema.field(3).data_type(), &DataType::Utf8);
-
         assert_eq!(schema.field(6).name(), "deleted");
         assert_eq!(schema.field(6).data_type(), &DataType::Boolean);
-
         assert_eq!(schema.field(7).name(), "flattened");
         assert_eq!(schema.field(7).data_type(), &DataType::Boolean);
     }
@@ -1007,26 +1093,20 @@ mod tests {
 
     #[test]
     fn test_generate_dump_stream_name_with_various_stream_types() {
-        // Test all stream types
         let stream_types = vec![
             (StreamType::Logs, "logs"),
             (StreamType::Metrics, "metrics"),
             (StreamType::Traces, "traces"),
         ];
-
         for (stream_type, suffix) in stream_types {
             let result = generate_dump_stream_name(stream_type, "test");
-            assert_eq!(result, format!("test_{}", suffix));
+            assert_eq!(result, format!("test_{suffix}"));
         }
     }
 
     #[test]
     fn test_file_list_schema_field_ordering() {
         let schema = FILE_LIST_SCHEMA.clone();
-
-        // Verify the exact order of fields. `bloom_ver` was inserted
-        // between `index_size` and `updated_at` when the bloom-filter
-        // pruning layer landed.
         let expected_fields = vec![
             ("id", DataType::Int64),
             ("account", DataType::Utf8),
@@ -1042,10 +1122,10 @@ mod tests {
             ("original_size", DataType::Int64),
             ("compressed_size", DataType::Int64),
             ("index_size", DataType::Int64),
+            ("index_generation", DataType::Int64),
             ("bloom_ver", DataType::Int64),
             ("updated_at", DataType::Int64),
         ];
-
         for (i, (name, dtype)) in expected_fields.iter().enumerate() {
             assert_eq!(schema.field(i).name(), name);
             assert_eq!(schema.field(i).data_type(), dtype);
@@ -1068,13 +1148,10 @@ mod tests {
 
     #[test]
     fn test_record_batch_to_file_record_consistency() {
-        // Create batch twice and verify results are consistent
         let rb1 = create_test_record_batch();
         let rb2 = create_test_record_batch();
-
         let records1 = record_batch_to_file_record(rb1);
         let records2 = record_batch_to_file_record(rb2);
-
         assert_eq!(records1.len(), records2.len());
         for (r1, r2) in records1.iter().zip(records2.iter()) {
             assert_eq!(r1.id, r2.id);
@@ -1082,6 +1159,26 @@ mod tests {
             assert_eq!(r1.org, r2.org);
             assert_eq!(r1.stream, r2.stream);
         }
+    }
+
+    #[test]
+    fn test_record_batch_to_file_record_null_generation_defaults_to_zero() {
+        let legacy = create_test_record_batch();
+        let mut fields = legacy.schema().fields().iter().cloned().collect::<Vec<_>>();
+        fields.insert(
+            14,
+            Arc::new(Field::new("index_generation", DataType::Int64, true)),
+        );
+        let mut columns = legacy.columns().to_vec();
+        columns.insert(
+            14,
+            Arc::new(Int64Array::from(vec![Some(9), None, Some(11)])),
+        );
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+        let records = record_batch_to_file_record(batch);
+        assert_eq!(records[0].index_generation, 9);
+        assert_eq!(records[1].index_generation, 0);
+        assert_eq!(records[2].index_generation, 11);
     }
 
     #[test]

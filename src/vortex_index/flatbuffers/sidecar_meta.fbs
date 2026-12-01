@@ -1,0 +1,84 @@
+// Binary metadata of a VIX index sidecar (`.vxi`), stored as the puffin blob
+// `o2-vix-meta-v1`. It carries the tables a reader needs at open, which the
+// puffin footer also holds as JSON properties (`fields`, `dict_field_pages_v1`
+// and the `columns` list inside `data_footer_v1`). The JSON stays
+// authoritative for readers that do not know this blob.
+//
+// Compatibility rules:
+// - `format_version` is bumped only for a change an existing reader would
+//   misread. A reader that sees a version it does not know ignores the blob
+//   and parses the JSON properties.
+// - New optional data is added as new table fields at the end; FlatBuffers
+//   readers skip fields they do not know, so that needs no version bump.
+//
+// Versions:
+// - 1: the wide tables (`dict_field_pages`, `data_column_names`,
+//   `data_column_present_rows`).
+// - 2: each of those tables may instead be stored in its compact form
+//   (`dict_field_pages32`, `data_column_refs`, `data_column_present_rows32`).
+//   A version 1 reader would see such a table as empty, hence the bump. A
+//   writer uses the compact form of a table when every value fits and the
+//   wide form otherwise; a table is never stored in both forms.
+//
+// Regenerate the Rust module after editing (flatc must match the
+// `flatbuffers` crate version in Cargo.lock):
+//   flatc --rust --gen-all -o src/vortex_index/src/generated \
+//     src/vortex_index/flatbuffers/sidecar_meta.fbs
+
+namespace o2.vix.meta;
+
+// One entry of the dictionary field-page directory (`DictFieldPage`).
+struct FieldPage {
+  first_block: uint64;
+  block_end: uint64;
+  keys_start: uint64;
+  keys_end: uint64;
+  field_id: uint16;
+}
+
+// `FieldPage` with 32-bit offsets (version 2).
+struct FieldPage32 {
+  first_block: uint32;
+  block_end: uint32;
+  keys_start: uint32;
+  keys_end: uint32;
+  field_id: uint16;
+}
+
+table SidecarMeta {
+  format_version: uint16;
+
+  // The `fields` table in field-id order: `field_names[i]` and
+  // `field_types[i]` describe field id `i`. `field_types` bits:
+  // 1 = term, 2 = fts, 4 = cs, 8 = bloom, 16 = bf. Unknown bits are ignored.
+  field_names: [string];
+  field_types: [uint16];
+
+  // The dictionary field-page directory; absent when the sidecar has none.
+  has_dict_field_pages: bool;
+  dict_block_count: uint64;
+  dict_field_pages: [FieldPage];
+
+  // The data object's docs-column list; absent when the sidecar does not
+  // embed the data footer. `data_column_present_rows[i]` is the non-null row
+  // count of `data_column_names[i]`, or 2^64-1 when unknown.
+  has_data_columns: bool;
+  data_column_names: [string];
+  data_column_present_rows: [uint64];
+
+  // Version 2, compact forms.
+  //
+  // `dict_field_pages32` replaces `dict_field_pages`.
+  dict_field_pages32: [FieldPage32];
+  // `data_column_refs` replaces `data_column_names`: column `i` is named
+  // `field_names[r]` for `r = data_column_refs[i]` below the field count, and
+  // `data_column_extra_names[r - field count]` otherwise (a docs column that
+  // is not an index field).
+  data_column_refs: [uint32];
+  data_column_extra_names: [string];
+  // `data_column_present_rows32` replaces `data_column_present_rows`;
+  // 2^32-1 when unknown.
+  data_column_present_rows32: [uint32];
+}
+
+root_type SidecarMeta;

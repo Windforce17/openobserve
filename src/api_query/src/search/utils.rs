@@ -14,8 +14,7 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use config::{
-    ALL_VALUES_COL_NAME, ID_COL_NAME, INDEX_FIELD_NAME_FOR_ALL, ORIGINAL_DATA_COL_NAME,
-    TIMESTAMP_COL_NAME,
+    ID_COL_NAME, ORIGINAL_DATA_COL_NAME, TIMESTAMP_COL_NAME,
     meta::{sql::TableReferenceExt, stream::StreamType},
 };
 use hashbrown::HashMap;
@@ -24,6 +23,88 @@ use infra::errors::{Error, ErrorCodes};
 #[cfg(feature = "enterprise")]
 pub use crate::service::authz::{StreamPermissionResourceType, check_stream_permissions};
 use crate::service::search::sql::Sql;
+
+/// Wrap a oneshot search response future so a vanished HTTP/1.1 client
+/// cancels the query (#36/.83). H1 gives the server no mid-request
+/// disconnect signal for a pending oneshot handler — hyper notices only at
+/// write time — so a killed client left queries burning to completion. The
+/// fix trades on exactly that: once the future outlives `grace_secs`, the
+/// response switches to a STREAMED body that writes a single space every
+/// 2s while the search keeps running inside the stream. Leading whitespace
+/// is legal JSON, so parsers are unaffected. When the client is gone the
+/// heartbeat write fails, hyper drops the body stream, the search future
+/// drops with it, and the AbortOnDrop/admission chain cancels the query
+/// and frees its permit.
+///
+/// The trade (documented on the knob): entering heartbeat mode commits
+/// HTTP 200 — a later failure arrives in-body via the `code` field every
+/// response already carries. Queries finishing within the grace keep exact
+/// status semantics; `grace_secs == 0` disables wrapping entirely.
+pub async fn with_oneshot_heartbeat<F>(grace_secs: u64, fut: F) -> axum::response::Response
+where
+    F: std::future::Future<Output = axum::response::Response> + Send + 'static,
+{
+    use axum::{body::Body, http::header::CONTENT_TYPE, response::Response};
+    use bytes::Bytes;
+
+    if grace_secs == 0 {
+        return fut.await;
+    }
+    let mut fut = Box::pin(fut);
+    tokio::select! {
+        res = &mut fut => return res,
+        _ = tokio::time::sleep(std::time::Duration::from_secs(grace_secs)) => {}
+    }
+    log::info!(
+        "[oneshot-heartbeat] response exceeded the {grace_secs}s grace — streaming heartbeats; a client disconnect now cancels the search"
+    );
+
+    /// Distinguishes "stream dropped mid-flight (client gone)" from normal
+    /// completion in the logs — the observable for disconnect-cancel.
+    struct StreamProbe {
+        completed: bool,
+    }
+    impl Drop for StreamProbe {
+        fn drop(&mut self) {
+            if !self.completed {
+                log::info!(
+                    "[oneshot-heartbeat] response stream dropped before completion — client gone; the search future is cancelled with it"
+                );
+            }
+        }
+    }
+
+    let stream = async_stream::stream! {
+        let mut probe = StreamProbe { completed: false };
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(2));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await; // the first tick fires immediately — arm it
+        loop {
+            tokio::select! {
+                res = &mut fut => {
+                    probe.completed = true;
+                    // 256MB response-read ceiling: far above any real search
+                    // payload, and axum's own default is unbounded here
+                    match axum::body::to_bytes(res.into_body(), 256 * 1024 * 1024).await {
+                        Ok(bytes) => yield Ok::<_, std::io::Error>(bytes),
+                        Err(e) => yield Ok(Bytes::from(format!(
+                            "{{\"code\":500,\"message\":\"response body read error: {e}\"}}"
+                        ))),
+                    }
+                    break;
+                }
+                _ = ticker.tick() => {
+                    yield Ok(Bytes::from_static(b" "));
+                }
+            }
+        }
+    };
+    Response::builder()
+        .status(axum::http::StatusCode::OK)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from_stream(stream))
+        .expect("static heartbeat response parts are valid")
+}
 
 // ============================================================================
 // Query Validation Helpers
@@ -39,7 +120,7 @@ pub fn get_bool_from_request(query: &HashMap<String, String>, param_name: &str) 
         .unwrap_or(false)
 }
 
-/// Validates query fields against stream schema and User-Defined Schema (UDS)
+/// Validates query fields against the stream schema
 /// Returns Ok(()) if validation passes, or error if fields are invalid
 pub async fn validate_query_fields(
     org_id: &str,
@@ -76,13 +157,10 @@ pub async fn validate_query_fields(
             (stream_name.to_string(), fields)
         });
 
-    // Step 3: Validate target stream's fields against its own schema and UDS.
+    // Step 3: Validate target stream's fields against its own schema.
     let schema = infra::schema::get(org_id, &target_stream, stream_type)
         .await
         .map_err(|_| Error::ErrorCode(ErrorCodes::SearchStreamNotFound(target_stream.clone())))?;
-
-    let settings = infra::schema::get_settings(org_id, &target_stream, stream_type).await;
-    let uds_fields = infra::schema::get_stream_setting_defined_schema_fields(&settings);
 
     for field in target_fields {
         if is_system_field(&field) {
@@ -95,12 +173,6 @@ pub async fn validate_query_fields(
                 field
             ))));
         }
-
-        if !uds_fields.is_empty() && !uds_fields.contains(&field) {
-            return Err(Error::ErrorCode(ErrorCodes::SearchFieldNotFound(format!(
-                "{field}. Field exists but not in User-Defined Schema (UDS)",
-            ))));
-        }
     }
 
     Ok(())
@@ -108,11 +180,7 @@ pub async fn validate_query_fields(
 
 /// Checks if a field is a system field that should always be allowed
 fn is_system_field(field: &str) -> bool {
-    field == TIMESTAMP_COL_NAME
-        || field == INDEX_FIELD_NAME_FOR_ALL
-        || field == ID_COL_NAME
-        || field == ORIGINAL_DATA_COL_NAME
-        || field == ALL_VALUES_COL_NAME
+    field == TIMESTAMP_COL_NAME || field == ID_COL_NAME || field == ORIGINAL_DATA_COL_NAME
 }
 
 /// Guard that cancels an in-flight streaming search when the HTTP response is
@@ -156,25 +224,16 @@ impl Drop for SearchStreamGuard {
         }
         // The response stream was dropped before a terminal event was produced:
         // the client is gone. Cancel the still-running query so we stop burning
-        // resources on results nobody will read.
-        #[cfg(feature = "enterprise")]
-        {
-            let org_id = std::mem::take(&mut self.org_id);
-            let trace_id = std::mem::take(&mut self.trace_id);
-            log::info!(
-                "[trace_id {trace_id}] client disconnected before search finished, cancelling query"
-            );
-            tokio::spawn(async move {
-                super::query_manager::cancel_query_internal(&org_id, &trace_id).await;
-            });
-        }
-        #[cfg(not(feature = "enterprise"))]
-        log::debug!(
-            "[trace_id {}] client disconnected before search finished (org {}); \
-             query cancellation requires the enterprise build",
-            self.trace_id,
-            self.org_id
+        // resources on results nobody will read. (Since .81 this works on OSS
+        // too: cancel_query_internal fans out to the leader's abort registry.)
+        let org_id = std::mem::take(&mut self.org_id);
+        let trace_id = std::mem::take(&mut self.trace_id);
+        log::info!(
+            "[trace_id {trace_id}] client disconnected before search finished, cancelling query"
         );
+        tokio::spawn(async move {
+            super::query_manager::cancel_query_internal(&org_id, &trace_id).await;
+        });
     }
 }
 
@@ -227,132 +286,30 @@ mod tests {
     fn test_is_system_field() {
         // Test all system fields using constants
         assert!(is_system_field(config::TIMESTAMP_COL_NAME)); // "_timestamp"
-        assert!(is_system_field(config::INDEX_FIELD_NAME_FOR_ALL)); // "_all"
         assert!(is_system_field(config::ID_COL_NAME)); // "_o2_id"
         assert!(is_system_field(config::ORIGINAL_DATA_COL_NAME)); // "_original"
-        assert!(is_system_field(config::ALL_VALUES_COL_NAME)); // "_all_values"
 
         // Test non-system fields
+        assert!(!is_system_field("_all"));
+        assert!(!is_system_field("_all_values"));
         assert!(!is_system_field("custom_field"));
         assert!(!is_system_field("user_id"));
         assert!(!is_system_field("message")); // MESSAGE_COL_NAME is not a system field
         assert!(!is_system_field(""));
     }
-
-    #[tokio::test]
-    async fn test_validate_query_fields_join_with_mixed_uds() {
-        use arrow_schema::{DataType, Field, Schema};
-        use config::meta::stream::{StreamSettings, StreamType};
-        use infra::schema::{STREAM_SCHEMAS_LATEST, STREAM_SETTINGS, SchemaCache};
-
-        let org_id = "test_org_join_uds";
-        let stream_name_a = "oly";
-        let stream_name_b = "test1";
-        let stream_type = StreamType::Logs;
-
-        // Create schema for table "oly" with field "continent"
-        let schema_a = Schema::new(vec![
-            Field::new(config::TIMESTAMP_COL_NAME, DataType::Int64, false),
-            Field::new("continent", DataType::Utf8, true),
-        ]);
-
-        // Create schema for table "test1" with field "continent"
-        let schema_b = Schema::new(vec![
-            Field::new(config::TIMESTAMP_COL_NAME, DataType::Int64, false),
-            Field::new("continent", DataType::Utf8, true),
-        ]);
-
-        // Create cache keys
-        let cache_key_a = format!("{}/{}/{}", org_id, stream_type, stream_name_a);
-        let cache_key_b = format!("{}/{}/{}", org_id, stream_type, stream_name_b);
-
-        // Store schemas in cache
-        {
-            let mut w = STREAM_SCHEMAS_LATEST.write().await;
-            w.insert(cache_key_a.clone(), SchemaCache::new(schema_a));
-            w.insert(cache_key_b.clone(), SchemaCache::new(schema_b));
-        }
-
-        // Create UDS settings:
-        // - "oly" has UDS with "continent" field (allowed)
-        // - "test1" has UDS with "other_field" but NOT "continent" (should fail)
-        let settings_a = StreamSettings {
-            defined_schema_fields: vec!["continent".to_string()],
-            ..Default::default()
-        };
-
-        let settings_b = StreamSettings {
-            defined_schema_fields: vec!["other_field".to_string()], // UDS without continent
-            ..Default::default()
-        };
-
-        {
-            let mut w = STREAM_SETTINGS.write().await;
-            w.insert(cache_key_a.clone(), settings_a.clone());
-            w.insert(cache_key_b.clone(), settings_b.clone());
-
-            // Also update the atomic cache which is used by get_settings
-            let mut atomic_cache = hashbrown::HashMap::new();
-            atomic_cache.insert(cache_key_a.clone(), settings_a);
-            atomic_cache.insert(cache_key_b.clone(), settings_b);
-            infra::schema::set_stream_settings_atomic(atomic_cache);
-        }
-
-        // Test the JOIN query where:
-        // - a.continent is valid (exists in schema AND in UDS for "oly")
-        // - b.continent should FAIL (exists in schema but NOT in UDS for "test1")
-        let sql = r#"SELECT a.continent AS "namespace_a", b.continent AS "namespace_b"
-FROM "oly" AS a
-JOIN "test1" AS b"#;
-
-        // Validate both streams:
-        // - stream_name_a (oly) should pass (continent is in UDS)
-        // - stream_name_b (test1) should fail (continent is NOT in UDS)
-        let result_a = validate_query_fields(org_id, stream_name_a, stream_type, sql).await;
-        assert!(result_a.is_ok(), "Expected oly validation to pass");
-
-        let result = validate_query_fields(org_id, stream_name_b, stream_type, sql).await;
-
-        // Cleanup
-        {
-            let mut w = STREAM_SCHEMAS_LATEST.write().await;
-            w.remove(&cache_key_a);
-            w.remove(&cache_key_b);
-        }
-        {
-            let mut w = STREAM_SETTINGS.write().await;
-            w.remove(&cache_key_a);
-            w.remove(&cache_key_b);
-        }
-
-        // Assert that validation fails with the correct error
-        assert!(
-            result.is_err(),
-            "Expected validation to fail for JOIN with mixed UDS"
-        );
-
-        let err = result.unwrap_err();
-        let err_msg = format!("{:?}", err);
-        assert!(
-            err_msg.contains("continent") && err_msg.contains("User-Defined Schema"),
-            "Expected error about field not in UDS, got: {}",
-            err_msg
-        );
-    }
 }
 
 // ============================================================================
-// Query Field Validation Tests with UDS - Edge Cases Testing
+// Query Field Validation Tests - Edge Cases Testing
 // ============================================================================
 
 #[cfg(test)]
 mod validate_query_edge_cases {
-    //! Edge case tests for query field validation across different UDS configurations.
+    //! Edge case tests for query field validation against the stream schema.
     //!
     //! **Validation Strategy:** Based on DataFusion CLI testing,
     //! OpenObserve implements STRICT validation that aligns with DataFusion's behavior:
     //! - All fields must exist in the stream's schema
-    //! - All fields must be in the stream's UDS (if UDS is defined)
     //! - Validation is per-table in JOIN queries
     //! - Applies to all query types: SELECT, JOIN, subquery, CTE, UNION
 
@@ -362,8 +319,6 @@ mod validate_query_edge_cases {
         use arrow_schema::{DataType, Field, Schema};
         use config::meta::stream::{StreamSettings, StreamType};
         use infra::schema::{STREAM_SCHEMAS_LATEST, STREAM_SETTINGS, SchemaCache};
-
-        use super::*;
 
         /// Test context holding stream configurations
         pub(super) struct TestContext {
@@ -405,48 +360,8 @@ mod validate_query_edge_cases {
             ])
         }
 
-        /// UDS Configuration: No UDS defined (all fields allowed)
-        pub(super) fn uds_empty() -> StreamSettings {
-            StreamSettings::default()
-        }
-
-        /// UDS Configuration: UDS WITHOUT continent field
-        /// Fields: body, id, name, total_medals, unique_id
-        pub(super) fn uds_without_continent() -> StreamSettings {
-            StreamSettings {
-                defined_schema_fields: vec![
-                    "body".to_string(),
-                    "id".to_string(),
-                    "name".to_string(),
-                    "total_medals".to_string(),
-                    "unique_id".to_string(),
-                ],
-                ..Default::default()
-            }
-        }
-
-        /// UDS Configuration: UDS WITH continent field
-        /// Fields: body, continent, id, name, total_medals, unique_id
-        pub(super) fn uds_with_continent() -> StreamSettings {
-            StreamSettings {
-                defined_schema_fields: vec![
-                    "body".to_string(),
-                    "continent".to_string(),
-                    "id".to_string(),
-                    "name".to_string(),
-                    "total_medals".to_string(),
-                    "unique_id".to_string(),
-                ],
-                ..Default::default()
-            }
-        }
-
-        /// Initialize test context with schemas and UDS settings
-        pub(super) async fn init_test_context(
-            test_name: &str,
-            oly_uds: StreamSettings,
-            test1_uds: StreamSettings,
-        ) -> TestContext {
+        /// Initialize test context with schemas and default settings
+        pub(super) async fn init_test_context(test_name: &str) -> TestContext {
             let org_id = format!("test_org_{}", test_name);
             let stream_type = StreamType::Logs;
 
@@ -466,16 +381,16 @@ mod validate_query_edge_cases {
                 );
             }
 
-            // Setup UDS settings
+            // Setup settings
             {
                 let mut w = STREAM_SETTINGS.write().await;
-                w.insert(cache_key_oly.clone(), oly_uds.clone());
-                w.insert(cache_key_test1.clone(), test1_uds.clone());
+                w.insert(cache_key_oly.clone(), StreamSettings::default());
+                w.insert(cache_key_test1.clone(), StreamSettings::default());
 
                 // Update atomic cache
                 let mut atomic_cache = hashbrown::HashMap::new();
-                atomic_cache.insert(cache_key_oly.clone(), oly_uds);
-                atomic_cache.insert(cache_key_test1.clone(), test1_uds);
+                atomic_cache.insert(cache_key_oly.clone(), StreamSettings::default());
+                atomic_cache.insert(cache_key_test1.clone(), StreamSettings::default());
                 infra::schema::set_stream_settings_atomic(atomic_cache);
             }
 
@@ -486,392 +401,103 @@ mod validate_query_edge_cases {
                 cache_key_test1,
             }
         }
+    }
 
-        // ========================================================================
-        // Test 1: Basic SELECT Queries
-        // ========================================================================
+    use helpers::*;
 
-        #[tokio::test]
-        async fn test_basic_select_no_uds() {
-            let ctx = init_test_context(
-                "basic_no_uds",
-                uds_empty(), // oly: no UDS
-                uds_empty(), // test1: no UDS
-            )
-            .await;
+    #[tokio::test]
+    async fn test_basic_select_field_in_schema() {
+        let ctx = init_test_context("basic_in_schema").await;
 
-            let sql = r#"SELECT continent FROM "oly""#;
-            let result = validate_query_fields(&ctx.org_id, "oly", ctx.stream_type, sql).await;
+        let sql = r#"SELECT continent FROM "oly""#;
+        let result = validate_query_fields(&ctx.org_id, "oly", ctx.stream_type, sql).await;
 
-            ctx.cleanup().await;
+        ctx.cleanup().await;
 
-            // Should PASS: no UDS restrictions
-            println!("Basic SELECT (no UDS): {:?}", result);
-            assert!(result.is_ok(), "Should pass when no UDS is defined");
+        assert!(result.is_ok(), "Should pass when field is in the schema");
+    }
+
+    #[tokio::test]
+    async fn test_field_not_in_schema_rejected() {
+        // When the validated stream is not referenced by the SQL, validation
+        // falls back to checking every tracked column against that stream's
+        // schema — a column belonging to another stream must be rejected.
+        let ctx = init_test_context("field_not_in_schema").await;
+
+        // "continent" exists in oly's schema, but validating against "test1"
+        // after removing "continent" from test1's schema must fail.
+        {
+            use arrow_schema::{DataType, Field, Schema};
+            use infra::schema::{STREAM_SCHEMAS_LATEST, SchemaCache};
+            let slim_schema = Schema::new(vec![
+                Field::new(config::TIMESTAMP_COL_NAME, DataType::Int64, false),
+                Field::new("name", DataType::Utf8, true),
+            ]);
+            let mut w = STREAM_SCHEMAS_LATEST.write().await;
+            w.insert(ctx.cache_key_test1.clone(), SchemaCache::new(slim_schema));
         }
 
-        #[tokio::test]
-        async fn test_basic_select_old_uds_without_continent() {
-            let ctx =
-                init_test_context("basic_old_uds", uds_without_continent(), uds_empty()).await;
+        let sql = r#"SELECT continent FROM "oly""#;
+        let result = validate_query_fields(&ctx.org_id, "test1", ctx.stream_type, sql).await;
 
-            let sql = r#"SELECT continent FROM "oly""#;
-            let result = validate_query_fields(&ctx.org_id, "oly", ctx.stream_type, sql).await;
+        ctx.cleanup().await;
 
-            ctx.cleanup().await;
+        assert!(
+            result.is_err(),
+            "Should fail when field is not in the validated stream's schema"
+        );
+        let err_msg = format!("{:?}", result.unwrap_err());
+        assert!(
+            err_msg.contains("continent") && err_msg.contains("not found"),
+            "Expected field-not-found error, got: {err_msg}"
+        );
+    }
 
-            // Should FAIL: continent not in old UDS
-            println!("Basic SELECT (old UDS, no continent): {:?}", result);
-            assert!(result.is_err(), "Should fail when field not in UDS");
+    #[tokio::test]
+    async fn test_join_fields_in_both_schemas() {
+        let ctx = init_test_context("join_in_schemas").await;
 
-            let err_msg = format!("{:?}", result.unwrap_err());
-            assert!(err_msg.contains("continent") && err_msg.contains("User-Defined Schema"));
-        }
-
-        #[tokio::test]
-        async fn test_basic_select_new_uds_with_continent() {
-            let ctx = init_test_context(
-                "basic_new_uds",
-                uds_with_continent(), // oly: new UDS WITH continent
-                uds_empty(),
-            )
-            .await;
-
-            let sql = r#"SELECT continent FROM "oly""#;
-            let result = validate_query_fields(&ctx.org_id, "oly", ctx.stream_type, sql).await;
-
-            ctx.cleanup().await;
-
-            // Should PASS: continent is in new UDS
-            println!("Basic SELECT (new UDS with continent): {:?}", result);
-            assert!(result.is_ok(), "Should pass when field is in UDS");
-        }
-
-        // ========================================================================
-        // Test 2: JOIN Queries
-        // ========================================================================
-
-        #[tokio::test]
-        async fn test_join_both_no_uds() {
-            let ctx = init_test_context(
-                "join_both_no_uds",
-                uds_empty(), // oly: no UDS
-                uds_empty(), // test1: no UDS
-            )
-            .await;
-
-            let sql = r#"SELECT a.continent AS "oly_continent", b.continent AS "test1_continent"
+        let sql = r#"SELECT a.continent, b.name
 FROM "oly" AS a
-JOIN "test1" AS b ON a._timestamp = b._timestamp"#;
+JOIN "test1" AS b ON a.unique_id = b.unique_id"#;
+        let result_a = validate_query_fields(&ctx.org_id, "oly", ctx.stream_type, sql).await;
+        let result_b = validate_query_fields(&ctx.org_id, "test1", ctx.stream_type, sql).await;
 
-            let result_oly = validate_query_fields(&ctx.org_id, "oly", ctx.stream_type, sql).await;
-            let result_test1 =
-                validate_query_fields(&ctx.org_id, "test1", ctx.stream_type, sql).await;
+        ctx.cleanup().await;
 
-            ctx.cleanup().await;
+        assert!(result_a.is_ok(), "oly fields are all in schema");
+        assert!(result_b.is_ok(), "test1 fields are all in schema");
+    }
 
-            // Both should PASS: no UDS restrictions
-            println!(
-                "JOIN (both no UDS) - oly: {:?}, test1: {:?}",
-                result_oly, result_test1
-            );
-            assert!(
-                result_oly.is_ok() && result_test1.is_ok(),
-                "Should pass when no UDS"
-            );
-        }
+    #[tokio::test]
+    async fn test_cte_union_fields_in_schema() {
+        let ctx = init_test_context("cte_union_in_schema").await;
 
-        #[tokio::test]
-        async fn test_join_oly_old_uds_test1_no_uds() {
-            let ctx = init_test_context(
-                "join_mixed_uds",
-                uds_without_continent(), // oly: old UDS WITHOUT continent
-                uds_empty(),             // test1: no UDS
-            )
-            .await;
-
-            let sql = r#"SELECT a.continent AS "oly_continent", b.continent AS "test1_continent"
-FROM "oly" AS a
-JOIN "test1" AS b ON a._timestamp = b._timestamp"#;
-
-            let result_oly = validate_query_fields(&ctx.org_id, "oly", ctx.stream_type, sql).await;
-            let result_test1 =
-                validate_query_fields(&ctx.org_id, "test1", ctx.stream_type, sql).await;
-
-            ctx.cleanup().await;
-
-            // DataFusion uses STRICT validation: oly.continent not in UDS should fail
-            assert!(
-                result_oly.is_err(),
-                "Should fail when field not in oly's UDS"
-            );
-            assert!(
-                result_test1.is_ok(),
-                "Should pass for test1 (no UDS restrictions)"
-            );
-        }
-
-        #[tokio::test]
-        async fn test_join_both_new_uds() {
-            let ctx = init_test_context(
-                "join_both_new_uds",
-                uds_with_continent(), // oly: new UDS WITH continent
-                uds_with_continent(), // test1: new UDS WITH continent
-            )
-            .await;
-
-            let sql = r#"SELECT a.continent AS "oly_continent", b.continent AS "test1_continent"
-FROM "oly" AS a
-JOIN "test1" AS b ON a._timestamp = b._timestamp"#;
-
-            let result_oly = validate_query_fields(&ctx.org_id, "oly", ctx.stream_type, sql).await;
-            let result_test1 =
-                validate_query_fields(&ctx.org_id, "test1", ctx.stream_type, sql).await;
-
-            ctx.cleanup().await;
-
-            // Should PASS: both have continent in UDS (aligns with DataFusion)
-            assert!(
-                result_oly.is_ok() && result_test1.is_ok(),
-                "Should pass when field in both UDS"
-            );
-        }
-
-        #[tokio::test]
-        async fn test_join_mixed_fields() {
-            let ctx = init_test_context(
-                "join_mixed_fields",
-                uds_without_continent(), // oly: has 'name' in UDS, not 'continent'
-                uds_empty(),             // test1: no UDS
-            )
-            .await;
-
-            let sql = r#"SELECT a.name, a.continent, b.continent
-FROM "oly" AS a
-JOIN "test1" AS b ON a._timestamp = b._timestamp"#;
-
-            let result_oly = validate_query_fields(&ctx.org_id, "oly", ctx.stream_type, sql).await;
-
-            ctx.cleanup().await;
-
-            // Should FAIL: a.continent not in oly UDS (DataFusion strict validation)
-            assert!(result_oly.is_err(), "Should fail when any field not in UDS");
-        }
-
-        // ========================================================================
-        // Test 3: Subquery Tests
-        // ========================================================================
-
-        #[tokio::test]
-        async fn test_subquery_field_in_where_not_in_uds() {
-            let ctx = init_test_context(
-                "subquery_where",
-                uds_without_continent(), // oly: old UDS WITHOUT continent
-                uds_empty(),             // test1: no UDS
-            )
-            .await;
-
-            let sql = r#"SELECT a.name
-FROM "oly" AS a
-WHERE a.continent IN (
-    SELECT b.continent FROM "test1" AS b
-)"#;
-
-            let result = validate_query_fields(&ctx.org_id, "oly", ctx.stream_type, sql).await;
-
-            ctx.cleanup().await;
-
-            // DataFusion strict validation: a.continent not in UDS should fail
-            assert!(
-                result.is_err(),
-                "Should fail when WHERE clause uses field not in UDS"
-            );
-        }
-
-        #[tokio::test]
-        async fn test_subquery_in_select_not_in_uds() {
-            let ctx = init_test_context(
-                "subquery_select",
-                uds_without_continent(), // oly: old UDS WITHOUT continent
-                uds_empty(),
-            )
-            .await;
-
-            let sql = r#"SELECT
-    a.name,
-    (SELECT COUNT(*) FROM "test1" WHERE continent = a.continent) as match_count
-FROM "oly" AS a"#;
-
-            let result = validate_query_fields(&ctx.org_id, "oly", ctx.stream_type, sql).await;
-
-            ctx.cleanup().await;
-
-            // DataFusion strict validation: a.continent not in UDS should fail
-            assert!(
-                result.is_err(),
-                "Should fail when subquery references field not in UDS"
-            );
-        }
-
-        // ========================================================================
-        // Test 4: CTE Tests
-        // ========================================================================
-
-        #[tokio::test]
-        async fn test_cte_field_not_in_uds() {
-            let ctx = init_test_context(
-                "cte_basic",
-                uds_without_continent(), // oly: old UDS WITHOUT continent
-                uds_empty(),
-            )
-            .await;
-
-            let sql = r#"WITH oly_data AS (
-    SELECT _timestamp, continent
-    FROM "oly"
+        let sql = r#"WITH base AS (
+    SELECT continent, total_medals FROM "oly"
 )
-SELECT continent, COUNT(*) as cnt
-FROM oly_data
-GROUP BY continent"#;
-
-            let result = validate_query_fields(&ctx.org_id, "oly", ctx.stream_type, sql).await;
-
-            ctx.cleanup().await;
-
-            // DataFusion strict validation: continent not in UDS should fail
-            assert!(
-                result.is_err(),
-                "Should fail when CTE uses field not in UDS"
-            );
-        }
-
-        #[tokio::test]
-        async fn test_cte_with_join() {
-            let ctx = init_test_context(
-                "cte_join",
-                uds_without_continent(), // oly: old UDS WITHOUT continent
-                uds_empty(),             // test1: no UDS
-            )
-            .await;
-
-            let sql = r#"WITH oly_continents AS (
-    SELECT continent, _timestamp FROM "oly"
-),
-test1_continents AS (
-    SELECT continent, _timestamp FROM "test1"
-)
-SELECT a.continent, b.continent
-FROM oly_continents AS a
-JOIN test1_continents AS b ON a._timestamp = b._timestamp"#;
-
-            let result_oly = validate_query_fields(&ctx.org_id, "oly", ctx.stream_type, sql).await;
-            let result_test1 =
-                validate_query_fields(&ctx.org_id, "test1", ctx.stream_type, sql).await;
-
-            ctx.cleanup().await;
-
-            // DataFusion strict validation: oly's continent not in UDS should fail
-            assert!(
-                result_oly.is_err(),
-                "Should fail when CTE references field not in oly's UDS"
-            );
-            assert!(
-                result_test1.is_ok(),
-                "Should pass for test1 (no UDS restrictions)"
-            );
-        }
-
-        // ========================================================================
-        // Test 5: UNION Tests
-        // ========================================================================
-
-        #[tokio::test]
-        async fn test_union_oly_old_uds_test1_no_uds() {
-            let ctx = init_test_context(
-                "union_mixed",
-                uds_without_continent(), // oly: old UDS WITHOUT continent
-                uds_empty(),             // test1: no UDS
-            )
-            .await;
-
-            let sql = r#"SELECT continent FROM "oly"
-UNION
-SELECT continent FROM "test1""#;
-
-            let result_oly = validate_query_fields(&ctx.org_id, "oly", ctx.stream_type, sql).await;
-            let result_test1 =
-                validate_query_fields(&ctx.org_id, "test1", ctx.stream_type, sql).await;
-
-            ctx.cleanup().await;
-
-            // DataFusion strict validation: validates per-table
-            assert!(
-                result_oly.is_err(),
-                "Should fail when oly's continent not in UDS"
-            );
-            assert!(
-                result_test1.is_ok(),
-                "Should pass for test1 (no UDS restrictions)"
-            );
-        }
-
-        #[tokio::test]
-        async fn test_union_all_with_where() {
-            let ctx = init_test_context(
-                "union_all_where",
-                uds_without_continent(), // oly: old UDS WITHOUT continent
-                uds_empty(),
-            )
-            .await;
-
-            let sql = r#"SELECT continent FROM "oly" WHERE continent = 'Europe'
+SELECT continent, total_medals FROM base
 UNION ALL
-SELECT continent FROM "test1" WHERE continent = 'Asia'"#;
+SELECT continent, total_medals FROM "test1""#;
+        let result = validate_query_fields(&ctx.org_id, "oly", ctx.stream_type, sql).await;
 
-            let result_oly = validate_query_fields(&ctx.org_id, "oly", ctx.stream_type, sql).await;
+        ctx.cleanup().await;
 
-            ctx.cleanup().await;
+        assert!(result.is_ok(), "CTE/UNION fields are all in schema");
+    }
 
-            // DataFusion strict validation: continent not in oly's UDS should fail
-            assert!(
-                result_oly.is_err(),
-                "Should fail when UNION uses field not in UDS"
-            );
-        }
+    #[tokio::test]
+    async fn test_system_fields_always_allowed() {
+        let ctx = init_test_context("system_fields").await;
 
-        // ========================================================================
-        // Test 6: Complex Mixed Queries
-        // ========================================================================
+        // _o2_id and _original are not part of the cached schema but must be
+        // accepted as system fields
+        let sql = r#"SELECT _timestamp, _o2_id, _original FROM "oly""#;
+        let result = validate_query_fields(&ctx.org_id, "oly", ctx.stream_type, sql).await;
 
-        #[tokio::test]
-        async fn test_complex_cte_join_subquery() {
-            let ctx = init_test_context(
-                "complex_mixed",
-                uds_without_continent(), // oly: old UDS WITHOUT continent
-                uds_empty(),
-            )
-            .await;
+        ctx.cleanup().await;
 
-            let sql = r#"WITH base_data AS (
-    SELECT continent, _timestamp FROM "oly"
-)
-SELECT
-    a.continent,
-    b.continent,
-    (SELECT COUNT(*) FROM "test1" WHERE continent = a.continent) as match_count
-FROM base_data AS a
-JOIN "test1" AS b ON a._timestamp = b._timestamp"#;
-
-            let result = validate_query_fields(&ctx.org_id, "oly", ctx.stream_type, sql).await;
-
-            ctx.cleanup().await;
-
-            // DataFusion strict validation: continent not in oly's UDS should fail
-            assert!(
-                result.is_err(),
-                "Should fail when complex query uses field not in UDS"
-            );
-        }
+        assert!(result.is_ok(), "system fields must always be allowed");
     }
 }
 
@@ -971,5 +597,56 @@ FROM k8s_events_agg"#;
             "body_type belongs to k8s_events, not default — must not be rejected \
              when validating the default stream. Got: {result:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod heartbeat_tests {
+    use axum::{body::Body, http::StatusCode, response::Response};
+
+    use super::with_oneshot_heartbeat;
+
+    fn resp(status: StatusCode, body: &'static str) -> Response {
+        Response::builder()
+            .status(status)
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    /// Within the grace period the response passes through untouched —
+    /// status codes stay exact for fast queries (and grace 0 disables).
+    #[tokio::test]
+    async fn heartbeat_grace_passes_response_through() {
+        let res =
+            with_oneshot_heartbeat(5, async { resp(StatusCode::TOO_MANY_REQUESTS, "x") }).await;
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        let res = with_oneshot_heartbeat(0, async { resp(StatusCode::BAD_REQUEST, "y") }).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// Past the grace the body streams: whitespace heartbeats, then the
+    /// real payload — legal JSON for any parser, and the search future
+    /// lives inside the stream so dropping the body cancels it.
+    #[tokio::test(start_paused = true)]
+    async fn heartbeat_streams_spaces_then_payload() {
+        let res = with_oneshot_heartbeat(1, async {
+            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+            resp(StatusCode::OK, r#"{"hits":[]}"#)
+        })
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+            .await
+            .expect("collect stream");
+        let text = String::from_utf8(bytes.to_vec()).expect("utf8");
+        assert!(
+            text.starts_with(' '),
+            "heartbeat whitespace precedes the payload: {text:?}"
+        );
+        assert!(
+            text.trim_start().starts_with('{'),
+            "payload intact: {text:?}"
+        );
+        assert_eq!(text.trim_start(), r#"{"hits":[]}"#);
     }
 }

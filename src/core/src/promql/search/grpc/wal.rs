@@ -166,7 +166,7 @@ async fn get_wal_batches(
     let mut physical_plan = ctx.state().create_physical_plan(plan).await?;
 
     let remote_scan_node = RemoteScanNode {
-        nodes: nodes.into_arc_vec(),
+        nodes: nodes.into_arc_vec().into(),
         opentelemetry_context: tracing::Span::current().context(),
         query_identifier: QueryIdentifier {
             trace_id: trace_id.to_string(),
@@ -177,8 +177,9 @@ async fn get_wal_batches(
             enrich_mode: false,
         },
         search_infos: SearchInfos {
-            plan: vec![],         // set in RemoteScanNode
-            file_id_list: vec![], // not needed for wal
+            plan: Default::default(),                // set in RemoteScanNode
+            file_id_list: Default::default(),        // not needed for wal
+            file_bloom_ver_list: Default::default(), // not needed for wal
             start_time: time_range.0,
             end_time: time_range.1,
             timeout: cfg.limit.query_timeout,
@@ -198,6 +199,13 @@ async fn get_wal_batches(
     let ret = datafusion::physical_plan::collect(physical_plan.clone(), ctx.task_ctx()).await;
     let mut visit = ScanStatsVisitor::new();
     let _ = visit_execution_plan(physical_plan.as_ref(), &mut visit);
+    // This API has no partial-result channel; never silently omit incompatible WAL.
+    if visit.partial_err.contains(flight::engine::GENERATION_ERROR) {
+        return Err(DataFusionError::Execution(format!(
+            "[trace_id {trace_id}] PromQL WAL query is incomplete: {}",
+            visit.partial_err
+        )));
+    }
     let (batches, stats, ..) = if let Err(e) = ret {
         log::error!("[trace_id {trace_id}] promql->wal->search: datafusion collect error: {e}");
         Err(e)

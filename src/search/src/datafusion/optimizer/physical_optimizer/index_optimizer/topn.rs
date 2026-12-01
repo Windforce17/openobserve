@@ -22,15 +22,20 @@ use datafusion::{
         tree_node::{TreeNode, TreeNodeRecursion, TreeNodeVisitor},
     },
     physical_plan::{
-        ExecutionPlan, aggregates::AggregateExec, projection::ProjectionExec,
+        ExecutionPlan,
+        aggregates::{AggregateExec, AggregateInputMode},
+        expressions::Column,
+        projection::ProjectionExec,
         sorts::sort_preserving_merge::SortPreservingMergeExec,
     },
 };
 use hashbrown::HashSet;
 
 use crate::datafusion::optimizer::physical_optimizer::{
-    index_optimizer::utils::is_complex_plan,
-    utils::{get_column_name, is_column, is_count_rows_aggregate},
+    index_optimizer::utils::{
+        count_rows_input_is_original, is_complex_plan, raw_string_group_column,
+    },
+    utils::{get_column_name, is_count_rows_aggregate},
 };
 
 #[rustfmt::skip]
@@ -51,11 +56,24 @@ use crate::datafusion::optimizer::physical_optimizer::{
 ///                   FilterExec: _timestamp@0 >= 175256100000000 AND _timestamp@0 < 17525610000000000, projection=[kubernetes_namespace_name@1]
 ///                     CooperativeExec
 ///                       NewEmptyExec: name="default", projection=["_timestamp", "kubernetes_namespace_name"]
-pub fn is_simple_topn(plan: Arc<dyn ExecutionPlan>, index_fields: HashSet<String>) -> Option<IndexOptimizeMode> {
-    let mut visitor = SimpleTopnVisitor::new(index_fields);
+///
+/// Field eligibility: group fields must be in `index_fields` (the stream's
+/// column-store fields, servable per file from the docs columns under any
+/// condition). A **single** group field may instead come from
+/// `unfiltered_index_fields` (term-indexed string fields) — served from the
+/// term dictionary: whole-field value counts when the query is unfiltered,
+/// per-value postings∩bitmap counts when it carries a condition. Per-file
+/// ineligibility (fts-marked, partial, type drift) falls back to the scan
+/// at execution, so the rule is safe to emit for both shapes.
+pub fn is_simple_topn(
+    plan: Arc<dyn ExecutionPlan>,
+    index_fields: HashSet<String>,
+    unfiltered_index_fields: HashSet<String>,
+) -> Option<IndexOptimizeMode> {
+    let mut visitor = SimpleTopnVisitor::new(index_fields, unfiltered_index_fields);
     let _ = plan.visit(&mut visitor);
     match visitor.simple_topn {
-        Some((fields, fetch, ascend)) if !fields.is_empty() => {
+        Some((fields, fetch, ascend)) if !fields.is_empty() && visitor.raw_count_proven => {
             Some(IndexOptimizeMode::SimpleTopN(fields, fetch, ascend))
         }
         _ => None,
@@ -65,17 +83,25 @@ pub fn is_simple_topn(plan: Arc<dyn ExecutionPlan>, index_fields: HashSet<String
 struct SimpleTopnVisitor {
     pub simple_topn: Option<(Vec<String>, usize, bool)>,
     index_fields: HashSet<String>,
+    unfiltered_index_fields: HashSet<String>,
     secondary_sort_columns: Vec<String>,
     projection_len: Option<usize>,
+    primary_sort_index: Option<usize>,
+    count_sort_validated: bool,
+    raw_count_proven: bool,
 }
 
 impl SimpleTopnVisitor {
-    pub fn new(index_fields: HashSet<String>) -> Self {
+    pub fn new(index_fields: HashSet<String>, unfiltered_index_fields: HashSet<String>) -> Self {
         Self {
             simple_topn: None,
             index_fields,
+            unfiltered_index_fields,
             secondary_sort_columns: Vec::new(),
             projection_len: None,
+            primary_sort_index: None,
+            count_sort_validated: false,
+            raw_count_proven: false,
         }
     }
 
@@ -98,20 +124,18 @@ impl<'n> TreeNodeVisitor<'n> for SimpleTopnVisitor {
                 return self.reject();
             }
 
-            // the primary sort must be on the count(*) result, not on an index field
+            // Resolve the sort through projections to the actual aggregate slot;
+            // an output alias absent from index_fields is not proof of COUNT.
             let first_sort = sort_exprs.first();
-            if is_column(&first_sort.expr)
-                && self
-                    .index_fields
-                    .contains(get_column_name(&first_sort.expr))
-            {
+            let Some(column) = first_sort.expr.downcast_ref::<Column>() else {
                 return self.reject();
-            }
+            };
+            self.primary_sort_index = Some(column.index());
 
             // secondary sorts must be ASC columns; their names are validated against the
             // group by fields at the ProjectionExec
             for sort in sort_exprs.iter().skip(1) {
-                if sort.options.descending || !is_column(&sort.expr) {
+                if sort.options.descending || sort.expr.downcast_ref::<Column>().is_none() {
                     return self.reject();
                 }
                 self.secondary_sort_columns
@@ -127,7 +151,25 @@ impl<'n> TreeNodeVisitor<'n> for SimpleTopnVisitor {
             if !(2..=MAX_SIMPLE_TOPN_FIELDS + 1).contains(&exprs.len()) {
                 return self.reject();
             }
+            if exprs[..exprs.len() - 1]
+                .iter()
+                .any(|expr| raw_string_group_column(&expr.expr, projection.input()).is_none())
+            {
+                return self.reject();
+            }
             self.projection_len = Some(exprs.len());
+            if !self.count_sort_validated {
+                let Some(index) = self.primary_sort_index else {
+                    return self.reject();
+                };
+                let Some(column) = exprs
+                    .get(index)
+                    .and_then(|expr| expr.expr.downcast_ref::<Column>())
+                else {
+                    return self.reject();
+                };
+                self.primary_sort_index = Some(column.index());
+            }
 
             // secondary sorts must reference the group by fields (the leading projection aliases)
             let group_aliases: HashSet<&str> = exprs[..exprs.len() - 1]
@@ -146,17 +188,34 @@ impl<'n> TreeNodeVisitor<'n> for SimpleTopnVisitor {
             if !(1..=MAX_SIMPLE_TOPN_FIELDS).contains(&group_len)
                 || aggregate.aggr_expr().len() != 1
                 || !is_count_rows_aggregate(&aggregate.aggr_expr()[0])
+                || aggregate.filter_expr().iter().any(Option::is_some)
+                || !count_rows_input_is_original(aggregate)
                 // the projection (if any) should be exactly the group by fields + count(*)
                 || self.projection_len.is_some_and(|len| len != group_len + 1)
             {
                 return self.reject();
             }
+            self.raw_count_proven |= aggregate.mode().input_mode() == AggregateInputMode::Raw;
+            if !self.count_sort_validated {
+                if self.primary_sort_index != Some(group_len) {
+                    return self.reject();
+                }
+                self.count_sort_validated = true;
+            }
 
-            // all group by fields must be index fields
+            // all group by fields must be eligible: column-store fields
+            // always; a single group field may be dictionary-only
+            // (term-indexed) — the execution serves it from value counts
+            // when unfiltered and postings∩bitmap when conditioned
             let mut fields = Vec::with_capacity(group_len);
             for (group_expr, _) in aggregate.group_expr().expr().iter() {
-                let column_name = get_column_name(group_expr);
-                if !is_column(group_expr) || !self.index_fields.contains(column_name) {
+                let Some(column_name) = raw_string_group_column(group_expr, aggregate.input())
+                else {
+                    return self.reject();
+                };
+                if !self.index_fields.contains(column_name)
+                    && !(group_len == 1 && self.unfiltered_index_fields.contains(column_name))
+                {
                     return self.reject();
                 }
                 fields.push(column_name.to_string());
@@ -259,6 +318,14 @@ mod tests {
                 "select name, count(*) as cnt from t where match_all('error') group by name order by name limit 10",
                 None,
             ),
+            (
+                "select name as key, count(*) as cnt from t where match_all('error') group by key order by key desc limit 1",
+                None,
+            ),
+            (
+                "select name as cnt, count(*) as name from t where match_all('error') group by cnt order by cnt desc limit 1",
+                None,
+            ),
             // Valid case: different index field (id instead of name)
             (
                 "select id, count(*) as cnt from t where match_all('error') group by id order by cnt desc limit 5",
@@ -317,9 +384,10 @@ mod tests {
             let index_fields = HashSet::from(["name".to_string(), "id".to_string()]);
             assert_eq!(
                 expected,
-                is_simple_topn(physical_plan, index_fields),
-                "Failed for SQL: {}",
-                sql
+                is_simple_topn(Arc::clone(&physical_plan), index_fields, HashSet::new()),
+                "Failed for SQL: {}\n{}",
+                sql,
+                datafusion::physical_plan::displayable(physical_plan.as_ref()).indent(true)
             );
         }
     }
@@ -443,7 +511,7 @@ mod tests {
             ]);
             assert_eq!(
                 expected,
-                is_simple_topn(physical_plan, index_fields),
+                is_simple_topn(physical_plan, index_fields, HashSet::new()),
                 "Failed for SQL: {}",
                 sql
             );
@@ -506,7 +574,7 @@ mod tests {
             let index_fields = HashSet::from(["hostname".to_string()]);
             assert_eq!(
                 expected,
-                is_simple_topn(physical_plan, index_fields),
+                is_simple_topn(physical_plan, index_fields, HashSet::new()),
                 "Failed for SQL: {}",
                 sql
             );
@@ -570,7 +638,7 @@ mod tests {
             let index_fields = HashSet::from(["category".to_string()]);
             assert_eq!(
                 expected,
-                is_simple_topn(physical_plan, index_fields),
+                is_simple_topn(physical_plan, index_fields, HashSet::new()),
                 "Failed for SQL: {}",
                 sql
             );
@@ -628,39 +696,108 @@ mod tests {
             let index_fields = HashSet::from(["service".to_string()]);
             assert_eq!(
                 expected,
-                is_simple_topn(physical_plan, index_fields),
+                is_simple_topn(physical_plan, index_fields, HashSet::new()),
                 "Failed for SQL: {}",
                 sql
             );
         }
     }
 
-    #[test]
-    fn test_simple_topn_visitor_initial_state() {
-        let fields = HashSet::from(["service".to_string()]);
-        let visitor = SimpleTopnVisitor::new(fields.clone());
-        assert!(visitor.simple_topn.is_none());
-        assert!(visitor.secondary_sort_columns.is_empty());
-        assert!(visitor.projection_len.is_none());
-        assert_eq!(visitor.index_fields, fields);
-    }
+    /// A single term-indexed (non-column-store) group field is eligible
+    /// with OR without a condition — unfiltered queries serve from value
+    /// counts, conditioned ones from per-value postings∩bitmap (the
+    /// pre-column_store_fields history path). Multi-field TopN stays
+    /// column-store-only.
+    #[tokio::test]
+    async fn test_is_simple_topn_unfiltered_term_field() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("_timestamp", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, false),
+            Field::new("status", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(StringArray::from(vec!["openobserve"])),
+                Arc::new(StringArray::from(vec!["success"])),
+            ],
+        )
+        .unwrap();
+        let ctx = SessionContext::new();
+        let provider = MemTable::try_new(schema, vec![vec![batch.clone()], vec![batch]]).unwrap();
+        ctx.register_table("t", Arc::new(provider)).unwrap();
+        ctx.register_udf(match_all_udf::MATCH_ALL_UDF.clone());
 
-    #[test]
-    fn test_simple_topn_visitor_empty_index_fields() {
-        let fields: HashSet<String> = HashSet::new();
-        let visitor = SimpleTopnVisitor::new(fields.clone());
-        assert!(visitor.simple_topn.is_none());
-        assert!(visitor.secondary_sort_columns.is_empty());
-        assert!(visitor.index_fields.is_empty());
-    }
+        // `status` is column-store, `name` only term-indexed
+        let cases = vec![
+            (
+                "select name as key, count(*) as total from t group by key order by key desc limit 1",
+                None,
+            ),
+            (
+                "select name as key, count(*) as total from t group by key order by total desc limit 1",
+                Some(IndexOptimizeMode::SimpleTopN(
+                    vec!["name".to_owned()],
+                    1,
+                    false,
+                )),
+            ),
+            // no filter: the term field is eligible
+            (
+                "select name, count(*) as cnt from t group by name order by cnt desc limit 10",
+                Some(IndexOptimizeMode::SimpleTopN(
+                    vec!["name".to_string()],
+                    10,
+                    false,
+                )),
+            ),
+            // a bare `_timestamp` range still counts as unfiltered
+            (
+                "select name, count(*) as cnt from t where _timestamp >= 1 and _timestamp < 100 group by name order by cnt desc limit 10",
+                Some(IndexOptimizeMode::SimpleTopN(
+                    vec!["name".to_string()],
+                    10,
+                    false,
+                )),
+            ),
+            // a real condition keeps the term-only field eligible: the
+            // execution intersects each value's postings with the bitmap
+            (
+                "select name, count(*) as cnt from t where match_all('error') group by name order by cnt desc limit 10",
+                Some(IndexOptimizeMode::SimpleTopN(
+                    vec!["name".to_string()],
+                    10,
+                    false,
+                )),
+            ),
+            // a column-store field under a condition (existing behavior)
+            (
+                "select status, count(*) as cnt from t where match_all('error') group by status order by cnt desc limit 10",
+                Some(IndexOptimizeMode::SimpleTopN(
+                    vec!["status".to_string()],
+                    10,
+                    false,
+                )),
+            ),
+            // multi-field TopN never uses the term-only eligibility
+            (
+                "select name, status, count(*) as cnt from t group by name, status order by cnt desc limit 10",
+                None,
+            ),
+        ];
 
-    #[test]
-    fn test_simple_topn_visitor_multiple_index_fields() {
-        let fields = HashSet::from(["service".to_string(), "host".to_string(), "pod".to_string()]);
-        let visitor = SimpleTopnVisitor::new(fields.clone());
-        assert_eq!(visitor.index_fields.len(), 3);
-        assert!(visitor.index_fields.contains("service"));
-        assert!(visitor.index_fields.contains("host"));
-        assert!(visitor.index_fields.contains("pod"));
+        for (sql, expected) in cases {
+            let plan = ctx.state().create_logical_plan(sql).await.unwrap();
+            let physical_plan = ctx.state().create_physical_plan(&plan).await.unwrap();
+
+            let index_fields = HashSet::from(["status".to_string()]);
+            let unfiltered_index_fields = HashSet::from(["name".to_string()]);
+            assert_eq!(
+                expected,
+                is_simple_topn(physical_plan, index_fields, unfiltered_index_fields),
+                "Failed for SQL: {sql}"
+            );
+        }
     }
 }

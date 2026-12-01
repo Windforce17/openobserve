@@ -261,8 +261,10 @@ pub async fn search(
     SEARCH_SERVER.add_file_stats(&trace_id, &scan_stats).await;
 
     let search_infos = SearchInfos {
-        plan: vec![],
-        file_id_list: partition_file_lists.clone(),
+        plan: Default::default(),
+        file_id_list: partition_file_lists.into(),
+        // Not provided on this path: followers keep their cached bloom_ver.
+        file_bloom_ver_list: Default::default(),
         start_time: req.time_range.as_ref().map(|x| x.0).unwrap_or(0),
         end_time: req.time_range.as_ref().map(|x| x.1).unwrap_or(0),
         timeout: req.timeout as u64,
@@ -348,12 +350,38 @@ pub async fn get_file_id_lists(
         let end = config::utils::time::now_micros();
         time_range = (start, end);
     }
-    let file_id_list = crate::service::file_list::query_ids(
+    // segment-WAL mode: candidates MUST be read BEFORE the file_list
+    // snapshot (segments_scan dup/gap ordering rules)
+    let (seg_candidates, seg_shortfall) =
+        crate::service::search::grpc::segments_scan::list_candidates(
+            org_id,
+            stream_type,
+            &stream_name,
+            time_range,
+        )
+        .await?;
+    if let Some(sf) = seg_shortfall {
+        // super-cluster follower has no partial channel of its own here; the
+        // shortfall is logged loudly (the cluster leader still reports its
+        // own partial state). Non-fatal by design — see segments_scan.
+        log::warn!("[trace_id {trace_id}] [SEGMENT:SCAN] {}", sf.message());
+    }
+    let mut file_id_list = crate::service::file_list::query_ids(
         trace_id,
         org_id,
         stream_type,
         &stream_name,
         time_range,
+    )
+    .await?;
+    // append the candidates the snapshot's l0_ provenance does not cover
+    crate::service::search::grpc::segments_scan::append_surviving(
+        trace_id,
+        org_id,
+        stream_type,
+        &stream_name,
+        seg_candidates,
+        &mut file_id_list,
     )
     .await?;
     Ok(file_id_list)
@@ -413,7 +441,7 @@ mod tests {
         )?;
         let physical_plan: Arc<dyn ExecutionPlan> = Arc::new(partial_agg);
         let remote_scan_node = RemoteScanNode {
-            nodes: vec![Arc::new(TestNode)],
+            nodes: vec![Arc::new(TestNode) as Arc<dyn config::meta::cluster::NodeInfo>].into(),
             ..Default::default()
         };
 

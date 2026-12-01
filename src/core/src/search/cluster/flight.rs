@@ -13,7 +13,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::sync::{Arc, atomic::Ordering};
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Instant,
+};
 
 use arrow::array::RecordBatch;
 use async_recursion::async_recursion;
@@ -30,7 +33,11 @@ use config::{
     metrics,
     utils::{json, time::now_micros, took_watcher::TookWatcher},
 };
-use datafusion::{common::TableReference, physical_plan::visit_execution_plan};
+use datafusion::{
+    common::TableReference,
+    physical_plan::{ExecutionPlan, visit_execution_plan},
+    prelude::SessionContext,
+};
 use hashbrown::{HashMap, HashSet};
 use infra::{
     cluster,
@@ -55,6 +62,7 @@ use crate::service::{
         SearchResult,
         datafusion::{
             context::{SearchContextBuilder, register_table},
+            distributed_plan::time_bound::{self, ProbeAnswer, SearchPass, TimeBoundPasses},
             optimizer::{
                 context::{
                     PhysicalOptimizerContext, RemoteScanContext, StreamingAggregationContext,
@@ -96,7 +104,7 @@ pub async fn search(trace_id: &str, sql: Arc<Sql>, mut req: Request) -> Result<S
     }
 
     // 1. get file id list
-    let file_id_list = get_file_id_lists(
+    let (file_id_list, segment_shortfalls) = get_file_id_lists(
         trace_id,
         &sql.org_id,
         sql.stream_type,
@@ -204,7 +212,7 @@ pub async fn search(trace_id: &str, sql: Arc<Sql>, mut req: Request) -> Result<S
         .with_label_values(&[&req.org_id])
         .inc();
 
-    let _lock = crate::service::search::work_group::acquire_work_group_lock(
+    let _lock = match crate::service::search::work_group::acquire_work_group_lock(
         trace_id,
         &req,
         &mut took_watch,
@@ -212,7 +220,20 @@ pub async fn search(trace_id: &str, sql: Arc<Sql>, mut req: Request) -> Result<S
         &nodes,
         &file_id_list_vec,
     )
-    .await?;
+    .await
+    {
+        Ok(lock) => lock,
+        Err(e) => {
+            // OSS admission rejection (429) returns without touching the
+            // pending gauge; balance the increment above here. Enterprise
+            // rejection paths decrement it internally already.
+            #[cfg(not(feature = "enterprise"))]
+            metrics::QUERY_PENDING_NUMS
+                .with_label_values(&[&req.org_id])
+                .dec();
+            return Err(e);
+        }
+    };
     let mut _took_wait = _lock.took_wait;
 
     let work_group_str = _lock.work_group_str.clone();
@@ -250,12 +271,18 @@ pub async fn search(trace_id: &str, sql: Arc<Sql>, mut req: Request) -> Result<S
     metrics::QUERY_PENDING_NUMS
         .with_label_values(&[&sql.org_id])
         .dec();
+    // OSS: the running gauge is owned by the AdmissionGuard (inc on admit,
+    // dec on drop — leak-proof across error/timeout/disconnect exits)
+    #[cfg(feature = "enterprise")]
     metrics::QUERY_RUNNING_NUMS
         .with_label_values(&[&sql.org_id])
         .inc();
 
     // 5. partition file list
+    let bloom_vers_by_id = bloom_vers_by_table(&file_id_list);
     let partitioned_file_lists = partition_file_lists(file_id_list, &nodes, role_group).await?;
+    let partitioned_bloom_vers = partition_bloom_vers(&partitioned_file_lists, &bloom_vers_by_id);
+    drop(bloom_vers_by_id);
     let mut need_ingesters = 0;
     let mut need_queriers = 0;
     for (i, node) in nodes.iter().enumerate() {
@@ -295,6 +322,11 @@ pub async fn search(trace_id: &str, sql: Arc<Sql>, mut req: Request) -> Result<S
             )),
         ));
     }
+    // OSS: register with the abort registry so the query_manager cancel API
+    // and the client-disconnect stream guard can stop this query. The RAII
+    // registration deregisters on every exit path.
+    #[cfg(not(feature = "enterprise"))]
+    let (_abort_registration, abort_receiver) = crate::service::search::cancel::register(trace_id);
 
     let trace_stream_name = json::to_string(
         &sql.stream_names
@@ -311,16 +343,29 @@ pub async fn search(trace_id: &str, sql: Arc<Sql>, mut req: Request) -> Result<S
     );
 
     let trace_id_move = trace_id.to_string();
-    let query_task = DATAFUSION_RUNTIME.spawn(async move {
-        run_datafusion(trace_id_move, req, sql, nodes, partitioned_file_lists)
+    // Abort-on-drop: if THIS future is dropped (client disconnect or
+    // cancel propagated from the handler), the datafusion task aborts,
+    // its follower flight streams drop, and the followers cancel — a
+    // bare JoinHandle would detach and burn the whole query to completion.
+    let mut query_task = crate::service::search::utils::AbortOnDrop::new(
+        DATAFUSION_RUNTIME.spawn(async move {
+            run_datafusion(
+                trace_id_move,
+                req,
+                sql,
+                nodes,
+                partitioned_file_lists,
+                partitioned_bloom_vers,
+            )
             .instrument(datafusion_span)
             .await
-    });
-    tokio::pin!(query_task);
+        }),
+        trace_id.to_string(),
+    );
 
     // 8. execute physical plan
     let task = tokio::select! {
-        ret = &mut query_task => {
+        ret = query_task.join() => {
             match ret {
                 Ok(ret) => Ok(ret),
                 Err(err) => {
@@ -335,10 +380,14 @@ pub async fn search(trace_id: &str, sql: Arc<Sql>, mut req: Request) -> Result<S
             Err(Error::ErrorCode(ErrorCodes::SearchTimeout("flight->search: search timeout".to_string())))
         },
         _ = async {
-            #[cfg(feature = "enterprise")]
-            let _ = abort_receiver.await;
-            #[cfg(not(feature = "enterprise"))]
-            futures::future::pending::<()>().await;
+            // fires on explicit cancel (query_manager API) or when the
+            // client-disconnect stream guard cancels by trace_id; on OSS a
+            // dropped registration resolves as Err, which must NOT cancel —
+            // hold forever instead (the other arms decide then)
+            match abort_receiver.await {
+                Ok(_) => {}
+                Err(_) => futures::future::pending::<()>().await,
+            }
         } => {
             query_task.abort();
             log::info!("[trace_id {trace_id}] flight->search: search canceled");
@@ -350,11 +399,21 @@ pub async fn search(trace_id: &str, sql: Arc<Sql>, mut req: Request) -> Result<S
     drop(_lock);
 
     // 9. get data from datafusion
-    let (data, mut scan_stats, partial_err): (Vec<RecordBatch>, ScanStats, String) = match task {
+    let (data, mut scan_stats, mut partial_err): (Vec<RecordBatch>, ScanStats, String) = match task
+    {
         Ok(Ok(data)) => Ok(data),
         Ok(Err(err)) => Err(err),
         Err(err) => Err(err),
     }?;
+    // a skipped-segment shortfall makes the response partial: the user is
+    // TOLD the oldest unbuilt data is missing rather than seeing a failed
+    // query (backlog outage, 2026-07-31) or a silently short count
+    for msg in segment_shortfalls {
+        if !partial_err.is_empty() {
+            partial_err.push_str(" \n ");
+        }
+        partial_err.push_str(&msg);
+    }
 
     log::info!(
         "[trace_id {trace_id}] flight->search: search finished, {}",
@@ -379,7 +438,332 @@ pub async fn run_datafusion(
     sql: Arc<Sql>,
     nodes: Vec<Node>,
     partitioned_file_lists: HashMap<TableReference, Vec<Vec<i64>>>,
+    partitioned_bloom_vers: HashMap<TableReference, Vec<Vec<i64>>>,
 ) -> Result<(Vec<RecordBatch>, ScanStats, String)> {
+    let cfg = get_config();
+    let settings = TimeBoundSettings {
+        enabled: cfg.limit.query_time_bound_enabled,
+        min_limit: cfg.limit.query_time_bound_min_limit,
+        probe_timeout: std::time::Duration::from_millis(
+            cfg.limit.query_time_bound_probe_timeout_ms,
+        ),
+    };
+    run_datafusion_with(
+        trace_id,
+        req,
+        sql,
+        nodes,
+        partitioned_file_lists,
+        partitioned_bloom_vers,
+        settings,
+    )
+    .await
+}
+
+/// The `ZO_QUERY_TIME_BOUND_*` settings of one search.
+#[derive(Debug, Clone, Copy)]
+struct TimeBoundSettings {
+    enabled: bool,
+    min_limit: usize,
+    probe_timeout: std::time::Duration,
+}
+
+async fn run_datafusion_with(
+    trace_id: String,
+    req: Request,
+    sql: Arc<Sql>,
+    nodes: Vec<Node>,
+    partitioned_file_lists: HashMap<TableReference, Vec<Vec<i64>>>,
+    partitioned_bloom_vers: HashMap<TableReference, Vec<Vec<i64>>>,
+    settings: TimeBoundSettings,
+) -> Result<(Vec<RecordBatch>, ScanStats, String)> {
+    // the queriers a time bound could spare rows on, if the search may take one
+    let stream = if settings.enabled {
+        time_bound_stream(&req, &sql)
+    } else {
+        None
+    };
+    let probe_partitions = stream.and_then(|stream| {
+        let querier_only = nodes
+            .iter()
+            .map(|node| node.is_querier() && !node.is_ingester())
+            .collect_vec();
+        let probed = time_bound::probe_partitions(
+            &querier_only,
+            partitioned_file_lists.get(stream)?,
+            partitioned_bloom_vers.get(stream).map(Vec::as_slice),
+        )?;
+        Some((stream.clone(), probed))
+    });
+    let Some((stream, probed)) = probe_partitions else {
+        let planned = plan_datafusion(
+            &trace_id,
+            &req,
+            &sql,
+            nodes,
+            partitioned_file_lists,
+            partitioned_bloom_vers,
+        )
+        .await?;
+        return collect_datafusion(&trace_id, planned, &sql).await;
+    };
+
+    // the search as it runs without a time bound; its plan tells whether it
+    // is a top-N by _timestamp that the index answers
+    let whole = plan_datafusion(
+        &trace_id,
+        &req,
+        &sql,
+        nodes.clone(),
+        partitioned_file_lists.clone(),
+        partitioned_bloom_vers.clone(),
+    )
+    .await?;
+    let bound_plan = match time_bound::analyze(&whole.plan) {
+        Ok(bound_plan) if bound_plan.limit >= settings.min_limit => bound_plan,
+        Ok(_) => return collect_datafusion(&trace_id, whole, &sql).await,
+        Err(reason) => {
+            log::debug!("[trace_id {trace_id}] flight->search: no time bound: {reason}");
+            return collect_datafusion(&trace_id, whole, &sql).await;
+        }
+    };
+
+    // the probe: the same search for _timestamp only, on those queriers
+    let probe_sql = match time_bound::probe_sql(&sql, bound_plan.limit, bound_plan.ascend) {
+        Ok(probe_sql) => Arc::new(probe_sql),
+        Err(reason) => {
+            log::debug!("[trace_id {trace_id}] flight->search: no time bound: {reason}");
+            return collect_datafusion(&trace_id, whole, &sql).await;
+        }
+    };
+    let probe_trace_id = format!("{trace_id}-tb");
+    let probe_queriers = probed.nodes.len();
+    let probe = plan_time_bound_probe(
+        &probe_trace_id,
+        &req,
+        &probe_sql,
+        &bound_plan,
+        probed.nodes.iter().map(|i| nodes[*i].clone()).collect(),
+        HashMap::from([(stream.clone(), probed.file_ids)]),
+        if partitioned_bloom_vers.contains_key(&stream) {
+            HashMap::from([(stream, probed.bloom_vers)])
+        } else {
+            HashMap::new()
+        },
+    )
+    .await;
+    let probe = match probe {
+        Ok(probe) => probe,
+        Err(reason) => {
+            // the search is not harmed, but a search that passed the analysis
+            // is expected to have a probe: say so
+            log::warn!(
+                "[trace_id {trace_id}] flight->search: time bound probe not planned: {reason}"
+            );
+            metrics::QUERY_TIME_BOUND_TOTAL
+                .with_label_values(&["probe_not_planned"])
+                .inc();
+            return collect_datafusion(&trace_id, whole, &sql).await;
+        }
+    };
+
+    let Some(range) = req.time_range else {
+        // time_bound_stream admits searches with a time range only
+        return collect_datafusion(&trace_id, whole, &sql).await;
+    };
+    let mut passes = LeaderPasses {
+        trace_id: trace_id.clone(),
+        req,
+        sql,
+        nodes,
+        partitioned_file_lists,
+        partitioned_bloom_vers,
+        whole: Some(whole),
+        probe: Some((probe_trace_id, probe_sql, probe)),
+        probe_stats: ScanStats::default(),
+    };
+    let (output, report) =
+        time_bound::run(&mut passes, &bound_plan, range, settings.probe_timeout).await?;
+    metrics::QUERY_TIME_BOUND_TOTAL
+        .with_label_values(&[report.outcome.as_str()])
+        .inc();
+    let line = format!(
+        "[trace_id {trace_id}] flight->search: time bound {}: limit {} {}, probe: {} rows in {} ms \
+         from {} files on {probe_queriers} queriers, bound: {:?}, range: {range:?} -> {:?}, \
+         search: {} rows from {} files",
+        report.outcome.as_str(),
+        bound_plan.limit,
+        if bound_plan.ascend { "asc" } else { "desc" },
+        report.probe_rows,
+        report.probe_took_ms,
+        passes.probe_stats.files,
+        report.bound,
+        report.range,
+        LeaderPasses::rows(&output),
+        output.1.files,
+    );
+    match &report.reason {
+        // the probe failed or answered something else than it was asked
+        Some(reason) => log::warn!("{line}, reason: {reason}"),
+        None => log::info!("{line}"),
+    }
+    Ok(output)
+}
+
+/// The stream of a search that may take a time bound, as far as the request
+/// tells without a plan: the search reads one stream whose files carry the
+/// index, it has a time range, and it is not sampled.
+fn time_bound_stream<'a>(req: &Request, sql: &'a Sql) -> Option<&'a TableReference> {
+    let cfg = get_config();
+    let [stream] = sql.stream_names.as_slice() else {
+        return None;
+    };
+    let has_range = req.time_range == Some(sql.time_range)
+        && sql.time_range.0 > 0
+        && sql.time_range.0 < sql.time_range.1;
+    let is_enrichment = stream
+        .schema()
+        .is_some_and(|schema| schema == "enrich" || schema == "enrichment_tables");
+    (cfg.common.inverted_index_enabled
+        && !config::is_vix_index_disabled(stream.get_stream_type(sql.stream_type))
+        && has_range
+        && !is_enrichment
+        && sql.sampling_config.is_none())
+    .then_some(stream)
+}
+
+/// Plans the probe of `bound_plan` for the given queriers and verifies on the
+/// plan that it is the search it stands for: the same limit and order, the
+/// same condition for the index, no offset, and a scan of `_timestamp` alone.
+async fn plan_time_bound_probe(
+    probe_trace_id: &str,
+    req: &Request,
+    probe_sql: &Arc<Sql>,
+    bound_plan: &time_bound::TimeBoundPlan,
+    nodes: Vec<Node>,
+    file_lists: HashMap<TableReference, Vec<Vec<i64>>>,
+    bloom_vers: HashMap<TableReference, Vec<Vec<i64>>>,
+) -> std::result::Result<PlannedSearch, String> {
+    let mut probe_req = req.clone();
+    probe_req.trace_id = probe_trace_id.to_string();
+    let planned = plan_datafusion(
+        probe_trace_id,
+        &probe_req,
+        probe_sql,
+        nodes,
+        file_lists,
+        bloom_vers,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    if !time_bound::analyze(&planned.plan)?.is_probe_of(bound_plan) {
+        return Err(format!(
+            "the probe is not the search for _timestamp only: {}",
+            probe_sql.sql
+        ));
+    }
+    Ok(planned)
+}
+
+/// A search planned on the leader, ready to run.
+struct PlannedSearch {
+    ctx: SessionContext,
+    plan: Arc<dyn ExecutionPlan>,
+    is_complete_cache_hit: Arc<Mutex<bool>>,
+}
+
+/// The searches of one query that takes a time bound.
+struct LeaderPasses {
+    trace_id: String,
+    req: Request,
+    sql: Arc<Sql>,
+    nodes: Vec<Node>,
+    partitioned_file_lists: HashMap<TableReference, Vec<Vec<i64>>>,
+    partitioned_bloom_vers: HashMap<TableReference, Vec<Vec<i64>>>,
+    /// The search over the whole range, already planned.
+    whole: Option<PlannedSearch>,
+    /// The probe with its trace id and statement, already planned.
+    probe: Option<(String, Arc<Sql>, PlannedSearch)>,
+    probe_stats: ScanStats,
+}
+
+impl LeaderPasses {
+    /// Plans and runs the search with `req`: the same statement, nodes and
+    /// files as the search over the whole range.
+    async fn search_with(&self, req: &Request) -> Result<(Vec<RecordBatch>, ScanStats, String)> {
+        let planned = plan_datafusion(
+            &req.trace_id,
+            req,
+            &self.sql,
+            self.nodes.clone(),
+            self.partitioned_file_lists.clone(),
+            self.partitioned_bloom_vers.clone(),
+        )
+        .await?;
+        collect_datafusion(&req.trace_id, planned, &self.sql).await
+    }
+}
+
+impl TimeBoundPasses for LeaderPasses {
+    type Output = (Vec<RecordBatch>, ScanStats, String);
+    type Error = Error;
+
+    async fn probe(&mut self) -> Result<ProbeAnswer> {
+        let Some((trace_id, sql, planned)) = self.probe.take() else {
+            return Err(Error::Message("time bound probe ran twice".to_string()));
+        };
+        let (batches, scan_stats, partial_err) =
+            collect_datafusion(&trace_id, planned, &sql).await?;
+        self.probe_stats = scan_stats;
+        Ok(ProbeAnswer {
+            batches,
+            partial: !partial_err.is_empty(),
+        })
+    }
+
+    async fn search(&mut self, pass: SearchPass) -> Result<Self::Output> {
+        // the plan made for the decision serves the whole range only; any
+        // other pass releases it and its context before it runs
+        let whole = self.whole.take();
+        match pass {
+            SearchPass::Whole => match whole {
+                Some(planned) => collect_datafusion(&self.trace_id, planned, &self.sql).await,
+                None => self.search_with(&self.req).await,
+            },
+            SearchPass::Narrowed(range) => {
+                drop(whole);
+                // the followers take their time range from the request; the
+                // statement, the nodes and the file lists stay as they are. A
+                // file that lies beyond the bound gives a follower no
+                // candidate, so no row of it is fetched: a follower of this
+                // build answers it from the file list metadata, one of the
+                // previous build looks it up in the index again
+                let mut req = self.req.clone();
+                req.time_range = Some(range);
+                self.search_with(&req).await
+            }
+            SearchPass::WholeAfterShortPage => {
+                drop(whole);
+                let mut req = self.req.clone();
+                req.trace_id = format!("{}-tbf", self.trace_id);
+                self.search_with(&req).await
+            }
+        }
+    }
+
+    fn rows(output: &Self::Output) -> usize {
+        output.0.iter().map(RecordBatch::num_rows).sum()
+    }
+}
+
+async fn plan_datafusion(
+    trace_id: &str,
+    req: &Request,
+    sql: &Arc<Sql>,
+    nodes: Vec<Node>,
+    partitioned_file_lists: HashMap<TableReference, Vec<Vec<i64>>>,
+    partitioned_bloom_vers: HashMap<TableReference, Vec<Vec<i64>>>,
+) -> Result<PlannedSearch> {
     let cfg = get_config();
 
     let is_complete_cache_hit = Arc::new(Mutex::new(false));
@@ -388,14 +772,15 @@ pub async fn run_datafusion(
         .add_context(PhysicalOptimizerContext::RemoteScan(RemoteScanContext {
             nodes: nodes.into_arc_vec(),
             partitioned_file_lists,
+            partitioned_bloom_vers,
             context: tracing::Span::current().context(),
             is_leader: false,
         }))
         .add_context(PhysicalOptimizerContext::StreamingAggregation(
-            StreamingAggregationContext::new(&req, is_complete_cache_hit.clone()).await?,
+            StreamingAggregationContext::new(req, is_complete_cache_hit.clone()).await?,
         ))
         .add_context(PhysicalOptimizerContext::AggregateTopk)
-        .build(&req, &sql)
+        .build(req, sql)
         .await?;
 
     log::info!(
@@ -404,10 +789,10 @@ pub async fn run_datafusion(
     );
 
     // register table
-    register_table(&ctx, &sql).await?;
+    register_table(&ctx, sql).await?;
 
     // create physical plan
-    let physical_plan = create_physical_plan(&ctx, &sql.sql).await.map_err(|e| {
+    let plan = create_physical_plan(&ctx, &sql.sql).await.map_err(|e| {
         log::error!("[trace_id {trace_id}] flight->search: create physical plan error: {e}");
         e
     })?;
@@ -416,10 +801,27 @@ pub async fn run_datafusion(
         log::info!("[trace_id {trace_id}] leader physical plan");
         log::info!(
             "{}",
-            config::meta::plan::generate_plan_string(&trace_id, physical_plan.as_ref())
+            config::meta::plan::generate_plan_string(trace_id, plan.as_ref())
         );
     }
 
+    Ok(PlannedSearch {
+        ctx,
+        plan,
+        is_complete_cache_hit,
+    })
+}
+
+async fn collect_datafusion(
+    trace_id: &str,
+    planned: PlannedSearch,
+    sql: &Sql,
+) -> Result<(Vec<RecordBatch>, ScanStats, String)> {
+    let PlannedSearch {
+        ctx,
+        plan: physical_plan,
+        is_complete_cache_hit,
+    } = planned;
     let mut aggs_cache_ratio = 0;
     if *is_complete_cache_hit.lock() {
         aggs_cache_ratio = 100;
@@ -453,7 +855,7 @@ pub async fn run_datafusion(
             check_query_default_limit_exceeded(
                 data.iter().fold(0, |acc, batch| acc + batch.num_rows()),
                 &mut visit.partial_err,
-                &sql,
+                sql,
             );
             (data, visit.scan_stats, visit.partial_err)
         })
@@ -481,6 +883,7 @@ pub async fn get_online_querier_nodes(
             return Err(Error::Message("no querier node online".to_string()));
         }
     };
+    nodes = config::meta::cluster::query_engine_nodes(nodes, trace_id).map_err(Error::Message)?;
     // sort nodes by node_id this will improve hit cache ratio
     nodes.sort_by(|a, b| a.grpc_addr.cmp(&b.grpc_addr));
     nodes.dedup_by(|a, b| a.grpc_addr == b.grpc_addr);
@@ -495,6 +898,13 @@ pub async fn get_online_querier_nodes(
     // use enterprise scheduler to filter nodes
     #[cfg(feature = "enterprise")]
     {
+        // Failed WAL partitions must survive scheduling so the response remains partial.
+        let unavailable_wal = nodes
+            .iter()
+            .filter(|n| n.is_ingester() && !n.has_compatible_query_engine())
+            .cloned()
+            .collect::<Vec<_>>();
+        nodes.retain(|n| n.has_compatible_query_engine());
         // filter nodes by cpu
         nodes = o2_enterprise::enterprise::search::scheduler::filter_nodes_by_cpu(nodes);
         // filter nodes by slot admission
@@ -505,6 +915,7 @@ pub async fn get_online_querier_nodes(
             role_group,
         )
         .await;
+        nodes.extend(unavailable_wal);
         log::debug!(
             "[trace_id {trace_id}] flight->search: slot admission select_nodes for org: {_org_id}, nodes: {:?}",
             nodes.iter().map(|node| node.name.clone()).collect_vec()
@@ -557,6 +968,53 @@ pub async fn partition_file_list(
         }
     }
     Ok(partition_file_list)
+}
+
+/// The DB `bloom_ver` this query read for every listed id, per table.
+/// Followers serve `FileKey`s from an id-keyed cache that never sees later
+/// stamps or restamps, so the leader ships these alongside the ids. Tables in
+/// which no row carries a version are omitted (nothing extra on the wire).
+fn bloom_vers_by_table(
+    file_id_lists: &HashMap<TableReference, Vec<FileId>>,
+) -> HashMap<TableReference, HashMap<i64, i64>> {
+    file_id_lists
+        .iter()
+        .filter_map(|(table, files)| {
+            let vers: HashMap<i64, i64> = files
+                .iter()
+                .filter_map(|f| f.bloom_ver.map(|v| (f.id, v)))
+                .collect();
+            (!vers.is_empty()).then(|| (table.clone(), vers))
+        })
+        .collect()
+}
+
+/// Lay `bloom_vers` out exactly like `partitioned` (same tables, partitions
+/// and id order) for `SearchInfo.file_bloom_ver_list`; ids without a known
+/// version map to [`infra::file_list::BLOOM_VER_UNKNOWN`].
+fn partition_bloom_vers(
+    partitioned: &HashMap<TableReference, Vec<Vec<i64>>>,
+    bloom_vers: &HashMap<TableReference, HashMap<i64, i64>>,
+) -> HashMap<TableReference, Vec<Vec<i64>>> {
+    partitioned
+        .iter()
+        .filter_map(|(table, partitions)| {
+            let vers = bloom_vers.get(table)?;
+            let lists = partitions
+                .iter()
+                .map(|ids| {
+                    ids.iter()
+                        .map(|id| {
+                            vers.get(id)
+                                .copied()
+                                .unwrap_or(infra::file_list::BLOOM_VER_UNKNOWN)
+                        })
+                        .collect()
+                })
+                .collect();
+            Some((table.clone(), lists))
+        })
+        .collect()
 }
 
 pub fn partition_file_by_nums(file_id_list: Vec<FileId>, querier_num: usize) -> Vec<Vec<i64>> {
@@ -660,15 +1118,36 @@ pub async fn partition_file_by_hash(
     partitions
 }
 
+type FileIdLists = (HashMap<TableReference, Vec<FileId>>, Vec<String>);
+
 #[tracing::instrument(name = "service:search:cluster:flight:get_file_id_lists", skip_all)]
 pub async fn get_file_id_lists(
     trace_id: &str,
     org_id: &str,
     stream_type: StreamType,
     stream_names: &[TableReference],
+    time_range: (i64, i64),
+) -> Result<FileIdLists> {
+    config::metrics::file_list::observe(
+        trace_id,
+        get_file_id_lists_inner(trace_id, org_id, stream_type, stream_names, time_range),
+    )
+    .await
+}
+
+async fn get_file_id_lists_inner(
+    trace_id: &str,
+    org_id: &str,
+    stream_type: StreamType,
+    stream_names: &[TableReference],
     mut time_range: (i64, i64),
-) -> Result<HashMap<TableReference, Vec<FileId>>> {
+) -> Result<FileIdLists> {
+    use config::metrics::file_list::Phase;
+
     let mut file_lists = HashMap::with_capacity(stream_names.len());
+    // segment-WAL backlog shortfalls: reported through the standard partial
+    // channel instead of failing the query (2026-07-31 outage)
+    let mut shortfalls: Vec<String> = Vec::new();
     for stream in stream_names {
         let name = stream.stream_name();
         let stream_type = stream.get_stream_type(stream_type);
@@ -680,13 +1159,89 @@ pub async fn get_file_id_lists(
             let end = now_micros();
             time_range = (start, end);
         }
-        // get file list
-        let file_id_list =
-            crate::service::file_list::query_ids(trace_id, org_id, stream_type, &name, time_range)
-                .await?;
+        // segment-WAL mode: candidates MUST be read BEFORE the file_list
+        // snapshot — a segment observed Built here has its L0 rows visible
+        // to the snapshot below (segments_scan dup/gap ordering rules).
+        let candidates_started = Instant::now();
+        let candidates_timer = Phase::Candidates.start();
+        let (seg_candidates, seg_shortfall) =
+            crate::service::search::grpc::segments_scan::list_candidates(
+                org_id,
+                stream_type,
+                &name,
+                time_range,
+            )
+            .await?;
+        let candidates_ms = candidates_started.elapsed().as_millis();
+        drop(candidates_timer);
+        if let Some(sf) = seg_shortfall {
+            shortfalls.push(sf.message());
+        }
+
+        // Segment candidates need both ids and L0 provenance. Project both
+        // from one causally consistent file-list snapshot instead of issuing
+        // a second full file query after the id snapshot.
+        let snapshot_started = Instant::now();
+        let snapshot_timer = Phase::Snapshot.start();
+        let (mut file_id_list, l0_coverage) = if seg_candidates.is_empty() {
+            (
+                crate::service::file_list::query_ids(
+                    trace_id,
+                    org_id,
+                    stream_type,
+                    &name,
+                    time_range,
+                )
+                .await?,
+                Default::default(),
+            )
+        } else {
+            let snapshot = crate::service::file_list::query_ids_with_file(
+                trace_id,
+                org_id,
+                stream_type,
+                &name,
+                time_range,
+            )
+            .await?;
+            let _split_timer = Phase::SnapshotSplit.start();
+            crate::service::search::grpc::segments_scan::split_snapshot_file_ids(
+                snapshot,
+                &seg_candidates,
+            )
+        };
+        let snapshot_ms = snapshot_started.elapsed().as_millis();
+        drop(snapshot_timer);
+        let candidate_count = seg_candidates.len();
+        let l0_range_count = l0_coverage.range_count();
+        let l0_exact_id_count = l0_coverage.exact_id_count();
+
+        let append_started = Instant::now();
+        let append_timer = Phase::Append.start();
+        crate::service::search::grpc::segments_scan::append_surviving(
+            trace_id,
+            org_id,
+            stream_type,
+            &name,
+            seg_candidates,
+            &l0_coverage,
+            &mut file_id_list,
+        )?;
+        let append_ms = append_started.elapsed().as_millis();
+        drop(append_timer);
+        log::info!(
+            "[trace_id {trace_id}] file id snapshot: {org_id}/{stream_type}/{name} candidates {}, files {}, L0 ranges {}, exact L0 ids {}, phase_ms candidates/snapshot/append {}/{}/{}",
+            candidate_count,
+            file_id_list.len(),
+            l0_range_count,
+            l0_exact_id_count,
+            candidates_ms,
+            snapshot_ms,
+            append_ms,
+        );
         file_lists.insert(stream.clone(), file_id_list);
     }
-    Ok(file_lists)
+    Ok((file_lists, shortfalls))
 }
 
 #[cfg(test)]
@@ -695,12 +1250,233 @@ mod tests {
 
     use super::*;
 
+    /// A test process is a single all-roles node (`ZO_LOCAL_MODE`), which
+    /// sends its whole plan to the queriers and merges nothing itself: there
+    /// is no top-N of several followers to bound. With the setting on, the
+    /// search of such a node runs as it does with the setting off and no probe
+    /// is sent. The path with a probe needs a node that plans as a member of
+    /// a cluster, which no test of this crate can be.
+    #[tokio::test]
+    async fn time_bound_setting_changes_nothing_on_a_single_node() {
+        use arrow_schema::{DataType, Field, Schema};
+        use config::meta::cluster::Role;
+
+        infra::db_init().await.unwrap();
+        let org = format!("time_bound_leader_{}", now_micros());
+        let schema = Schema::new(vec![
+            Field::new("_timestamp", DataType::Int64, false),
+            Field::new("user_id", DataType::Utf8, true),
+            Field::new("path", DataType::Utf8, true),
+        ]);
+        infra::schema::merge(&org, "access_logs", StreamType::Logs, &schema, Some(1))
+            .await
+            .unwrap();
+        let end_time = now_micros();
+        let query = proto::cluster_rpc::SearchQuery {
+            sql: "SELECT * FROM \"access_logs\" WHERE user_id = 'u1' ORDER BY _timestamp ASC"
+                .to_string(),
+            from: 0,
+            size: 500,
+            start_time: end_time - 3_600_000_000,
+            end_time,
+            query_type: "UI".to_string(),
+            ..Default::default()
+        };
+        let sql = Arc::new(
+            Sql::new(&query, &org, StreamType::Logs, None)
+                .await
+                .unwrap(),
+        );
+        let stream = sql.stream_names[0].clone();
+        // nothing listens on port 1
+        let nodes = (0..3)
+            .map(|i| Node {
+                id: i,
+                uuid: format!("q{i}"),
+                name: format!("q{i}"),
+                grpc_addr: "http://127.0.0.1:1".to_string(),
+                role: vec![Role::Querier],
+                ..Default::default()
+            })
+            .collect_vec();
+        let file_lists = HashMap::from([(stream, vec![vec![1_i64], vec![2], vec![3]])]);
+        // every outcome the leader counts, a probe that could not be planned
+        // included
+        let probes = || {
+            [
+                "applied",
+                "few_candidates",
+                "no_gain",
+                "probe_partial",
+                "probe_failed",
+                "probe_timeout",
+                "probe_invalid",
+                "short_page",
+                "probe_not_planned",
+            ]
+            .iter()
+            .map(|outcome| {
+                metrics::QUERY_TIME_BOUND_TOTAL
+                    .with_label_values(&[outcome])
+                    .get()
+            })
+            .sum::<u64>()
+        };
+
+        let mut answers = Vec::new();
+        for enabled in [false, true] {
+            let trace_id = format!("{org}-{enabled}");
+            let req = Request {
+                trace_id: trace_id.clone(),
+                org_id: org.clone(),
+                stream_type: StreamType::Logs,
+                timeout: 10,
+                time_range: Some(sql.time_range),
+                ..Default::default()
+            };
+            let probes_before = probes();
+            let (batches, _, partial_err) = run_datafusion_with(
+                trace_id,
+                req,
+                sql.clone(),
+                nodes.clone(),
+                file_lists.clone(),
+                HashMap::new(),
+                TimeBoundSettings {
+                    enabled,
+                    min_limit: 100,
+                    probe_timeout: std::time::Duration::from_secs(10),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(probes(), probes_before, "enabled={enabled}");
+            let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+            answers.push((rows, partial_err.is_empty()));
+        }
+        // no follower answered: no row, and the answer says it is partial
+        assert_eq!(answers, vec![(0, false), (0, false)]);
+    }
+
+    #[tokio::test]
+    async fn metatime_leader_sqlite_phases_preserve_file_ids() {
+        use std::time::Duration;
+
+        use config::{meta::stream::FileMeta, metrics::file_list::Phase};
+        use infra::wal_segments::{SegmentMeta, SegmentStatus};
+
+        std::fs::create_dir_all(&get_config().common.data_db_dir).unwrap();
+        infra::file_list::create_table().await.unwrap();
+        infra::wal_segments::create_table().await.unwrap();
+        let org = format!("metatime_leader_{}", now_micros());
+        let streams = [
+            TableReference::from("with_segment"),
+            TableReference::from("files_only"),
+        ];
+        let min_ts = 1_609_459_200_000_000;
+        let max_ts = min_ts + 1000;
+        let meta = FileMeta {
+            min_ts,
+            max_ts,
+            records: 7,
+            original_size: 100,
+            ..Default::default()
+        };
+        let mut expected = Vec::new();
+        for stream in &streams {
+            expected.push(
+                infra::file_list::add(
+                    "",
+                    &format!(
+                        "files/{org}/logs/{}/2021/01/01/00/one.parquet",
+                        stream.stream_name()
+                    ),
+                    &meta,
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        let segment_id = infra::wal_segments::add(&SegmentMeta {
+            id: 0,
+            node_uuid: org.clone(),
+            seq: 1,
+            object_key: format!("wal_segments/{org}/00000000000000000001"),
+            min_ts,
+            max_ts,
+            size: 200,
+            streams: vec![format!("{org}/logs/with_segment")],
+            stream_ranges: Vec::new(),
+            status: SegmentStatus::Pending,
+            builder_node: String::new(),
+            created_at: 0,
+            updated_at: 0,
+        })
+        .await
+        .unwrap();
+        let (result, timings) = config::metrics::file_list::capture(get_file_id_lists_inner(
+            "metatime-trace",
+            &org,
+            StreamType::Logs,
+            &streams,
+            (min_ts, max_ts),
+        ))
+        .await;
+        let (files, shortfalls) = result.unwrap();
+        assert!(shortfalls.is_empty());
+        for (index, stream) in streams.iter().enumerate() {
+            let mut expected_ids = vec![expected[index]];
+            if index == 0 && get_config().common.ingest_segment_mode {
+                expected_ids.push(-segment_id);
+            }
+            assert_eq!(
+                files[stream].iter().map(|f| f.id).collect::<Vec<_>>(),
+                expected_ids
+            );
+            assert_eq!(files[stream][0].records, 7);
+            assert_eq!(files[stream][0].original_size, 100);
+        }
+        for phase in [
+            Phase::Candidates,
+            Phase::Snapshot,
+            Phase::SnapshotDb,
+            Phase::SnapshotSchedule,
+            Phase::SnapshotAcquire,
+            Phase::SnapshotSql,
+            Phase::SnapshotCollect,
+            Phase::SnapshotDump,
+            Phase::SnapshotMerge,
+            Phase::Append,
+        ] {
+            assert!(timings.duration(phase) > Duration::ZERO, "{phase:?}");
+        }
+        if get_config().common.ingest_segment_mode {
+            for phase in [
+                Phase::CandidateAcquire,
+                Phase::CandidateSql,
+                Phase::CandidateConvert,
+                Phase::CandidatePrune,
+                Phase::SnapshotSplit,
+            ] {
+                assert!(timings.duration(phase) > Duration::ZERO, "{phase:?}");
+            }
+        }
+        assert_eq!(
+            timings.duration(Phase::Total),
+            timings.duration(Phase::Candidates)
+                + timings.duration(Phase::Snapshot)
+                + timings.duration(Phase::Append)
+                + timings.duration(Phase::Other)
+        );
+    }
+
     fn make_file_id(id: i64, size: i64) -> FileId {
         FileId {
             id,
             records: 10,
             original_size: size,
             deleted: false,
+            bloom_ver: None,
         }
     }
 
@@ -764,5 +1540,47 @@ mod tests {
         // total = 400, avg = 200, so 2 files per partition
         let total_ids: Vec<i64> = parts.iter().flatten().cloned().collect();
         assert_eq!(total_ids.len(), 4);
+    }
+
+    #[test]
+    fn bloom_ver_lists_follow_the_file_partitioning() {
+        let logs = TableReference::from("logs");
+        let traces = TableReference::from("traces");
+        let mut file_id_lists = HashMap::new();
+        file_id_lists.insert(
+            logs.clone(),
+            (1..=5)
+                .map(|i| FileId {
+                    // id 4 comes from file_list_dump: version unknown
+                    bloom_ver: (i != 4).then_some(i * 100),
+                    ..make_file_id(i, 100)
+                })
+                .collect::<Vec<_>>(),
+        );
+        // no row carries a version: the table is omitted entirely
+        file_id_lists.insert(traces.clone(), vec![make_file_id(9, 100)]);
+        let by_table = bloom_vers_by_table(&file_id_lists);
+        assert!(!by_table.contains_key(&traces));
+
+        let mut partitioned = HashMap::new();
+        for (table, files) in file_id_lists {
+            partitioned.insert(table, partition_file_by_nums(files, 2));
+        }
+        let vers = partition_bloom_vers(&partitioned, &by_table);
+        assert!(!vers.contains_key(&traces));
+        let ids = &partitioned[&logs];
+        let logs_vers = &vers[&logs];
+        assert_eq!(logs_vers.len(), ids.len());
+        for (ids, vers) in ids.iter().zip(logs_vers) {
+            assert_eq!(ids.len(), vers.len());
+            for (id, ver) in ids.iter().zip(vers) {
+                let want = if *id == 4 {
+                    infra::file_list::BLOOM_VER_UNKNOWN
+                } else {
+                    id * 100
+                };
+                assert_eq!(*ver, want, "id {id}");
+            }
+        }
     }
 }

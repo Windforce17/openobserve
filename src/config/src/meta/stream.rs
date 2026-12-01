@@ -15,10 +15,14 @@
 
 use std::{cmp::max, fmt::Display, str::FromStr, sync::Arc};
 
-use arrow::buffer::BooleanBuffer;
+use arrow::{
+    buffer::{BooleanBuffer, MutableBuffer},
+    util::bit_util,
+};
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use hashbrown::HashMap;
 use proto::cluster_rpc;
+use roaring::{RoaringBitmap, RoaringTreemap};
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeStruct};
 use utoipa::ToSchema;
 
@@ -140,13 +144,6 @@ impl StreamType {
         matches!(
             *self,
             StreamType::Logs | StreamType::Metrics | StreamType::Traces | StreamType::Metadata
-        )
-    }
-
-    pub fn support_uds(&self) -> bool {
-        matches!(
-            *self,
-            StreamType::Logs | StreamType::Metrics | StreamType::Traces
         )
     }
 
@@ -275,11 +272,146 @@ impl MemorySize for RemoteStreamParams {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FileSelection {
-    /// Row ids matched by the tantivy index, as a per-row bitmap of length
-    /// `num_rows` (one bit per parquet row).
-    Rows(Arc<BooleanBuffer>),
+    /// Row ids matched by the inverted index, as a compressed bitmap over
+    /// the file's rows (see [`RowIdBitmap`]).
+    Rows(Arc<RowIdBitmap>),
     /// Row group ids selected by row-group-level sampling.
     RowGroups(Arc<Vec<u32>>),
+}
+
+/// Row ids matched by the inverted index for one data file, as a compressed
+/// (roaring) bitmap over the row-id universe `0..num_rows`.
+///
+/// The vix skip guard caps evaluated bitmap selections at the skip threshold
+/// (~35% density); metadata-proven all-row answers use compact runs. The common
+/// needle case matches a handful of rows out of millions, so this is smaller than
+/// the dense one-bit-per-row `BooleanBuffer` it replaced (512 KB for a 4M-row
+/// file regardless of match count). That matters because values of this type
+/// are RESIDENT: they live in the vix result cache, on
+/// [`FileKey::selection`], and in the per-query scan-selection registry for
+/// the whole scan. The reader's eval pipeline stays dense (transient, SIMD
+/// AND/OR) — [`RowIdBitmap::from_dense`] converts once at the result
+/// boundary and [`RowIdBitmap::to_dense`] materializes back the few times
+/// the dense form is needed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RowIdBitmap {
+    rows: RoaringBitmap,
+    num_rows: usize,
+}
+
+impl RowIdBitmap {
+    /// A proven all-row answer, encoded as runs without a dense bitmap or
+    /// expanded row-id vector.
+    pub fn all_rows(num_rows: u32) -> Self {
+        let mut rows = RoaringBitmap::new();
+        rows.insert_range(0..num_rows);
+        rows.optimize();
+        Self {
+            rows,
+            num_rows: num_rows as usize,
+        }
+    }
+
+    /// Compress a dense per-row match bitmap (one bit per row of the file).
+    pub fn from_dense(bits: &BooleanBuffer) -> Self {
+        let mut rows = RoaringBitmap::new();
+        for (start, end) in bits.set_slices() {
+            rows.insert_range(start as u32..end as u32);
+        }
+        // scattered mid-density inputs otherwise land as run stores with one
+        // interval per slice, up to ~1.4x the dense size; this settles every
+        // container into its minimal representation (bounded by the 8KB
+        // bitmap container, i.e. never meaningfully above dense)
+        rows.optimize();
+        Self {
+            rows,
+            num_rows: bits.len(),
+        }
+    }
+
+    /// Build from matched row ids in any order (duplicates are fine); every
+    /// id must be `< num_rows`.
+    pub fn from_row_ids(num_rows: usize, ids: impl IntoIterator<Item = u32>) -> Self {
+        let mut sorted: Vec<u32> = ids.into_iter().collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        debug_assert!(sorted.last().is_none_or(|&v| (v as usize) < num_rows));
+        let mut rows = RoaringBitmap::from_sorted_iter(sorted).expect("sorted and deduped above");
+        rows.optimize();
+        Self { rows, num_rows }
+    }
+
+    /// Materialize the dense per-row form, for code that combines bitmaps
+    /// with arrow's vectorized boolean ops.
+    pub fn to_dense(&self) -> BooleanBuffer {
+        let mut buffer = MutableBuffer::from_len_zeroed(bit_util::ceil(self.num_rows, 8));
+        let slice = buffer.as_slice_mut();
+        for id in &self.rows {
+            bit_util::set_bit(slice, id as usize);
+        }
+        BooleanBuffer::new(buffer.into(), 0, self.num_rows)
+    }
+    /// Clone the compressed row ids into the low (partition-zero) bitmap of
+    /// a 64-bit roaring treemap. Vortex's scan selection consumes this shape;
+    /// cloning the bitmap avoids expanding one `u64` allocation per match.
+    pub fn to_roaring_treemap(&self) -> RoaringTreemap {
+        RoaringTreemap::from_bitmaps([(0, self.rows.clone())])
+    }
+
+    /// Number of rows in the file (the bitmap's universe) — NOT the match
+    /// count, which is [`Self::matched`].
+    pub fn num_rows(&self) -> usize {
+        self.num_rows
+    }
+
+    /// Number of matched rows.
+    pub fn matched(&self) -> u64 {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// Whether every row of the file is selected (equivalent to a full scan).
+    pub fn selects_all(&self) -> bool {
+        self.rows.len() == self.num_rows as u64
+    }
+
+    /// Matched row ids in ascending order.
+    pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        self.rows.iter()
+    }
+
+    /// Matched rows as maximal half-open `[start, end)` runs, ascending.
+    pub fn runs(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let mut iter = self.rows.iter().peekable();
+        std::iter::from_fn(move || {
+            let start = iter.next()?;
+            let mut end = start;
+            while end < u32::MAX && iter.peek() == Some(&(end + 1)) {
+                end += 1;
+                iter.next();
+            }
+            Some((start as usize, end as usize + 1))
+        })
+    }
+
+    /// Resident footprint estimate for cache budgeting. The portable
+    /// serialized size tracks the container heap within a small constant;
+    /// budgeting needs stable and monotone, not exact.
+    pub fn memory_size(&self) -> usize {
+        self.rows.serialized_size() + std::mem::size_of::<Self>()
+    }
+}
+
+/// Request-local native predicate execution; never persisted or sent on the wire.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum NativePredicateStrategy {
+    #[default]
+    BoundedPrepass,
+    DirectResidual,
+    NativeStringEq,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -291,6 +423,12 @@ pub struct FileKey {
     pub deleted: bool,
     pub selection: Option<FileSelection>,
     pub row_group_size: Option<u32>,
+    /// The attached selection is the EXACT answer of the whole index
+    /// condition for this file (no condition was skipped): its rows need no
+    /// re-applied filter. A partial selection (some condition skipped) is a
+    /// superset the re-applied filter narrows.
+    pub selection_exact: bool,
+    pub native_predicate: NativePredicateStrategy,
 }
 
 impl FileKey {
@@ -303,6 +441,8 @@ impl FileKey {
             deleted,
             selection: None,
             row_group_size: None,
+            selection_exact: false,
+            native_predicate: NativePredicateStrategy::default(),
         }
     }
 
@@ -315,6 +455,8 @@ impl FileKey {
             deleted: false,
             selection: None,
             row_group_size: None,
+            selection_exact: false,
+            native_predicate: NativePredicateStrategy::default(),
         }
     }
 
@@ -324,6 +466,18 @@ impl FileKey {
     }
 }
 
+/// Sizes of one stream data file.
+///
+/// Storage-accounting rule (v3 sidecar split): `compressed_size` is the
+/// FULL size of the `.vix` DATA object; `index_size` is the FULL size of
+/// its `.vxi` INDEX SIDECAR object (`0` ⟺ no sidecar exists — index-off
+/// files). The two are SEPARATE objects, so total storage =
+/// sum(compressed_size) + sum(index_size). `index_size > 0` doubles as the
+/// "this file has a usable index" marker (warmup, bloom queue, index
+/// eval eligibility).
+/// `index_generation == 0` addresses the legacy canonical sidecar; positive
+/// generations address immutable sidecars. Generation remains positive when
+/// a heal publishes an indexless state (`index_size == 0`).
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FileMeta {
     pub min_ts: i64, // microseconds
@@ -332,6 +486,8 @@ pub struct FileMeta {
     pub original_size: i64,
     pub compressed_size: i64,
     pub index_size: i64,
+    #[serde(default)]
+    pub index_generation: i64,
     #[serde(default)]
     pub bloom_ver: i64, // 0 = no .bf; otherwise = microsecond ts encoded in .bf filename
     pub flattened: bool,
@@ -373,6 +529,14 @@ pub struct FileListDeleted {
     pub id: i64,
     pub account: String,
     pub file: String,
+    /// Sidecar generation for `.vix` data tombstones and staged sidecar
+    /// cleanup intents. Exact object-key tombstones carry generation zero.
+    pub index_generation: i64,
+    /// Positive-generation `true` marks a staged sidecar candidate: `file`
+    /// is the data key and `id == index_generation` is its publication
+    /// ticket. GC atomically converts it to an exact-key tombstone before
+    /// returning it. Other rows delete `file` normally and, for `.vix`,
+    /// its recorded active sidecar.
     pub index_file: bool,
     pub flattened: bool,
 }
@@ -450,6 +614,18 @@ impl From<&String> for MergeStrategy {
     }
 }
 
+/// Aggregated per-stream statistics.
+///
+/// Accounting rule (v3 sidecar split): the three sizes are INDEPENDENT
+/// figures —
+/// - `storage_size`   = sum of original (uncompressed) bytes ingested;
+/// - `compressed_size` = sum of stored DATA-object bytes;
+/// - `index_size`     = sum of stored `.vxi` INDEX-SIDECAR object bytes (a separate object per
+///   indexed file since v3, so the stream's total storage footprint is `compressed_size +
+///   index_size`).
+///
+/// Consumers (org summary, UI columns, usage metering) report each field
+/// separately; a "total stored" figure is the sum of the last two.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct StreamStats {
     pub created_at: i64,
@@ -644,6 +820,7 @@ impl From<&FileMeta> for cluster_rpc::FileMeta {
             original_size: req.original_size,
             compressed_size: req.compressed_size,
             index_size: req.index_size,
+            index_generation: req.index_generation,
         }
     }
 }
@@ -658,6 +835,7 @@ impl From<&cluster_rpc::FileMeta> for FileMeta {
             compressed_size: req.compressed_size,
             flattened: false,
             index_size: req.index_size,
+            index_generation: req.index_generation,
             bloom_ver: 0,
         }
     }
@@ -686,6 +864,8 @@ impl From<&cluster_rpc::FileKey> for FileKey {
             deleted: req.deleted,
             selection: None,
             row_group_size: None,
+            selection_exact: false,
+            native_predicate: NativePredicateStrategy::default(),
         }
     }
 }
@@ -764,15 +944,11 @@ pub struct UpdateStreamSettings {
     #[serde(default)]
     pub full_text_search_keys: UpdateSettingsWrapper<String>,
     #[serde(default)]
-    pub index_fields: UpdateSettingsWrapper<String>,
-    #[serde(default)]
     pub bloom_filter_fields: UpdateSettingsWrapper<String>,
     #[serde(skip_serializing_if = "Option::None", default)]
     pub data_retention: Option<i64>,
     #[serde(skip_serializing_if = "Option::None", default)]
     pub flatten_level: Option<i64>,
-    #[serde(default)]
-    pub defined_schema_fields: UpdateSettingsWrapper<String>,
     #[serde(default)]
     pub distinct_value_fields: UpdateSettingsWrapper<String>,
     #[serde(default)]
@@ -783,10 +959,6 @@ pub struct UpdateStreamSettings {
     pub approx_partition: Option<bool>,
     #[serde(default)]
     pub extended_retention_days: UpdateSettingsWrapper<TimeRange>,
-    #[serde(default)]
-    pub index_original_data: Option<bool>,
-    #[serde(default)]
-    pub index_all_values: Option<bool>,
     #[serde(default)]
     pub pattern_associations: UpdateSettingsWrapper<PatternAssociation>,
     #[serde(default)]
@@ -944,11 +1116,7 @@ pub struct StreamSettings {
     #[serde(default)]
     pub full_text_search_keys: Vec<String>,
     #[serde(default)]
-    pub index_fields: Vec<String>,
-    #[serde(default)]
     pub bloom_filter_fields: Vec<String>,
-    #[serde(default)]
-    pub defined_schema_fields: Vec<String>,
     #[serde(default)]
     pub storage_type: StorageType,
     #[serde(default)]
@@ -964,10 +1132,6 @@ pub struct StreamSettings {
     #[serde(default)]
     pub approx_partition: bool,
     #[serde(default)]
-    pub index_original_data: bool,
-    #[serde(default)]
-    pub index_all_values: bool,
-    #[serde(default)]
     pub enable_distinct_fields: bool,
     #[serde(default)]
     pub enable_log_patterns_extraction: bool,
@@ -977,10 +1141,6 @@ pub struct StreamSettings {
     pub distinct_value_fields: Vec<DistinctField>,
     #[serde(default)]
     pub cross_links: Vec<CrossLink>,
-    #[serde(default)]
-    pub index_updated_at: i64,
-    #[serde(default)]
-    pub index_fields_updated_at: HashMap<String, i64>,
 }
 
 impl Default for StreamSettings {
@@ -988,45 +1148,20 @@ impl Default for StreamSettings {
         Self {
             partition_keys: Vec::new(),
             full_text_search_keys: Vec::new(),
-            index_fields: Vec::new(),
             bloom_filter_fields: Vec::new(),
             data_retention: 0,
             flatten_level: None,
-            defined_schema_fields: Vec::new(),
             max_query_range: 0,
             store_original_data: false,
             approx_partition: false,
             distinct_value_fields: Vec::new(),
-            index_updated_at: 0,
-            index_fields_updated_at: Default::default(),
             extended_retention_days: Vec::new(),
-            index_original_data: false,
-            index_all_values: false,
             enable_distinct_fields: true,
             enable_log_patterns_extraction: false,
             is_llm_stream: false,
             cross_links: Vec::new(),
             storage_type: StorageType::Normal,
         }
-    }
-}
-
-impl StreamSettings {
-    /// Internal columns implicitly included in the user-defined schema for a
-    /// stream with these settings.
-    pub fn uds_internal_columns(&self) -> Vec<String> {
-        let mut columns = vec![
-            crate::TIMESTAMP_COL_NAME.to_string(),
-            get_config().common.column_all.to_string(),
-        ];
-        if self.store_original_data || self.index_original_data {
-            columns.push(crate::ID_COL_NAME.to_string());
-            columns.push(crate::ORIGINAL_DATA_COL_NAME.to_string());
-        }
-        if self.index_all_values {
-            columns.push(crate::ALL_VALUES_COL_NAME.to_string());
-        }
-        columns
     }
 }
 
@@ -1042,36 +1177,19 @@ impl Serialize for StreamSettings {
         }
         state.serialize_field("partition_keys", &part_keys)?;
         state.serialize_field("full_text_search_keys", &self.full_text_search_keys)?;
-        state.serialize_field("index_fields", &self.index_fields)?;
         state.serialize_field("bloom_filter_fields", &self.bloom_filter_fields)?;
         state.serialize_field("distinct_value_fields", &self.distinct_value_fields)?;
         state.serialize_field("data_retention", &self.data_retention)?;
         state.serialize_field("max_query_range", &self.max_query_range)?;
         state.serialize_field("store_original_data", &self.store_original_data)?;
         state.serialize_field("approx_partition", &self.approx_partition)?;
-        state.serialize_field("index_updated_at", &self.index_updated_at)?;
-        if !self.index_fields_updated_at.is_empty() {
-            state.serialize_field("index_fields_updated_at", &self.index_fields_updated_at)?;
-        } else {
-            state.skip_field("index_fields_updated_at")?;
-        }
         state.serialize_field("extended_retention_days", &self.extended_retention_days)?;
-        state.serialize_field("index_original_data", &self.index_original_data)?;
-        state.serialize_field("index_all_values", &self.index_all_values)?;
         state.serialize_field("enable_distinct_fields", &self.enable_distinct_fields)?;
         state.serialize_field(
             "enable_log_patterns_extraction",
             &self.enable_log_patterns_extraction,
         )?;
 
-        if !self.defined_schema_fields.is_empty() {
-            let mut fields = self.defined_schema_fields.clone();
-            fields.sort_unstable();
-            fields.dedup();
-            state.serialize_field("defined_schema_fields", &fields)?;
-        } else {
-            state.skip_field("defined_schema_fields")?;
-        }
         match self.flatten_level.as_ref() {
             Some(flatten_level) => {
                 state.serialize_field("flatten_level", flatten_level)?;
@@ -1123,14 +1241,12 @@ impl From<&str> for StreamSettings {
             }
         }
 
-        let mut index_fields = Vec::new();
-        let fields = settings.get("index_fields");
-        if let Some(value) = fields {
-            let v: Vec<_> = value.as_array().unwrap().iter().collect();
-            for item in v {
-                index_fields.push(item.as_str().unwrap().to_string())
-            }
-        }
+        // NOTE: legacy keys `index_fields`, `defined_schema_fields`,
+        // `index_original_data`, `index_all_values` and `column_store_fields`
+        // may still be present in stored settings JSON; they are intentionally
+        // ignored — the `.vix` all-fields index made the first four obsolete,
+        // and the v2 all-present-columns docs format (every field a native
+        // column, DESIGN §2) retired column-store curation entirely.
 
         let mut bloom_filter_fields = Vec::new();
         let fields = settings.get("bloom_filter_fields");
@@ -1150,20 +1266,6 @@ impl From<&str> for StreamSettings {
         if let Some(v) = settings.get("max_query_range") {
             max_query_range = v.as_i64().unwrap();
         };
-
-        let mut defined_schema_fields = Vec::<String>::new();
-        if let Some(value) = settings.get("defined_schema_fields") {
-            let mut fields = value
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|item| item.as_str().unwrap().to_string())
-                .collect::<Vec<_>>();
-
-            fields.sort_unstable();
-            fields.dedup();
-            defined_schema_fields = fields;
-        }
 
         let flatten_level = settings.get("flatten_level").and_then(Value::as_i64);
 
@@ -1190,23 +1292,6 @@ impl From<&str> for StreamSettings {
             }
         }
 
-        let index_updated_at = settings
-            .get("index_updated_at")
-            .and_then(Value::as_i64)
-            .unwrap_or_default();
-
-        let mut index_fields_updated_at = HashMap::new();
-        if let Some(value) = settings
-            .get("index_fields_updated_at")
-            .and_then(Value::as_object)
-        {
-            for (k, v) in value {
-                if let Some(ts) = v.as_i64() {
-                    index_fields_updated_at.insert(k.clone(), ts);
-                }
-            }
-        }
-
         let mut extended_retention_days = vec![];
         if let Some(values) = settings
             .get("extended_retention_days")
@@ -1222,15 +1307,6 @@ impl From<&str> for StreamSettings {
             }
         }
 
-        let index_original_data = settings
-            .get("index_original_data")
-            .and_then(Value::as_bool)
-            .unwrap_or_default();
-
-        let index_all_values = settings
-            .get("index_all_values")
-            .and_then(Value::as_bool)
-            .unwrap_or_default();
         let enable_distinct_fields = settings
             .get("enable_distinct_fields")
             .and_then(Value::as_bool)
@@ -1259,20 +1335,14 @@ impl From<&str> for StreamSettings {
         Self {
             partition_keys,
             full_text_search_keys,
-            index_fields,
             bloom_filter_fields,
             data_retention,
             max_query_range,
             flatten_level,
-            defined_schema_fields,
             store_original_data,
             approx_partition,
             distinct_value_fields,
-            index_updated_at,
-            index_fields_updated_at,
             extended_retention_days,
-            index_original_data,
-            index_all_values,
             enable_distinct_fields,
             enable_log_patterns_extraction,
             is_llm_stream,
@@ -1287,16 +1357,9 @@ impl MemorySize for StreamSettings {
         std::mem::size_of::<StreamSettings>()
             + self.partition_keys.mem_size()
             + self.full_text_search_keys.mem_size()
-            + self.index_fields.mem_size()
             + self.bloom_filter_fields.mem_size()
-            + self.defined_schema_fields.mem_size()
             + self.distinct_value_fields.mem_size()
             + self.extended_retention_days.mem_size()
-            + self
-                .index_fields_updated_at
-                .iter()
-                .map(|(k, v)| k.mem_size() + v.mem_size())
-                .sum::<usize>()
     }
 }
 
@@ -1427,50 +1490,66 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_uds_internal_columns() {
-        let mut settings = StreamSettings::default();
-        let columns = settings.uds_internal_columns();
-        assert!(columns.contains(&crate::TIMESTAMP_COL_NAME.to_string()));
-        assert!(columns.contains(&get_config().common.column_all));
-        assert!(!columns.contains(&crate::ID_COL_NAME.to_string()));
-        assert!(!columns.contains(&crate::ALL_VALUES_COL_NAME.to_string()));
+    fn test_stream_settings_removed_legacy_keys_are_ignored() {
+        // Old stored settings JSON may still carry keys for concepts removed
+        // by the `.vix` all-fields index (UDS, secondary index list,
+        // `_all_values` materialization, index_original_data, the
+        // index_updated_at / index_fields_updated_at freshness stamps) and by
+        // the v2 all-present-columns docs format (`column_store_fields` —
+        // every field is a native column, no curation). They must parse fine
+        // and be silently dropped.
+        let payload = r#"{
+            "partition_keys": {"L0": "kubernetes_namespace_name"},
+            "full_text_search_keys": ["log"],
+            "index_fields": ["trace_id", "service_name"],
+            "bloom_filter_fields": ["trace_id"],
+            "defined_schema_fields": ["log", "message", "kubernetes_namespace_name"],
+            "column_store_fields": ["duration", "service_name"],
+            "index_original_data": true,
+            "index_all_values": true,
+            "store_original_data": true,
+            "data_retention": 30,
+            "index_updated_at": 100,
+            "index_fields_updated_at": {"trace_id": 200}
+        }"#;
+        let settings = StreamSettings::from(payload);
+        // still-supported keys are read
+        assert_eq!(settings.partition_keys.len(), 1);
+        assert_eq!(settings.full_text_search_keys, vec!["log".to_string()]);
+        assert_eq!(settings.bloom_filter_fields, vec!["trace_id".to_string()]);
+        assert!(settings.store_original_data);
+        assert_eq!(settings.data_retention, 30);
+        // removed keys are ignored and never re-serialized
+        let reserialized = json::to_string(&settings).unwrap();
+        assert!(!reserialized.contains("defined_schema_fields"));
+        assert!(!reserialized.contains("\"index_fields\""));
+        assert!(!reserialized.contains("column_store_fields"));
+        assert!(!reserialized.contains("index_original_data"));
+        assert!(!reserialized.contains("index_all_values"));
+        assert!(!reserialized.contains("index_updated_at"));
+        assert!(!reserialized.contains("index_fields_updated_at"));
 
-        settings.store_original_data = true;
-        settings.index_all_values = true;
-        let columns = settings.uds_internal_columns();
-        assert!(columns.contains(&crate::ID_COL_NAME.to_string()));
-        assert!(columns.contains(&crate::ORIGINAL_DATA_COL_NAME.to_string()));
-        assert!(columns.contains(&crate::ALL_VALUES_COL_NAME.to_string()));
+        // the derived serde Deserialize path also tolerates the legacy keys
+        // (unknown fields are ignored by default)
+        let _settings: StreamSettings = json::from_str(
+            r#"{
+                "index_fields": ["a"],
+                "defined_schema_fields": ["b"],
+                "column_store_fields": ["c"],
+                "index_original_data": true,
+                "index_all_values": true,
+                "index_updated_at": 100,
+                "index_fields_updated_at": {"a": 200}
+            }"#,
+        )
+        .unwrap();
 
-        for column in settings.uds_internal_columns() {
-            assert!(crate::is_uds_internal_column(&column));
-        }
-        assert!(!crate::is_uds_internal_column("my_field"));
-    }
-
-    #[test]
-    fn test_stream_settings_index_fields_updated_at() {
-        // legacy payload without the map deserializes to an empty map
-        let settings = StreamSettings::from(r#"{"index_updated_at": 100}"#);
-        assert_eq!(settings.index_updated_at, 100);
-        assert!(settings.index_fields_updated_at.is_empty());
-
-        // the map survives a serialize -> parse round trip
-        let mut settings = StreamSettings::default();
-        settings.index_updated_at = 100;
-        settings
-            .index_fields_updated_at
-            .insert("trace_id".to_string(), 200);
-        let payload = json::to_string(&settings).unwrap();
-        let parsed = StreamSettings::from(payload.as_str());
-        assert_eq!(
-            parsed.index_fields_updated_at,
-            settings.index_fields_updated_at
-        );
-
-        // an empty map is skipped during serialization
-        let payload = json::to_string(&StreamSettings::default()).unwrap();
-        assert!(!payload.contains("index_fields_updated_at"));
+        // an UpdateStreamSettings payload naming the retired key parses too
+        // (the settings API accepts-and-drops it)
+        let update: UpdateStreamSettings =
+            json::from_str(r#"{"column_store_fields": {"add": ["service"], "remove": []}}"#)
+                .unwrap();
+        assert!(update.full_text_search_keys.add.is_empty());
     }
 
     #[tokio::test]
@@ -1483,6 +1562,7 @@ mod tests {
             compressed_size: 1,
             flattened: false,
             index_size: 0,
+            index_generation: 9,
             bloom_ver: 0,
         };
 
@@ -1501,6 +1581,7 @@ mod tests {
             original_size: 1000,
             compressed_size: 500,
             index_size: 50,
+            index_generation: 0,
             flattened: false,
             bloom_ver: 0,
         };
@@ -1764,18 +1845,6 @@ mod tests {
     }
 
     #[test]
-    fn test_stream_type_support_uds() {
-        assert!(StreamType::Logs.support_uds());
-        assert!(StreamType::Metrics.support_uds());
-        assert!(StreamType::Traces.support_uds());
-        assert!(!StreamType::EnrichmentTables.support_uds());
-        assert!(!StreamType::Filelist.support_uds());
-        assert!(!StreamType::Metadata.support_uds());
-        assert!(!StreamType::Index.support_uds());
-        assert!(!StreamType::ServiceGraph.support_uds());
-    }
-
-    #[test]
     fn test_stream_type_as_str() {
         assert_eq!(StreamType::Logs.as_str(), "logs");
         assert_eq!(StreamType::Metrics.as_str(), "metrics");
@@ -1989,6 +2058,7 @@ mod tests {
             original_size: 1024,
             compressed_size: 512,
             index_size: 0,
+            index_generation: 0,
             flattened: false,
             bloom_ver: 0,
         };
@@ -2011,12 +2081,148 @@ mod tests {
     fn test_file_key_with_selection() {
         let mut key = FileKey::from_file_name("files/k.parquet");
         assert!(key.selection.is_none());
-        let selection = FileSelection::Rows(Arc::new(BooleanBuffer::from_iter(
-            (0..16u32).map(|i| [1u32, 5, 9].contains(&i)),
-        )));
+        let selection = FileSelection::Rows(Arc::new(RowIdBitmap::from_row_ids(16, [1u32, 5, 9])));
         key.with_selection(selection, Some(1024));
         assert!(key.selection.is_some());
         assert_eq!(key.row_group_size, Some(1024));
+    }
+
+    #[test]
+    fn test_row_id_bitmap_dense_round_trip() {
+        // dense -> sparse -> dense is the identity, with the dense form as
+        // the oracle (scattered ids, runs, and boundary bits)
+        let dense = BooleanBuffer::from_iter(
+            (0..1000u32).map(|i| i == 0 || (100..200).contains(&i) || i == 511 || i == 999),
+        );
+        let sparse = RowIdBitmap::from_dense(&dense);
+        assert_eq!(sparse.num_rows(), 1000);
+        assert_eq!(sparse.matched(), dense.count_set_bits() as u64);
+        assert_eq!(sparse.to_dense(), dense);
+        assert_eq!(
+            sparse.iter().map(|v| v as usize).collect::<Vec<_>>(),
+            dense.set_indices().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            sparse.runs().collect::<Vec<_>>(),
+            dense.set_slices().collect::<Vec<_>>()
+        );
+    }
+    #[test]
+    fn test_row_id_bitmap_roaring_treemap_equivalence() {
+        for ids in [
+            vec![1u32, 10, 10_000, 1_000_000],
+            (0..100_000u32).filter(|id| id % 3 != 0).collect(),
+        ] {
+            let bitmap = RowIdBitmap::from_row_ids(1_000_001, ids);
+            let treemap = bitmap.to_roaring_treemap();
+            assert_eq!(
+                treemap.iter().collect::<Vec<_>>(),
+                bitmap.iter().map(u64::from).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                treemap
+                    .bitmaps()
+                    .map(|(partition, _)| partition)
+                    .collect::<Vec<_>>(),
+                vec![0]
+            );
+        }
+    }
+
+    #[test]
+    fn test_row_id_bitmap_from_row_ids_unsorted_dups() {
+        let sparse = RowIdBitmap::from_row_ids(64, [9u32, 1, 5, 5, 1]);
+        assert_eq!(sparse.iter().collect::<Vec<_>>(), vec![1, 5, 9]);
+        assert_eq!(sparse.matched(), 3);
+        assert!(!sparse.is_empty());
+        assert!(!sparse.selects_all());
+    }
+
+    #[test]
+    fn test_row_id_bitmap_empty_and_full() {
+        let empty = RowIdBitmap::from_row_ids(128, std::iter::empty());
+        assert!(empty.is_empty());
+        assert_eq!(empty.matched(), 0);
+        assert_eq!(empty.to_dense(), BooleanBuffer::new_unset(128));
+        assert_eq!(empty.runs().count(), 0);
+
+        let full = RowIdBitmap::from_dense(&BooleanBuffer::new_set(128));
+        assert!(full.selects_all());
+        assert_eq!(full.matched(), 128);
+        assert_eq!(full.runs().collect::<Vec<_>>(), vec![(0, 128)]);
+        assert_eq!(full.to_dense(), BooleanBuffer::new_set(128));
+
+        let zero_rows = RowIdBitmap::from_row_ids(0, std::iter::empty());
+        assert!(zero_rows.is_empty());
+        // an empty universe has "all" of its zero rows selected
+        assert!(zero_rows.selects_all());
+        assert_eq!(zero_rows.to_dense().len(), 0);
+    }
+
+    /// Diagnostic, not a gate (run with `--ignored --nocapture`, release,
+    /// median of 3): resident footprint + conversion cost of representative
+    /// selection shapes at prod merged-file scale (1.92M rows). The
+    /// per-shape `to_dense == dense` assert doubles as a large-scale
+    /// round-trip oracle.
+    #[test]
+    #[ignore]
+    fn bench_row_id_bitmap_shapes() {
+        const NUM_ROWS: usize = 1_920_000;
+        // deterministic splitmix-style draw, no rand dep
+        let draw = |count: usize| -> Vec<u32> {
+            let mut x = 0x2545F4914F6CDD1Du64;
+            (0..count)
+                .map(|_| {
+                    x = x
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    ((x >> 33) % NUM_ROWS as u64) as u32
+                })
+                .collect()
+        };
+        let shapes: Vec<(&str, Vec<u32>)> = vec![
+            ("needle_x3", vec![17, 960_000, 1_919_999]),
+            ("2pct_scattered", draw(NUM_ROWS / 50)),
+            ("35pct_draw_scattered", draw(NUM_ROWS * 35 / 100)),
+            (
+                "2pct_one_run",
+                (100_000..100_000 + (NUM_ROWS as u32) / 50).collect(),
+            ),
+        ];
+        let dense_bytes = NUM_ROWS.div_ceil(8);
+        for (name, ids) in shapes {
+            let dense = RowIdBitmap::from_row_ids(NUM_ROWS, ids).to_dense();
+            let t = std::time::Instant::now();
+            let sparse = RowIdBitmap::from_dense(&dense);
+            let t_from = t.elapsed();
+            let t = std::time::Instant::now();
+            let back = sparse.to_dense();
+            let t_to = t.elapsed();
+            assert_eq!(back, dense, "round trip must be exact for {name}");
+            eprintln!(
+                "shape={name} matched={} ({:.2}%) dense={dense_bytes}B sparse={}B ratio={:.1}x from_dense={t_from:?} to_dense={t_to:?}",
+                sparse.matched(),
+                sparse.matched() as f64 / NUM_ROWS as f64 * 100.0,
+                sparse.memory_size(),
+                dense_bytes as f64 / sparse.memory_size() as f64,
+            );
+        }
+    }
+
+    #[test]
+    fn test_row_id_bitmap_needle_footprint() {
+        // the whole point of the sparse form: a needle match over a large
+        // file must cost bytes, not the dense num_rows/8
+        let sparse = RowIdBitmap::from_row_ids(4_000_000, [17u32, 1_999_999, 3_999_999]);
+        assert!(
+            sparse.memory_size() < 256,
+            "needle bitmap footprint {} should be tiny, not ~512KB",
+            sparse.memory_size()
+        );
+        assert_eq!(
+            sparse.iter().collect::<Vec<_>>(),
+            vec![17, 1_999_999, 3_999_999]
+        );
     }
 
     #[test]
@@ -2403,18 +2609,20 @@ mod tests {
             original_size: 4,
             compressed_size: 5,
             index_size: 6,
+            index_generation: 7,
             flattened: true,
             bloom_ver: 42,
         };
         let s = serde_json::to_string(&m).unwrap();
         assert!(s.contains("\"bloom_ver\":42"));
+        assert!(s.contains("\"index_generation\":7"));
         let parsed: FileMeta = serde_json::from_str(&s).unwrap();
         assert_eq!(parsed, m);
     }
 
     #[test]
-    fn test_file_meta_serde_json_legacy_without_bloom_ver_defaults_to_zero() {
-        // Old payloads written before bloom_ver was added must still deserialize.
+    fn test_file_meta_serde_json_legacy_fields_default_to_zero() {
+        // Old payloads written before generation/bloom fields were added remain readable.
         let legacy = r#"{
             "min_ts": 1,
             "max_ts": 2,
@@ -2426,6 +2634,7 @@ mod tests {
         }"#;
         let parsed: FileMeta = serde_json::from_str(legacy).unwrap();
         assert_eq!(parsed.bloom_ver, 0);
+        assert_eq!(parsed.index_generation, 0);
     }
 
     #[test]

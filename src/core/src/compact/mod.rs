@@ -25,32 +25,40 @@ use config::{
 };
 use infra::{
     cluster::get_node_from_consistent_hash,
-    file_list as infra_file_list,
+    file_list::{self as infra_file_list, FileListJobOrder, FileListJobStatus, MergeJobRecord},
     schema::{get_partition_time_level, get_settings},
 };
 #[cfg(feature = "enterprise")]
 use o2_enterprise::enterprise::common::downsampling::get_matching_downsampling_rules;
-use tokio::sync::mpsc;
 
 use crate::service::db;
 
+pub mod bloom;
 pub mod deleted;
+pub(crate) mod download_budget;
 pub mod dump;
-pub mod flatten;
 pub mod incremental;
+mod index_coverage;
 pub mod merge;
 pub mod retention;
+pub mod segments_sweep;
 pub mod stats;
 pub mod worker;
 
-/// compactor retention run steps:
-pub async fn run_retention() -> Result<(), anyhow::Error> {
-    // generate retention jobs first
-    if let Err(e) = retention::generate_jobs().await {
-        log::error!("[COMPACTOR] generate retention job error: {e}");
-    }
+/// Generate day-granularity retention delete jobs from the stream retention
+/// settings (`/compact/delete/` markers). Expensive: scans every stream's
+/// `get_min_date` — hourly is the right cadence (`data_retention_interval`).
+/// The pending markers themselves are executed by [`run_retention`] on the
+/// compact interval: a deleted stream blocks re-creation until its marker
+/// is consumed, so executing hourly stretched that window to a full hour.
+pub async fn run_generate_retention_job() -> Result<(), anyhow::Error> {
+    retention::generate_jobs().await
+}
 
-    // then run the jobs to delete the data
+/// Execute pending delete jobs — both retention markers and whole-stream
+/// deletions (`retention=all`). Scheduled on the compact interval so a
+/// deleted stream can be re-created/re-ingested within seconds.
+pub async fn run_retention() -> Result<(), anyhow::Error> {
     let jobs = db::compact::retention::list().await?;
     for job in jobs {
         let columns = job.split('/').collect::<Vec<&str>>();
@@ -100,6 +108,10 @@ pub async fn run_retention() -> Result<(), anyhow::Error> {
 
 /// Generate job for compactor
 pub async fn run_generate_job(job_type: CompactionJobType) -> Result<(), anyhow::Error> {
+    // M29 debt-sweep tally: hours with standing merge debt across all owned
+    // streams this pass — ONE info line per pass (house log discipline),
+    // per-hour detail stays at debug in the generator.
+    let mut debt_hours = 0usize;
     let orgs = db::schema::list_organizations_from_cache().await;
     for org_id in orgs {
         // check backlist
@@ -183,9 +195,29 @@ pub async fn run_generate_job(job_type: CompactionJobType) -> Result<(), anyhow:
                             );
                         }
                     }
+                    CompactionJobType::Debt => {
+                        match merge::generate_merge_debt_job_by_stream(
+                            &org_id,
+                            stream_type,
+                            &stream_name,
+                        )
+                        .await
+                        {
+                            Ok(n) => debt_hours += n,
+                            Err(e) => {
+                                log::error!(
+                                    "[COMPACTOR] generate_merge_debt_job_by_stream [{org_id}/{stream_type}/{stream_name}] error: {e}"
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
+    }
+
+    if debt_hours > 0 {
+        log::info!("[COMPACTOR] merge-debt sweep: {debt_hours} hours enqueued/refreshed");
     }
 
     Ok(())
@@ -267,136 +299,283 @@ pub async fn run_generate_downsampling_job() -> Result<(), anyhow::Error> {
     Ok(())
 }
 
-/// compactor merging
-pub async fn run_merge(job_tx: mpsc::Sender<worker::MergeJob>) -> Result<(), anyhow::Error> {
+const HOUR_MICROS: i64 = 3_600_000_000;
+
+pub fn live_claim_floor(now_micros: i64, lookback_hours: i64) -> i64 {
+    let current_hour = now_micros.div_euclid(HOUR_MICROS) * HOUR_MICROS;
+    current_hour.saturating_sub(lookback_hours.max(1).saturating_mul(HOUR_MICROS))
+}
+
+/// A scheduler lane's database view. When recent-history compaction is
+/// enabled, callers use shared hour boundaries so all claim sets are disjoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MergeLane {
+    /// All pending jobs, oldest enqueue first.
+    All,
+    /// Jobs strictly before the recent-history floor: oldest enqueue/requeue
+    /// first, or newest hour first under `ZO_COMPACT_BACKLOG_NEWEST_FIRST`.
+    Backlog { before: i64 },
+    /// Closed historical jobs in `[from, before)`, oldest enqueue/requeue first.
+    Recent { from: i64, before: i64 },
+    /// Hot jobs at or after the live floor, newest offset first.
+    Live { from: i64 },
+}
+
+impl MergeLane {
+    fn claim_spec(self) -> (FileListJobOrder, Option<i64>, Option<i64>, &'static str) {
+        match self {
+            Self::All => (FileListJobOrder::EnqueueOldest, None, None, "all"),
+            Self::Backlog { before } => (
+                if get_config().compact.backlog_newest_first {
+                    FileListJobOrder::OffsetNewest
+                } else {
+                    FileListJobOrder::EnqueueOldest
+                },
+                None,
+                Some(before),
+                "backlog",
+            ),
+            Self::Recent { from, before } => (
+                FileListJobOrder::EnqueueOldest,
+                Some(from),
+                Some(before),
+                "recent",
+            ),
+            Self::Live { from } => (FileListJobOrder::OffsetNewest, Some(from), None, "live"),
+        }
+    }
+}
+
+async fn transition_claim(
+    job: &MergeJobRecord,
+    cancel: &worker::MergeCancellation,
+    done: bool,
+    outcome: &'static str,
+) {
+    let result = if done {
+        infra_file_list::set_job_done_owned(job.id, &LOCAL_NODE.uuid, job.lease_generation).await
+    } else {
+        infra_file_list::set_job_pending_owned(job.id, &LOCAL_NODE.uuid, job.lease_generation).await
+    };
+    match result {
+        Ok(true) => log::info!(
+            "[COMPACTOR] merge claim completed job_id={} generation={} outcome={outcome}",
+            job.id,
+            job.lease_generation,
+        ),
+        Ok(false) => {
+            cancel.cancel();
+            log::warn!(
+                "[COMPACTOR] merge claim transition missed ownership job_id={} generation={} outcome={outcome}",
+                job.id,
+                job.lease_generation,
+            );
+        }
+        Err(e) => log::error!(
+            "[COMPACTOR] merge claim transition failed job_id={} generation={} outcome={outcome}: {e}",
+            job.id,
+            job.lease_generation,
+        ),
+    }
+}
+
+/// Claim and dispatch compaction work for one scheduler lane.
+///
+/// Shared lane admissions are reserved before the database claim and moved
+/// one-for-one into non-cloneable `MergeJob`s. The claim ceiling remains the
+/// configured batch size, additionally bounded by merge-worker count and
+/// currently-free physical capacity.
+pub async fn run_merge(
+    scheduler: &worker::LaneSchedulerHandle,
+    lane: MergeLane,
+) -> Result<usize, anyhow::Error> {
     let cfg = get_config();
-    let jobs = infra_file_list::get_pending_jobs(
-        &LOCAL_NODE.uuid,
-        cfg.compact.batch_size,
-        cfg.compact.fast_mode,
-    )
-    .await?;
-    if jobs.is_empty() {
-        return Ok(());
+    debug_assert_eq!(
+        scheduler.lane(),
+        match lane {
+            MergeLane::All | MergeLane::Backlog { .. } => worker::MergeAdmissionLane::Backlog,
+            MergeLane::Recent { .. } => worker::MergeAdmissionLane::Recent,
+            MergeLane::Live { .. } => worker::MergeAdmissionLane::Hot,
+        }
+    );
+    let batch_limit = usize::try_from(cfg.compact.batch_size.max(0)).unwrap_or(usize::MAX);
+    let reserve_limit = batch_limit.min(cfg.limit.file_merge_thread_num.max(1));
+    let permits = scheduler.reserve(reserve_limit);
+    if permits.is_empty() {
+        log::debug!(
+            "[COMPACTOR] merge claim skipped lane={} active_slots={} free_slots=0",
+            lane.claim_spec().3,
+            scheduler.capacity(),
+        );
+        return Ok(0);
     }
 
+    let (order, min_offsets, max_offsets, lane_name) = lane.claim_spec();
+    let claim_limit = permits.len() as i64;
+    let jobs = match infra_file_list::get_pending_jobs(
+        &LOCAL_NODE.uuid,
+        claim_limit,
+        order,
+        min_offsets,
+        max_offsets,
+    )
+    .await
+    {
+        Ok(jobs) => jobs,
+        Err(e) => {
+            drop(permits);
+            return Err(e.into());
+        }
+    };
+    log::info!(
+        "[COMPACTOR] merge claim lane={lane_name} requested={claim_limit} claimed={} active_slots={} free_slots={}",
+        jobs.len(),
+        scheduler.capacity().saturating_sub(scheduler.free_slots()),
+        scheduler.free_slots(),
+    );
+    if jobs.len() < permits.len() {
+        scheduler.set_exhausted();
+    }
+    if jobs.is_empty() {
+        return Ok(0);
+    }
+    let claimed_count = jobs.len();
+
+    let ttl = std::cmp::max(60, cfg.compact.job_run_timeout / 4) as u64;
     let now = config::utils::time::now();
     let data_lifecycle_end = now - Duration::try_days(cfg.compact.data_retention_days).unwrap();
+    let mut permits = permits.into_iter();
+    let mut claimed_jobs = Vec::with_capacity(jobs.len());
+    let mut overflow = Vec::new();
 
-    // if the stream partition_time_level is daily we only allow one compactor
-    let mut need_release_ids = Vec::new();
-    let mut need_done_ids = Vec::new();
-    let mut merge_jobs = Vec::with_capacity(jobs.len());
+    // Start every heartbeat immediately after the claim, before any one
+    // record can block on schema/settings/ownership lookups.
     for job in jobs {
+        let Some(permit) = permits.next() else {
+            overflow.push(job);
+            continue;
+        };
+        let cancel = worker::MergeCancellation::default();
+        let lease = worker::JobLeaseGuard::spawn(
+            job.id,
+            LOCAL_NODE.uuid.clone(),
+            job.lease_generation,
+            FileListJobStatus::Running,
+            ttl,
+            cfg.compact.job_run_timeout.max(1) as u64,
+            cancel.clone(),
+        );
+        claimed_jobs.push((job, permit, cancel, lease));
+    }
+    for job in overflow {
+        // Defensive only: the storage API is required to honor `limit`.
+        // Never retain an unreserved claim if an implementation regresses.
+        let cancel = worker::MergeCancellation::default();
+        transition_claim(&job, &cancel, false, "claim_overflow").await;
+    }
+
+    for (job, permit, cancel, lease) in claimed_jobs {
         if job.offsets == 0 {
-            log::error!("[COMPACTOR] merge job offset error: {}", job.offsets);
+            log::error!(
+                "[COMPACTOR] merge job has invalid offset job_id={} generation={}",
+                job.id,
+                job.lease_generation,
+            );
+            transition_claim(&job, &cancel, true, "invalid_offset").await;
             continue;
         }
         let columns = job.stream.split('/').collect::<Vec<&str>>();
-        assert_eq!(columns.len(), 3);
+        if columns.len() != 3 {
+            log::error!(
+                "[COMPACTOR] merge job has invalid stream key job_id={} generation={}",
+                job.id,
+                job.lease_generation,
+            );
+            transition_claim(&job, &cancel, true, "invalid_stream").await;
+            continue;
+        }
         let org_id = columns[0].to_string();
         let stream_type = StreamType::from(columns[1]);
         let stream_name = columns[2].to_string();
         let stream_settings = get_settings(&org_id, &stream_name, stream_type)
             .await
             .unwrap_or_default();
+        if cancel.is_cancelled() {
+            log::warn!(
+                "[COMPACTOR] merge claim cancelled before dispatch job_id={} generation={}",
+                job.id,
+                job.lease_generation,
+            );
+            continue;
+        }
         let partition_time_level = get_partition_time_level(stream_type);
-        // to avoid compacting conflict with retention, need check the data retention time
         let stream_data_retention_end = if stream_settings.data_retention > 0 {
             now - Duration::try_days(stream_settings.data_retention).unwrap()
         } else {
             data_lifecycle_end
         };
         if job.offsets <= stream_data_retention_end.timestamp_micros() {
-            need_done_ids.push(job.id); // the data will be deleted by retention, just skip
+            transition_claim(&job, &cancel, true, "retention_skip").await;
             continue;
         }
-        // check if we are allowed to merge or just skip
         if db::compact::retention::is_deleting_stream(&org_id, stream_type, &stream_name, None) {
-            need_done_ids.push(job.id); // the data will be deleted by retention, just skip
+            transition_claim(&job, &cancel, true, "deleting_stream").await;
             continue;
         }
+
+        let mut stream_locked = false;
         if partition_time_level == PartitionTimeLevel::Daily {
-            // check if this stream need process by this node
             let Some(node_name) =
                 get_node_from_consistent_hash(&stream_name, &Role::Compactor, None).await
             else {
-                continue; // no compactor node
+                transition_claim(&job, &cancel, false, "no_daily_owner").await;
+                continue;
             };
             if LOCAL_NODE.name.ne(&node_name) {
-                need_release_ids.push(job.id); // not this node
+                transition_claim(&job, &cancel, false, "daily_owner_reject").await;
                 continue;
             }
-
-            // check if already running a job for this stream
             if db::compact::stream::is_running(&job.stream) {
-                need_release_ids.push(job.id); // another job is running
+                transition_claim(&job, &cancel, false, "stream_busy").await;
                 continue;
-            } else {
-                db::compact::stream::set_running(&job.stream);
             }
+            db::compact::stream::set_running(&job.stream);
+            stream_locked = true;
         }
-        // collect the merge jobs
-        merge_jobs.push(worker::MergeJob {
+
+        if cancel.is_cancelled() {
+            if stream_locked {
+                db::compact::stream::clear_running(&job.stream);
+            }
+            continue;
+        }
+        let merge_job = worker::MergeJob::new(
             org_id,
             stream_type,
             stream_name,
-            job_id: job.id,
-            offset: job.offsets,
-        });
-    }
-
-    if !need_release_ids.is_empty() {
-        // release those jobs
-        if let Err(e) = infra_file_list::set_job_pending(&need_release_ids, 0, None).await {
-            log::error!("[COMPACTOR] set_job_pending failed: {e}");
-        }
-    }
-
-    if !need_done_ids.is_empty() {
-        // set those jobs to done
-        if let Err(e) = infra_file_list::set_job_done(&need_done_ids).await {
-            log::error!("[COMPACTOR] set_job_done failed: {e}");
-        }
-    }
-
-    // create a thread to keep updating the job status
-    //
-    // Update job status (updated_at) to prevent pickup by another node
-    // convert job_timeout from secs to micros, and check 1/4 of job_timeout
-    // why 1/4 of job_run_timeout?
-    // because the timeout is for the entire job, we need to update the job status
-    // before it timeout, using 1/2 might still risk a timeout, so we use 1/4 for safety
-    let ttl = std::cmp::max(60, cfg.compact.job_run_timeout / 4) as u64;
-    let job_ids = merge_jobs.iter().map(|job| job.job_id).collect::<Vec<_>>();
-    let (_tx, mut rx) = mpsc::channel::<()>(1);
-    tokio::task::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = tokio::time::sleep(tokio::time::Duration::from_secs(ttl)) => {}
-                _ = rx.recv() => {
-                    log::debug!("[COMPACTOR] update_running_jobs done");
-                    return;
-                }
-            }
-            if let Err(e) = infra_file_list::update_running_jobs(&job_ids).await {
-                log::error!("[COMPACTOR] update_job_status failed: {e}");
-            }
-        }
-    });
-
-    for job in merge_jobs {
-        if let Err(e) = job_tx.send(job.clone()).await {
+            job.id,
+            job.offsets,
+            job.lease_generation,
+            cancel.clone(),
+            lease,
+            permit,
+        );
+        if let Err(e) = scheduler.send(merge_job).await {
+            let unsent = e.0;
             log::error!(
-                "[COMPACTOR] send merge job to worker failed [{}/{}/{}] error: {e}",
-                job.org_id,
-                job.stream_type,
-                job.stream_name,
+                "[COMPACTOR] merge dispatch failed job_id={} generation={}",
+                unsent.job_id,
+                unsent.lease_generation,
             );
+            if stream_locked {
+                db::compact::stream::clear_running(&job.stream);
+            }
+            drop(unsent.lease);
+            transition_claim(&job, &cancel, false, "send_failure").await;
         }
     }
 
-    Ok(())
+    Ok(claimed_count)
 }
 
 /// compactor delay delete files run steps:
@@ -473,4 +652,110 @@ pub(crate) fn is_past_hour(offset: i64) -> bool {
                 .num_microseconds()
                 .unwrap()
                 * 3
+}
+
+#[cfg(test)]
+mod merge_lane_tests {
+    use super::*;
+
+    #[test]
+    fn live_recent_and_backlog_claim_windows_are_disjoint() {
+        let recent_floor = 1_725_000_000_000_000;
+        let live_floor = recent_floor + 22 * HOUR_MICROS;
+        let backlog = MergeLane::Backlog {
+            before: recent_floor,
+        }
+        .claim_spec();
+        let recent = MergeLane::Recent {
+            from: recent_floor,
+            before: live_floor,
+        }
+        .claim_spec();
+        let live = MergeLane::Live { from: live_floor }.claim_spec();
+
+        assert_eq!(
+            backlog,
+            (
+                FileListJobOrder::EnqueueOldest,
+                None,
+                Some(recent_floor),
+                "backlog",
+            )
+        );
+        assert_eq!(
+            recent,
+            (
+                FileListJobOrder::EnqueueOldest,
+                Some(recent_floor),
+                Some(live_floor),
+                "recent",
+            )
+        );
+        assert_eq!(
+            live,
+            (
+                FileListJobOrder::OffsetNewest,
+                Some(live_floor),
+                None,
+                "live",
+            )
+        );
+    }
+
+    #[test]
+    fn live_claim_floor_is_hour_aligned() {
+        let now = 10 * HOUR_MICROS + HOUR_MICROS / 2;
+        assert_eq!(live_claim_floor(now, 2), 8 * HOUR_MICROS);
+        assert_eq!(live_claim_floor(now, 0), 9 * HOUR_MICROS);
+    }
+}
+
+/// Shared harness for compact tests that exercise process-global sqlite
+/// file-list job tables. They claim/re-pend jobs table-wide, so tests across
+/// modules serialize on one lock and namespace rows per run.
+#[cfg(test)]
+pub(crate) mod jobs_test_support {
+    /// Serializes every test touching `file_list_jobs` in this crate.
+    pub(crate) static FILE_LIST_JOBS_TEST_LOCK: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
+
+    /// Create the real file_list tables (idempotent) and take the lock.
+    pub(crate) async fn setup() -> tokio::sync::MutexGuard<'static, ()> {
+        let guard = FILE_LIST_JOBS_TEST_LOCK.lock().await;
+        std::fs::create_dir_all(&config::get_config().common.data_db_dir)
+            .expect("create data_db_dir for tests");
+        infra::file_list::create_table()
+            .await
+            .expect("create file_list tables");
+        // add_job's ON CONFLICT needs the unique (stream, offsets) index
+        infra::file_list::create_table_index()
+            .await
+            .expect("create file_list indexes");
+        guard
+    }
+
+    /// Test modules OUTSIDE this lock write to the same sqlite file through
+    /// other connections (sea-orm, RO pools), so a write can still hit
+    /// SQLITE_BUSY_SNAPSHOT ("database is locked") despite the RW mutex.
+    /// Bounded retry on exactly that error; anything else panics with the
+    /// operation name.
+    pub(crate) async fn retry_busy<T, E, F, Fut>(op_name: &str, mut op: F) -> T
+    where
+        E: std::fmt::Display,
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T, E>>,
+    {
+        const TRIES: usize = 20;
+        for attempt in 1..=TRIES {
+            match op().await {
+                Ok(v) => return v,
+                Err(e) if e.to_string().contains("database is locked") && attempt < TRIES => {
+                    tokio::time::sleep(tokio::time::Duration::from_millis(50 * attempt as u64))
+                        .await;
+                }
+                Err(e) => panic!("{op_name} failed: {e}"),
+            }
+        }
+        unreachable!("retry_busy returns or panics inside the loop");
+    }
 }

@@ -20,6 +20,7 @@ use std::{
     time::Instant,
 };
 
+use arrow_schema::Schema;
 use axum::{
     Json,
     body::Bytes,
@@ -27,7 +28,7 @@ use axum::{
     response::{IntoResponse, Response as HttpResponse},
 };
 use bytes::BytesMut;
-use chrono::{Duration, Utc};
+use chrono::Utc;
 use config::{
     DISTINCT_FIELDS, TIMESTAMP_COL_NAME, get_config,
     meta::{
@@ -38,7 +39,7 @@ use config::{
         stream::{StreamParams, StreamPartition, StreamType},
     },
     metrics,
-    utils::{flatten, json, schema_ext::SchemaExt, time::now_micros, util::DISTINCT_STREAM_PREFIX},
+    utils::{flatten, json, time::now_micros, util::DISTINCT_STREAM_PREFIX},
 };
 use infra::schema::{SchemaCache, get_partition_time_level};
 use opentelemetry::trace::{SpanId, TraceId};
@@ -72,12 +73,12 @@ use crate::{
             TriggerAlertData, check_ingestion_allowed, evaluate_trigger, get_thread_id,
             grpc::get_val, write_file,
         },
-        logs::O2IngestJsonData,
-        metadata::{
-            MetadataItem, MetadataType, distinct_values::DvItem, trace_list_index::TraceListItem,
-            write,
+        logs::{O2IngestJsonData, bulk::TS_PARSE_FAILED},
+        metadata::{MetadataItem, MetadataType, distinct_values::DvItem, write},
+        schema::{
+            CanonicalizationSummary, canonicalize_record_into, check_for_schema,
+            get_future_discard_error, get_upto_discard_error, stream_schema_exists,
         },
-        schema::{check_for_schema, stream_schema_exists},
         self_reporting::report_request_usage_stats,
         traces::otel::{OtelIngestionProcessor, is_llm_trace},
     },
@@ -85,10 +86,13 @@ use crate::{
 
 const SERVICE_NAME: &str = "service.name";
 const SERVICE: &str = "service";
+const TRACE_ID_COL_NAME: &str = "trace_id";
+/// ingest-error label for a span whose `trace_id` is missing or not a string
+const TRACE_ID_INVALID: &str = "invalid_trace_id";
 const PARENT_SPAN_ID: &str = "reference.parent_span_id";
 const PARENT_TRACE_ID: &str = "reference.parent_trace_id";
 const REF_TYPE: &str = "reference.ref_type";
-const RESERVED_SPAN_FIELDS: [&str; 16] = [
+const RESERVED_SPAN_FIELDS: [&str; 17] = [
     "trace_id",
     "span_id",
     "flags",
@@ -105,6 +109,10 @@ const RESERVED_SPAN_FIELDS: [&str; 16] = [
     "events",
     "links",
     TIMESTAMP_COL_NAME,
+    // the serialized-record column of core `.vix` files: a span attribute
+    // with this name would be silently lost by the move job's `_source`
+    // synthesis, so it takes the usual `attr_` prefix instead
+    vortex_index::SOURCE_COL_NAME,
 ];
 // ref https://opentelemetry.io/docs/specs/otel/trace/api/#retrieving-the-traceid-and-spanid
 const SPAN_ID_BYTES_COUNT: usize = 8;
@@ -142,6 +150,115 @@ type AgentObservationBuffer = std::collections::BTreeMap<
 
 #[cfg(not(feature = "enterprise"))]
 type AgentObservationBuffer = Option<std::convert::Infallible>;
+
+/// Batch-scoped enforcement of the configured ingest time window
+/// (`ZO_INGEST_ALLOWED_UPTO` / `ZO_INGEST_ALLOWED_IN_FUTURE`) for span
+/// timestamps.
+///
+/// Mirrors the logs path (`service::logs::ingest::handle_timestamp`): a span
+/// is kept iff `min_ts <= ts <= max_ts` (both bounds inclusive, micros).
+/// Every write path that buffers a span record MUST route its timestamp
+/// through [`Self::accept`] — including records returned by pipelines, which
+/// can rewrite `_timestamp`.
+///
+/// Discards are only counted per record; [`Self::flush`] folds the counts
+/// into the OTLP partial-success response, bumps the ingest-error metric and
+/// emits ONE info-level summary per batch (log-noise discipline: counts at
+/// info, never per-record logging on the hot path).
+pub(crate) struct SpanTsClamp {
+    min_ts: i64,
+    max_ts: i64,
+    too_old: usize,
+    too_future: usize,
+    /// oldest out-of-range timestamp seen (micros), for the batch summary
+    oldest_seen: i64,
+    /// newest out-of-range timestamp seen (micros), for the batch summary
+    newest_seen: i64,
+}
+
+impl SpanTsClamp {
+    /// Window derived from the configured limits around `now` (micros),
+    /// exactly like the logs ingest paths.
+    pub(crate) fn new(now: i64) -> Self {
+        let cfg = get_config();
+        Self::with_bounds(
+            now - cfg.limit.ingest_allowed_upto_micro,
+            now + cfg.limit.ingest_allowed_in_future_micro,
+        )
+    }
+
+    pub(crate) fn with_bounds(min_ts: i64, max_ts: i64) -> Self {
+        Self {
+            min_ts,
+            max_ts,
+            too_old: 0,
+            too_future: 0,
+            oldest_seen: i64::MAX,
+            newest_seen: i64::MIN,
+        }
+    }
+
+    /// Returns `true` when the span timestamp (micros) is inside the allowed
+    /// window; otherwise counts the discard and returns `false`.
+    pub(crate) fn accept(&mut self, timestamp: i64) -> bool {
+        if timestamp < self.min_ts {
+            self.too_old += 1;
+        } else if timestamp > self.max_ts {
+            self.too_future += 1;
+        } else {
+            return true;
+        }
+        self.oldest_seen = self.oldest_seen.min(timestamp);
+        self.newest_seen = self.newest_seen.max(timestamp);
+        false
+    }
+
+    pub(crate) fn discarded(&self) -> usize {
+        self.too_old + self.too_future
+    }
+
+    /// Fold the discard counts into the OTLP partial-success response (same
+    /// accounting the logs path reports via its stream status), bump the
+    /// per-stream ingest-error metric and log a single per-batch summary.
+    pub(crate) fn flush(
+        &self,
+        endpoint: &str,
+        org_id: &str,
+        stream_name: &str,
+        partial_success: &mut ExportTracePartialSuccess,
+    ) {
+        let discarded = self.discarded();
+        if discarded == 0 {
+            return;
+        }
+        partial_success.rejected_spans += discarded as i64;
+        if partial_success.error_message.is_empty() {
+            partial_success.error_message = if self.too_old >= self.too_future {
+                get_upto_discard_error().to_string()
+            } else {
+                get_future_discard_error().to_string()
+            };
+        }
+        metrics::INGEST_ERRORS
+            .with_label_values(&[
+                org_id,
+                StreamType::Traces.as_str(),
+                stream_name,
+                TS_PARSE_FAILED,
+            ])
+            .inc_by(discarded as u64);
+        let cfg = get_config();
+        log::info!(
+            "[{endpoint}] {org_id}/{stream_name} discarded {discarded} span(s) outside the ingest window: {} older than ZO_INGEST_ALLOWED_UPTO={}h, {} beyond ZO_INGEST_ALLOWED_IN_FUTURE={}h (out-of-range _timestamp span: oldest={}, newest={})",
+            self.too_old,
+            cfg.limit.ingest_allowed_upto,
+            self.too_future,
+            cfg.limit.ingest_allowed_in_future,
+            self.oldest_seen,
+            self.newest_seen,
+        );
+    }
+}
 
 fn normalize_llm_field_types(record_val: &mut Map<String, json::Value>) {
     for &field in GEN_AI_INT64_FIELDS.iter() {
@@ -247,12 +364,22 @@ fn normalized_trace_key(key: &str) -> String {
     key
 }
 
-fn span_attribute_key(raw_key: String, service_att_map: &HashMap<String, json::Value>) -> String {
+/// The normalized keys of one resource's attribute map, for
+/// `span_attribute_key`. Kept in step with every insert into that map.
+fn normalized_resource_keys(service_att_map: &HashMap<String, json::Value>) -> HashSet<String> {
+    service_att_map
+        .keys()
+        .map(|key| normalized_trace_key(key))
+        .collect()
+}
+
+/// `normalized_resource_keys` holds the normalized form of every resource
+/// key, so a span attribute's collision check is one lookup instead of
+/// re-normalizing every resource key for every span attribute.
+fn span_attribute_key(raw_key: String, normalized_resource_keys: &HashSet<String>) -> String {
     let normalized_key = normalized_trace_key(&raw_key);
     let collides_with_reserved = RESERVED_SPAN_FIELDS.contains(&normalized_key.as_str());
-    let collides_with_resource = service_att_map
-        .keys()
-        .any(|service_key| normalized_trace_key(service_key) == normalized_key);
+    let collides_with_resource = normalized_resource_keys.contains(&normalized_key);
 
     if collides_with_reserved || collides_with_resource {
         format!("attr_{raw_key}")
@@ -270,6 +397,55 @@ fn resource_attribute_key(raw_key: String) -> String {
     } else {
         service_key
     }
+}
+
+/// The object `json::to_value(span)` returns, built without serializing:
+/// the span's strings and maps move into the object instead of being copied.
+/// Inserts follow `Span`'s serde field order with its `flatten` maps inlined,
+/// so a later key overwrites an earlier one exactly as serialization did
+/// (`test_span_into_record_matches_to_value`). Naming every field makes a new
+/// `Span` field a compile error here rather than a silently missing column.
+fn span_into_record(span: Span) -> json::Map<String, json::Value> {
+    let Span {
+        trace_id,
+        span_id,
+        flags,
+        span_status,
+        span_kind,
+        operation_name,
+        start_time,
+        end_time,
+        duration,
+        reference,
+        service_name,
+        attributes,
+        service,
+        events,
+        links,
+    } = span;
+    let mut record = json::Map::new();
+    record.insert("trace_id".to_string(), trace_id.into());
+    record.insert("span_id".to_string(), span_id.into());
+    record.insert("flags".to_string(), flags.into());
+    record.insert("span_status".to_string(), span_status.into());
+    record.insert("span_kind".to_string(), span_kind.into());
+    record.insert("operation_name".to_string(), operation_name.into());
+    record.insert("start_time".to_string(), start_time.into());
+    record.insert("end_time".to_string(), end_time.into());
+    record.insert("duration".to_string(), duration.into());
+    for (key, val) in reference {
+        record.insert(key, val.into());
+    }
+    record.insert("service_name".to_string(), service_name.into());
+    for (key, val) in attributes {
+        record.insert(key, val);
+    }
+    for (key, val) in service {
+        record.insert(key, val);
+    }
+    record.insert("events".to_string(), events.into());
+    record.insert("links".to_string(), links.into());
+    record
 }
 
 pub async fn otlp_proto(
@@ -347,7 +523,14 @@ pub async fn handle_otlp_request(
         if matches!(e, infra::errors::Error::TrialPeriodExpired) {
             return Ok(MetaHttpResponse::too_many_requests(e));
         } else {
-            log::error!("[TRACES:OTLP] ingestion error: {e}");
+            if matches!(e, infra::errors::Error::ResourceError(_)) {
+                // resource backpressure storms: counts at info in windows,
+                // detail at debug — never per-request ERROR spam
+                ingester::admission::note_rejection(ingester::admission::REJECT_RESOURCE);
+                log::debug!("[TRACES:OTLP] ingestion error: {e}");
+            } else {
+                log::error!("[TRACES:OTLP] ingestion error: {e}");
+            }
             return Ok((
                 http::StatusCode::SERVICE_UNAVAILABLE,
                 Json(MetaHttpResponse::error(
@@ -377,15 +560,14 @@ pub async fn handle_otlp_request(
     let start = std::time::Instant::now();
     let started_at = Utc::now().timestamp_micros();
 
-    let cfg = get_config();
     let traces_stream_name = match in_stream_name {
         Some(name) => format_stream_name(name.to_string()),
         None => "default".to_owned(),
     };
 
-    let now = now_micros();
-    let min_ts = now - cfg.limit.ingest_allowed_upto_micro;
-    let max_ts = now + cfg.limit.ingest_allowed_in_future_micro;
+    // enforce ZO_INGEST_ALLOWED_UPTO / ZO_INGEST_ALLOWED_IN_FUTURE on every
+    // span write path of this request (entry spans AND pipeline outputs)
+    let mut ts_clamp = SpanTsClamp::new(now_micros());
 
     // llm stream detection
     let mut is_llm_stream = false;
@@ -413,20 +595,6 @@ pub async fn handle_otlp_request(
         crate::service::ingestion::get_stream_executable_pipelines(&stream_param).await;
     let mut stream_pipeline_inputs = Vec::new();
     // End pipeline params construction
-
-    // Start get user defined schema
-    let mut user_defined_schema_map: HashMap<String, Option<HashSet<String>>> =
-        HashMap::with_capacity(1);
-    let mut streams_need_original_map: HashMap<String, bool> = HashMap::with_capacity(1);
-    let mut streams_need_all_values_map: HashMap<String, bool> = HashMap::with_capacity(1);
-    crate::service::ingestion::get_uds_and_original_data_streams(
-        std::slice::from_ref(&stream_param),
-        &mut user_defined_schema_map,
-        &mut streams_need_original_map,
-        &mut streams_need_all_values_map,
-    )
-    .await;
-    // End get user defined schema
 
     let mut service_name: String = traces_stream_name.to_string();
     let res_spans = request.resource_spans;
@@ -471,6 +639,7 @@ pub async fn handle_otlp_request(
                 }
             }
         }
+        let mut resource_keys = normalized_resource_keys(&service_att_map);
         let inst_resources = res_span.scope_spans;
         for inst_span in inst_resources {
             let spans = inst_span.spans;
@@ -506,7 +675,7 @@ pub async fn handle_otlp_request(
                 let end_time: u64 = span.end_time_unix_nano;
                 let mut span_att_map: HashMap<String, json::Value> = HashMap::new();
                 for span_att in span.attributes {
-                    let key = span_attribute_key(span_att.key, &service_att_map);
+                    let key = span_attribute_key(span_att.key, &resource_keys);
                     span_att_map.insert(key, get_val(&span_att.value.as_ref()));
                 }
 
@@ -521,6 +690,7 @@ pub async fn handle_otlp_request(
                 {
                     service_name = val.clone();
                     service_att_map.insert(SERVICE_NAME.to_string(), json::json!(val));
+                    resource_keys.insert(normalized_trace_key(SERVICE_NAME));
                     service_name_explicitly_set = true;
                 }
 
@@ -602,18 +772,9 @@ pub async fn handle_otlp_request(
                 }
 
                 let timestamp = (start_time / 1000) as i64;
-                if timestamp < min_ts {
-                    log::error!(
-                        "[TRACES:OTLP] skipping span with timestamp older than allowed retention period, trace_id: {trace_id}"
-                    );
-                    partial_success.rejected_spans += 1;
-                    continue;
-                }
-                if timestamp > max_ts {
-                    log::error!(
-                        "[TRACES:OTLP] skipping span with timestamp newer than allowed retention period, trace_id: {trace_id}"
-                    );
-                    partial_success.rejected_spans += 1;
+                if !ts_clamp.accept(timestamp) {
+                    // counted; rejected_spans + one summary log per batch are
+                    // emitted by ts_clamp.flush() (no per-span logging)
                     continue;
                 }
                 // Derive inferred service identity (uninstrumented dependencies
@@ -640,28 +801,29 @@ pub async fn handle_otlp_request(
                     }
                 }
 
+                // Service graph processing is handled by periodic daemon
+                // No inline processing during trace ingestion
+
+                // the per-span values move in; only what the next spans of
+                // this resource still need is cloned
                 let local_val = Span {
                     trace_id: trace_id.clone(),
-                    span_id: span_id.clone(),
+                    span_id,
                     span_kind: span.kind.to_string(),
-                    span_status: get_span_status(span.status.clone()),
-                    operation_name: span.name.clone(),
+                    span_status: get_span_status(span.status),
+                    operation_name: span.name,
                     start_time,
                     end_time,
                     duration: (end_time - start_time) / 1000, // microseconds
-                    reference: span_ref.clone(),
+                    reference: span_ref,
                     service_name: service_name.clone(),
-                    attributes: span_att_map.clone(),
+                    attributes: span_att_map,
                     service: service_att_map.clone(),
                     flags: 1, // TODO add appropriate value
                     events: json::to_string(&events).unwrap(),
                     links: json::to_string(&links).unwrap(),
                 };
-
-                // Service graph processing is handled by periodic daemon
-                // No inline processing during trace ingestion
-
-                let mut value: json::Value = json::to_value(local_val).unwrap();
+                let mut value = json::Value::Object(span_into_record(local_val));
                 // add timestamp
                 value.as_object_mut().unwrap().insert(
                     TIMESTAMP_COL_NAME.to_string(),
@@ -673,7 +835,6 @@ pub async fn handle_otlp_request(
                 } else if !finalize_and_buffer_trace_span(
                     value,
                     org_id,
-                    &user_defined_schema_map,
                     &traces_stream_name,
                     &gen_ai_agent_mapping_config,
                     &mut partial_success,
@@ -788,6 +949,13 @@ pub async fn handle_otlp_request(
                                 partial_success.rejected_spans += 1;
                                 continue;
                             };
+                            // pipelines can rewrite _timestamp: re-enforce the
+                            // configured ingest window on pipeline outputs,
+                            // like the logs path does (logs/ingest.rs
+                            // handle_timestamp after process_batch)
+                            if !ts_clamp.accept(timestamp) {
+                                continue;
+                            }
                             let canonical_agent_fields = collect_gen_ai_agent_observation(
                                 org_id,
                                 StreamType::Traces,
@@ -798,12 +966,6 @@ pub async fn handle_otlp_request(
                                 &mut agent_observations,
                             );
 
-                            if let Some(Some(fields)) =
-                                user_defined_schema_map.get(&stream_params.stream_name.to_string())
-                            {
-                                record_val =
-                                    crate::service::ingestion::refactor_map(record_val, fields);
-                            }
                             restore_canonical_agent_fields(&mut record_val, canonical_agent_fields);
 
                             log::debug!(
@@ -845,11 +1007,12 @@ pub async fn handle_otlp_request(
             json_data_by_stream.contains_key(&traces_stream_name)
         );
         if !has_user_pipeline && !json_data_by_stream.contains_key(&traces_stream_name) {
+            // stream_pipeline_inputs carry the entry-clamped timestamps
+            // (buffered after ts_clamp.accept above), so no re-check here
             for value in &stream_pipeline_inputs {
                 let _ = finalize_and_buffer_trace_span(
                     value.clone(),
                     org_id,
-                    &user_defined_schema_map,
                     &traces_stream_name,
                     &gen_ai_agent_mapping_config,
                     &mut partial_success,
@@ -859,6 +1022,14 @@ pub async fn handle_otlp_request(
             }
         }
     }
+
+    // account all ingest-window discards of this batch (counts at info)
+    ts_clamp.flush(
+        "TRACES:OTLP",
+        org_id,
+        &traces_stream_name,
+        &mut partial_success,
+    );
 
     // if no data, fast return
     if json_data_by_stream.is_empty() {
@@ -870,16 +1041,14 @@ pub async fn handle_otlp_request(
         (started_at, &start),
         json_data_by_stream,
         &user.to_email(),
+        &mut partial_success,
     )
     .await
     {
         log::error!("Error while writing traces: {e}");
-        // Check if this is a schema validation error (InvalidData)
-        let status_code = if e.kind() == std::io::ErrorKind::InvalidData {
-            http::StatusCode::BAD_REQUEST
-        } else {
-            http::StatusCode::INTERNAL_SERVER_ERROR
-        };
+        // 400 for schema-validation errors, 503 for backpressure (retryable),
+        // 500 otherwise — see write_error_status
+        let status_code = write_error_status(&e);
         return Ok((
             status_code,
             [(ERROR_HEADER, format!("error while writing trace data: {e}"))],
@@ -923,15 +1092,14 @@ pub async fn handle_otlp_request(
     format_response(partial_success, req_type)
 }
 
-/// Finalize a trace span (flatten, normalize LLM field types, apply UDS)
-/// and push it into `json_data_by_stream`.
+/// Finalize a trace span (flatten, normalize LLM field types) and push it
+/// into `json_data_by_stream`.
 ///
 /// Returns `true` on success, `false` when the span should be skipped.
 #[allow(clippy::too_many_arguments)]
 fn finalize_and_buffer_trace_span(
     mut value: json::Value,
     org_id: &str,
-    user_defined_schema_map: &HashMap<String, Option<HashSet<String>>>,
     traces_stream_name: &str,
     gen_ai_agent_mapping_config: &GenAiAgentMappingConfig,
     partial_success: &mut ExportTracePartialSuccess,
@@ -969,9 +1137,6 @@ fn finalize_and_buffer_trace_span(
         gen_ai_agent_mapping_config,
         agent_observations,
     );
-    if let Some(Some(fields)) = user_defined_schema_map.get(traces_stream_name) {
-        record_val = crate::service::ingestion::refactor_map(record_val, fields);
-    }
     restore_canonical_agent_fields(&mut record_val, canonical_agent_fields);
     let (ts_data, _) = json_data_by_stream
         .entry(traces_stream_name.to_string())
@@ -1032,11 +1197,10 @@ pub async fn ingest_json(
         }
     }
 
-    let cfg = get_config();
-    let min_ts = (Utc::now() - Duration::try_hours(cfg.limit.ingest_allowed_upto).unwrap())
-        .timestamp_micros();
-    let max_ts = (Utc::now() + Duration::try_hours(cfg.limit.ingest_allowed_in_future).unwrap())
-        .timestamp_micros();
+    // enforce ZO_INGEST_ALLOWED_UPTO / ZO_INGEST_ALLOWED_IN_FUTURE with the
+    // same window derivation as the logs ingest paths
+    let now = now_micros();
+    let mut ts_clamp = SpanTsClamp::new(now);
 
     let json_values: Vec<json::Value> = json::from_slice(&body)?;
     let mut json_data_by_stream = HashMap::new();
@@ -1045,27 +1209,18 @@ pub async fn ingest_json(
         crate::service::db::system_settings::get_gen_ai_agent_mapping_config(org_id).await;
     let mut agent_observations = AgentObservationBuffer::default();
     for mut value in json_values {
+        // missing/unparsable timestamps fall back to now, mirroring the logs
+        // path (logs/ingest.rs handle_timestamp)
         let timestamp = value[TIMESTAMP_COL_NAME].as_i64().unwrap_or(
             value["start_time"]
                 .as_i64()
                 .map(|ts| ts / 1000)
-                .unwrap_or(min_ts),
+                .unwrap_or(now),
         );
         let trace_id = value["trace_id"].to_string();
-        if timestamp < min_ts {
-            log::error!(
-                "[TRACES:JSON] skipping span with timestamp older than allowed retention period, trace_id: {}",
-                trace_id
-            );
-            partial_success.rejected_spans += 1;
-            continue;
-        }
-        if timestamp > max_ts {
-            log::error!(
-                "[TRACES:JSON] skipping span with timestamp newer than allowed retention period, trace_id: {}",
-                trace_id
-            );
-            partial_success.rejected_spans += 1;
+        if !ts_clamp.accept(timestamp) {
+            // counted; rejected_spans + one summary log per batch are emitted
+            // by ts_clamp.flush() (no per-span logging)
             continue;
         }
 
@@ -1153,6 +1308,14 @@ pub async fn ingest_json(
         ts_data.push((timestamp, record_val));
     }
 
+    // account all ingest-window discards of this batch (counts at info)
+    ts_clamp.flush(
+        "TRACES:JSON",
+        org_id,
+        traces_stream_name,
+        &mut partial_success,
+    );
+
     // if no data, fast return
     if json_data_by_stream.is_empty() {
         return format_response(partial_success, req_type);
@@ -1163,16 +1326,14 @@ pub async fn ingest_json(
         (started_at, &start),
         json_data_by_stream,
         &user.to_email(),
+        &mut partial_success,
     )
     .await
     {
         log::error!("Error while writing traces: {e}");
-        // Check if this is a schema validation error (InvalidData)
-        let status_code = if e.kind() == std::io::ErrorKind::InvalidData {
-            http::StatusCode::BAD_REQUEST
-        } else {
-            http::StatusCode::INTERNAL_SERVER_ERROR
-        };
+        // 400 for schema-validation errors, 503 for backpressure (retryable),
+        // 500 otherwise — see write_error_status
+        let status_code = write_error_status(&e);
         return Ok((
             status_code,
             [(ERROR_HEADER, format!("error while writing trace data: {e}"))],
@@ -1235,8 +1396,13 @@ fn format_response(
     let partial = partial_success.rejected_spans > 0;
 
     let res = if partial {
-        partial_success.error_message =
-            "Some spans were rejected due to exceeding the allowed retention period".to_string();
+        // keep the more precise message when one was recorded (e.g. the
+        // ingest-window discard error, same text as the logs path)
+        if partial_success.error_message.is_empty() {
+            partial_success.error_message =
+                "Some spans were rejected due to exceeding the allowed retention period"
+                    .to_string();
+        }
         ExportTraceServiceResponse {
             partial_success: Some(partial_success),
         }
@@ -1263,11 +1429,34 @@ fn format_response(
     }
 }
 
+/// The HTTP status for a failed trace write: schema-validation errors are the
+/// caller's fault (400); backpressure — carried as the [`infra::errors::Error`]
+/// source that `write_traces` preserves — is retryable (503, which the gRPC
+/// handler maps to UNAVAILABLE so collectors back off and retry); anything
+/// else is a 500. Never a 2xx: the spans were not stored.
+fn write_error_status(e: &std::io::Error) -> http::StatusCode {
+    if e.kind() == std::io::ErrorKind::InvalidData {
+        return http::StatusCode::BAD_REQUEST;
+    }
+    let backpressure = e.get_ref().is_some_and(|source| {
+        matches!(
+            source.downcast_ref::<infra::errors::Error>(),
+            Some(infra::errors::Error::ResourceError(_))
+        )
+    });
+    if backpressure {
+        http::StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        http::StatusCode::INTERNAL_SERVER_ERROR
+    }
+}
+
 async fn write_traces_by_stream(
     org_id: &str,
     time_stats: (i64, &Instant),
     json_data_by_stream: HashMap<String, O2IngestJsonData>,
     user_email: &str,
+    partial_success: &mut ExportTracePartialSuccess,
 ) -> Result<(), Error> {
     for (traces_stream_name, (json_data, fn_num)) in json_data_by_stream {
         // for cloud, we want to sent event when user creates a new stream
@@ -1292,12 +1481,13 @@ async fn write_traces_by_stream(
             .await;
         }
 
-        let mut req_stats = match write_traces(org_id, &traces_stream_name, json_data).await {
-            Ok(v) => v,
-            Err(e) => {
-                return Err(e);
-            }
-        };
+        let mut req_stats =
+            match write_traces(org_id, &traces_stream_name, json_data, partial_success).await {
+                Ok(v) => v,
+                Err(e) => {
+                    return Err(e);
+                }
+            };
         let time = time_stats.1.elapsed().as_secs_f64();
         req_stats.response_time = time;
         req_stats.user_email = if user_email.is_empty() {
@@ -1320,10 +1510,24 @@ async fn write_traces_by_stream(
     Ok(())
 }
 
+/// The `trace_id` of a span record. It is user-supplied on the json ingest
+/// path and a pipeline can re-type it, so a non-string form is a per-span
+/// error — never a panic that unwinds the whole request.
+fn record_trace_id(record: &json::Map<String, json::Value>) -> Result<String, String> {
+    match record.get(TRACE_ID_COL_NAME) {
+        Some(json::Value::String(trace_id)) => Ok(trace_id.to_owned()),
+        None => Err(format!("missing {TRACE_ID_COL_NAME}")),
+        Some(other) => Err(format!(
+            "invalid {TRACE_ID_COL_NAME}: expected a string, got {other}"
+        )),
+    }
+}
+
 async fn write_traces(
     org_id: &str,
     stream_name: &str,
     json_data: Vec<(i64, json::Map<String, json::Value>)>,
+    partial_success: &mut ExportTracePartialSuccess,
 ) -> Result<RequestStats, Error> {
     let cfg = get_config();
     // get schema and stream settings
@@ -1386,27 +1590,48 @@ async fn write_traces(
     )
     .await
     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
-    let record_schema = traces_schema_map
-        .get(stream_name)
-        .unwrap()
-        .schema()
-        .as_ref()
-        .clone()
-        .with_metadata(HashMap::new());
-    let record_schema = Arc::new(record_schema);
-    let schema_key = record_schema.hash_key();
+    let canonical_schema = traces_schema_map.get(stream_name).unwrap();
+    let record_schema = Arc::new(Schema::new(canonical_schema.schema().fields().clone()));
+    // the cache entry keeps this hash: a request does not hash every field
+    // of the stream again
+    let schema_key = canonical_schema.fields_hash_key().to_string();
 
     let mut data_buf: HashMap<String, SchemaRecords> = HashMap::new();
     let mut distinct_values = Vec::with_capacity(16);
-    let mut trace_index_values = Vec::with_capacity(json_data.len());
+    let mut canonical_summary = CanonicalizationSummary::default();
 
     // Start write data
-    for (timestamp, record_val) in json_data {
-        // get service_name
-        let service_name = record_val
-            .get("service_name")
-            .map(json::get_string_value)
-            .unwrap_or_default();
+    for (timestamp, mut record_val) in json_data {
+        if cfg.common.ingest_canonical_schema {
+            canonicalize_record_into(
+                StreamType::Traces,
+                canonical_schema,
+                &mut record_val,
+                &mut canonical_summary,
+            );
+        }
+        // `trace_id` is user-supplied on the json ingest path and a pipeline
+        // can re-type it: a non-string form rejects that span alone, it never
+        // unwinds the request. Validation only — the value itself has no
+        // further consumer since the trace_list_index writer was removed
+        // (upstream #13809; nothing read that stream back).
+        let _trace_id = match record_trace_id(&record_val) {
+            Ok(trace_id) => trace_id,
+            Err(reason) => {
+                log::warn!("[TRACES] {org_id}/{stream_name}: span rejected: {reason}");
+                metrics::INGEST_ERRORS
+                    .with_label_values(&[
+                        org_id,
+                        StreamType::Traces.as_str(),
+                        stream_name,
+                        TRACE_ID_INVALID,
+                    ])
+                    .inc();
+                partial_success.rejected_spans += 1;
+                continue;
+            }
+        };
+
         // get distinct_value item
         if stream_settings.enable_distinct_fields {
             let mut map = Map::new();
@@ -1428,20 +1653,6 @@ async fn write_traces(
                 }));
             }
         }
-
-        // build trace metadata
-        let trace_id = record_val
-            .get("trace_id")
-            .unwrap()
-            .as_str()
-            .unwrap()
-            .to_string();
-        trace_index_values.push(MetadataItem::TraceListIndexer(TraceListItem {
-            _timestamp: timestamp,
-            stream_name: stream_name.to_string(),
-            service_name: service_name.to_string(),
-            trace_id,
-        }));
 
         // Start check for alert trigger
         if let Some(alerts) = cur_stream_alerts
@@ -1494,6 +1705,19 @@ async fn write_traces(
         hour_buf.records_size += record_size;
     }
 
+    canonical_summary.flush_metrics(StreamType::Traces);
+    if canonical_summary.nulled > 0 {
+        let failure = canonical_summary.first_failure.as_ref().unwrap();
+        log::warn!(
+            "[TRACES] canonical schema normalization for {org_id}/{stream_name}: converted {} value(s), nulled {} failed value(s); first failure field={:?}, source_type={}, target_type={}",
+            canonical_summary.converted,
+            canonical_summary.nulled,
+            failure.field,
+            failure.source_type,
+            failure.target_type,
+        );
+    }
+
     // write data to wal
     let writer = ingester::get_writer(
         get_thread_id(),
@@ -1512,7 +1736,12 @@ async fn write_traces(
     .await
     .map_err(|e| {
         log::error!("Error while writing traces: {e}");
-        std::io::Error::other(e.to_string())
+        // keep the infra error as the SOURCE (not a string): the callers
+        // downcast it to tell retryable backpressure (ResourceError -> 503)
+        // from a permanent write failure (500). Erasing the kind here made
+        // every trace backpressure surface as INTERNAL, which OTLP
+        // collectors do not retry.
+        std::io::Error::other(e)
     })?;
 
     // send distinct_values
@@ -1522,14 +1751,6 @@ async fn write_traces(
         && let Err(e) = write(org_id, MetadataType::DistinctValues, distinct_values).await
     {
         log::error!("Error while writing distinct values: {e}");
-    }
-
-    // send trace metadata
-    if cfg.common.traces_list_index_enabled
-        && !trace_index_values.is_empty()
-        && let Err(e) = write(org_id, MetadataType::TraceListIndexer, trace_index_values).await
-    {
-        log::error!("Error while writing trace_index values: {e}");
     }
 
     // only one trigger per request
@@ -1571,7 +1792,179 @@ mod tests {
     use config::utils::json::json;
     use opentelemetry_proto::tonic::trace::v1::{Status, status::StatusCode};
 
+    use super::{SpanTsClamp, record_trace_id};
     use crate::service::ingestion::grpc::get_val_for_attr;
+
+    // ── ZO_INGEST_ALLOWED_UPTO / _IN_FUTURE enforcement pins (M20b) ─────────
+
+    /// Boundary semantics must stay identical to the logs path
+    /// (`logs::ingest::handle_timestamp`): accept `[min_ts, max_ts]` with both
+    /// bounds INCLUSIVE, reject strictly outside.
+    #[test]
+    fn test_span_ts_clamp_inclusive_boundaries() {
+        let (min_ts, max_ts) = (1_000_000, 2_000_000);
+        let mut clamp = SpanTsClamp::with_bounds(min_ts, max_ts);
+        assert!(clamp.accept(min_ts), "min_ts itself must be accepted");
+        assert!(clamp.accept(max_ts), "max_ts itself must be accepted");
+        assert!(!clamp.accept(min_ts - 1), "below min_ts must be discarded");
+        assert!(!clamp.accept(max_ts + 1), "above max_ts must be discarded");
+        assert_eq!(clamp.discarded(), 2);
+    }
+
+    /// A batch with ancient + valid + far-future spans keeps the valid ones
+    /// and reports every discard through the OTLP partial-success count.
+    #[test]
+    fn test_span_ts_clamp_mixed_batch_partial_success_accounting() {
+        let now = config::utils::time::now_micros();
+        let mut clamp = SpanTsClamp::new(now);
+
+        // prod-shaped batch: one span months old (2026-04-ish relative to
+        // now), two valid, one far in the future
+        let ancient = now - 130 * 24 * 3_600 * 1_000_000; // ~130 days old
+        let future = now + 366 * 24 * 3_600 * 1_000_000; // ~1 year ahead
+        let batch = [ancient, now, now - 60_000_000, future];
+
+        let kept: Vec<i64> = batch
+            .iter()
+            .copied()
+            .filter(|ts| clamp.accept(*ts))
+            .collect();
+        assert_eq!(kept, vec![now, now - 60_000_000], "only valid spans kept");
+        assert_eq!(clamp.discarded(), 2);
+
+        let mut partial_success =
+            opentelemetry_proto::tonic::collector::trace::v1::ExportTracePartialSuccess::default();
+        clamp.flush("TRACES:OTLP", "test-org", "default", &mut partial_success);
+        assert_eq!(partial_success.rejected_spans, 2);
+        assert!(
+            partial_success
+                .error_message
+                .contains("ZO_INGEST_ALLOWED_UPTO"),
+            "discard message must carry the same env hint as the logs path, got: {}",
+            partial_success.error_message
+        );
+    }
+
+    /// flush() with no discards must not touch the partial-success response
+    /// (and must not log).
+    #[test]
+    fn test_span_ts_clamp_flush_noop_when_clean() {
+        let now = config::utils::time::now_micros();
+        let mut clamp = SpanTsClamp::new(now);
+        assert!(clamp.accept(now));
+        let mut partial_success =
+            opentelemetry_proto::tonic::collector::trace::v1::ExportTracePartialSuccess::default();
+        clamp.flush("TRACES:OTLP", "test-org", "default", &mut partial_success);
+        assert_eq!(partial_success.rejected_spans, 0);
+        assert!(partial_success.error_message.is_empty());
+    }
+
+    /// flush() must not clobber an earlier, more specific error message
+    /// (e.g. a pipeline failure recorded before the flush).
+    #[test]
+    fn test_span_ts_clamp_flush_keeps_existing_error_message() {
+        let mut clamp = SpanTsClamp::with_bounds(10, 20);
+        assert!(!clamp.accept(1));
+        let mut partial_success =
+            opentelemetry_proto::tonic::collector::trace::v1::ExportTracePartialSuccess {
+                rejected_spans: 3,
+                error_message: "Pipeline batch execution error: boom".to_string(),
+            };
+        clamp.flush("TRACES:OTLP", "test-org", "default", &mut partial_success);
+        assert_eq!(partial_success.rejected_spans, 4);
+        assert_eq!(
+            partial_success.error_message,
+            "Pipeline batch execution error: boom"
+        );
+    }
+
+    /// The traces window must be derived from the configured limits exactly
+    /// like the logs paths: `[now - upto_micro, now + in_future_micro]`.
+    /// With the compiled-in defaults that is 5h back / 24h ahead
+    /// (ZO_INGEST_ALLOWED_UPTO=5, ZO_INGEST_ALLOWED_IN_FUTURE=24).
+    #[test]
+    fn test_span_ts_clamp_window_matches_configured_limits() {
+        let cfg = config::get_config();
+        let now = config::utils::time::now_micros();
+        let mut clamp = SpanTsClamp::new(now);
+
+        // inside either edge of the configured window: accepted
+        assert!(clamp.accept(now - cfg.limit.ingest_allowed_upto_micro));
+        assert!(clamp.accept(now + cfg.limit.ingest_allowed_in_future_micro));
+        // strictly outside: discarded
+        assert!(!clamp.accept(now - cfg.limit.ingest_allowed_upto_micro - 1));
+        assert!(!clamp.accept(now + cfg.limit.ingest_allowed_in_future_micro + 1));
+        assert_eq!(clamp.discarded(), 2);
+
+        // micro fields are hours * 3600 * 1e6 of the (env-overridable) hour
+        // settings — the same derivation the logs paths consume
+        assert_eq!(
+            cfg.limit.ingest_allowed_upto_micro,
+            cfg.limit.ingest_allowed_upto * 3600 * 1_000_000
+        );
+        assert_eq!(
+            cfg.limit.ingest_allowed_in_future_micro,
+            cfg.limit.ingest_allowed_in_future * 3600 * 1_000_000
+        );
+    }
+
+    /// The write-failure status keeps the error KIND: backpressure (the
+    /// preserved infra ResourceError source) is a retryable 503 — which the
+    /// gRPC handler maps to UNAVAILABLE so collectors retry — schema
+    /// validation stays 400, anything else 500.
+    #[test]
+    fn test_write_error_status_keeps_backpressure_retryable() {
+        let backpressure = std::io::Error::other(infra::errors::Error::ResourceError(
+            "memtable is full".to_string(),
+        ));
+        assert_eq!(
+            super::write_error_status(&backpressure),
+            http::StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        let invalid = std::io::Error::new(std::io::ErrorKind::InvalidData, "bad schema");
+        assert_eq!(
+            super::write_error_status(&invalid),
+            http::StatusCode::BAD_REQUEST
+        );
+
+        let other = std::io::Error::other(infra::errors::Error::IngestionError(
+            "disk full".to_string(),
+        ));
+        assert_eq!(
+            super::write_error_status(&other),
+            http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+
+        // a string-erased error (no typed source) stays 500: the status must
+        // never guess backpressure from message text
+        let stringly = std::io::Error::other("memtable is full".to_string());
+        assert_eq!(
+            super::write_error_status(&stringly),
+            http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    /// `trace_id` is user-supplied on the json ingest path: a numeric or null
+    /// form used to hit `.as_str().unwrap()` and unwind the whole request,
+    /// losing every span in the batch. It is now a per-span rejection.
+    #[test]
+    fn test_record_trace_id_non_string_is_an_error() {
+        let record = |v: config::utils::json::Value| match json!({ "trace_id": v }) {
+            config::utils::json::Value::Object(map) => map,
+            _ => unreachable!(),
+        };
+
+        assert_eq!(
+            record_trace_id(&record(json!("abc123"))),
+            Ok("abc123".to_string())
+        );
+        assert!(record_trace_id(&record(json!(42))).is_err());
+        assert!(record_trace_id(&record(json!(null))).is_err());
+        assert!(record_trace_id(&record(json!({"a": 1}))).is_err());
+        // a span with no trace_id at all is rejected too, not panicked on
+        assert!(record_trace_id(&config::utils::json::Map::new()).is_err());
+    }
 
     #[test]
     fn test_get_val_for_attr() {
@@ -1885,8 +2278,11 @@ mod tests {
     #[test]
     fn test_reserved_span_fields() {
         let reserved_span_fields = &super::RESERVED_SPAN_FIELDS;
-        assert_eq!(reserved_span_fields.len(), 16);
+        assert_eq!(reserved_span_fields.len(), 17);
         assert!(reserved_span_fields.contains(&"_timestamp"));
+        // the core-file serialized-record column: a user span attribute
+        // named `_source` gets the attr_ prefix instead of colliding
+        assert!(reserved_span_fields.contains(&"_source"));
         assert!(reserved_span_fields.contains(&"duration"));
         assert!(reserved_span_fields.contains(&"start_time"));
         assert!(reserved_span_fields.contains(&"end_time"));
@@ -2285,7 +2681,10 @@ mod tests {
         let mut service_att_map: HashMap<String, json::Value> = HashMap::new();
         service_att_map.insert(super::SERVICE_NAME.to_string(), json!("serviceA"));
 
-        let key = super::span_attribute_key("service_name".to_string(), &service_att_map);
+        let key = super::span_attribute_key(
+            "service_name".to_string(),
+            &super::normalized_resource_keys(&service_att_map),
+        );
 
         assert_eq!(key, "attr_service_name");
     }
@@ -2296,11 +2695,24 @@ mod tests {
 
         use config::utils::json;
 
+        // v2 flattening keeps dots: `service.version` and `service_version`
+        // are DISTINCT fields now, so there is no collision to avoid
         let mut service_att_map: HashMap<String, json::Value> = HashMap::new();
         service_att_map.insert("service.version".to_string(), json!("1.0.0"));
+        let key = super::span_attribute_key(
+            "service_version".to_string(),
+            &super::normalized_resource_keys(&service_att_map),
+        );
+        assert_eq!(key, "service_version");
 
-        let key = super::span_attribute_key("service_version".to_string(), &service_att_map);
-
+        // keys that still normalize to the same field keep the guard
+        // (`-` degrades to `_` in every mode)
+        let mut service_att_map: HashMap<String, json::Value> = HashMap::new();
+        service_att_map.insert("service-version".to_string(), json!("1.0.0"));
+        let key = super::span_attribute_key(
+            "service_version".to_string(),
+            &super::normalized_resource_keys(&service_att_map),
+        );
         assert_eq!(key, "attr_service_version");
     }
 
@@ -2308,7 +2720,10 @@ mod tests {
     fn test_span_attribute_key_allows_non_colliding_attributes() {
         let service_att_map = std::collections::HashMap::new();
 
-        let key = super::span_attribute_key("http.method".to_string(), &service_att_map);
+        let key = super::span_attribute_key(
+            "http.method".to_string(),
+            &super::normalized_resource_keys(&service_att_map),
+        );
 
         assert_eq!(key, "http.method");
     }
@@ -2330,7 +2745,10 @@ mod tests {
 
         let mut span_att_map: HashMap<String, json::Value> = HashMap::new();
         span_att_map.insert(
-            super::span_attribute_key("service_name".to_string(), &service_att_map),
+            super::span_attribute_key(
+                "service_name".to_string(),
+                &super::normalized_resource_keys(&service_att_map),
+            ),
             json!("my.service3"),
         );
 
@@ -2543,5 +2961,115 @@ mod tests {
             json!("response"),
         );
         assert!(super::detect_llm_stream(|k| map.contains_key(k)));
+    }
+
+    /// `span_into_record` replaced `json::to_value(span)` on the ingest path:
+    /// the objects must be equal, including which value wins when a struct
+    /// field and a flattened map entry share a key.
+    #[test]
+    fn test_span_into_record_matches_to_value() {
+        use std::collections::HashMap;
+
+        use crate::common::meta::traces::Span;
+
+        let colliding = Span {
+            trace_id: "trace".to_string(),
+            span_id: "span".to_string(),
+            flags: 1,
+            span_status: "OK".to_string(),
+            span_kind: "2".to_string(),
+            operation_name: "op".to_string(),
+            start_time: 1_700_000_000_000_000_000,
+            end_time: u64::MAX,
+            duration: 42,
+            reference: HashMap::from([
+                ("ref_type".to_string(), "ChildOf".to_string()),
+                ("span_id".to_string(), "from_reference".to_string()),
+            ]),
+            service_name: "svc".to_string(),
+            attributes: HashMap::from([
+                ("http.status_code".to_string(), json!(200)),
+                ("ratio".to_string(), json!(0.25)),
+                ("big".to_string(), json!(u64::MAX)),
+                ("nested".to_string(), json!({"a": [1, "b", null]})),
+                ("service_name".to_string(), json!("from_attributes")),
+                ("duration".to_string(), json!("from_attributes")),
+                ("shared".to_string(), json!("from_attributes")),
+            ]),
+            service: HashMap::from([
+                ("service_service.version".to_string(), json!("1.2.3")),
+                ("shared".to_string(), json!("from_service")),
+                ("events".to_string(), json!(["from_service"])),
+                ("trace_id".to_string(), json!("from_service")),
+            ]),
+            events: "[{\"name\":\"e\"}]".to_string(),
+            links: "[]".to_string(),
+        };
+        let empty_maps = Span {
+            reference: HashMap::new(),
+            attributes: HashMap::new(),
+            service: HashMap::new(),
+            ..colliding.clone()
+        };
+        for span in [colliding, empty_maps] {
+            let expected = config::utils::json::to_value(span.clone()).unwrap();
+            assert_eq!(
+                config::utils::json::Value::Object(super::span_into_record(span)),
+                expected
+            );
+        }
+    }
+
+    /// The set lookup in `span_attribute_key` must rename exactly the keys
+    /// the former scan over every resource key renamed.
+    #[test]
+    fn test_span_attribute_key_matches_resource_scan() {
+        use std::collections::HashMap;
+
+        use config::utils::json;
+
+        fn scan_reference(raw_key: &str, service_att_map: &HashMap<String, json::Value>) -> String {
+            let normalized_key = super::normalized_trace_key(raw_key);
+            let collides = super::RESERVED_SPAN_FIELDS.contains(&normalized_key.as_str())
+                || service_att_map
+                    .keys()
+                    .any(|service_key| super::normalized_trace_key(service_key) == normalized_key);
+            if collides {
+                format!("attr_{raw_key}")
+            } else {
+                raw_key.to_string()
+            }
+        }
+
+        let mut service_att_map: HashMap<String, json::Value> = HashMap::new();
+        for key in [
+            "service.name",
+            "service_host.name",
+            "Service_K8s.Pod-Name",
+            "service_attr_trace_id",
+            "Mixed Case Key",
+        ] {
+            service_att_map.insert(key.to_string(), json!("v"));
+        }
+        let resource_keys = super::normalized_resource_keys(&service_att_map);
+        for raw_key in [
+            "service.name",
+            "SERVICE.NAME",
+            "service_host.name",
+            "service_k8s.pod_name",
+            "service_k8s.pod-name",
+            "mixed case key",
+            "mixed_case_key",
+            "trace_id",
+            "_timestamp",
+            "http.method",
+            "",
+        ] {
+            assert_eq!(
+                super::span_attribute_key(raw_key.to_string(), &resource_keys),
+                scan_reference(raw_key, &service_att_map),
+                "raw key {raw_key:?}"
+            );
+        }
     }
 }

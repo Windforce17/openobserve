@@ -14,10 +14,10 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     sync::{
         Arc, LazyLock as Lazy,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::Instant,
 };
@@ -25,10 +25,13 @@ use std::{
 use config::metrics;
 use dashmap::DashMap;
 use datafusion::{
-    common::{Statistics, TableReference},
+    common::{
+        HashMap, Statistics, TableReference,
+        heap_size::{DFHeapSize, DFHeapSizeCtx},
+    },
     execution::cache::{
-        CacheAccessor, TableScopedPath,
-        cache_manager::{self, CachedFileMetadata, FileStatisticsCacheEntry},
+        Cache, CacheEntryInfo, SchemaFingerprint, TableScopedPath,
+        cache_manager::CachedFileMetadata,
     },
 };
 use object_store::{ObjectMeta, path::Path};
@@ -41,9 +44,11 @@ pub static GLOBAL_CACHE: Lazy<Arc<FileStatisticsCache>> =
 /// Collected statistics for files
 /// Cache is invalided when file size or last modification has changed
 pub struct FileStatisticsCache {
-    statistics: DashMap<String, (ObjectMeta, Arc<Statistics>, usize)>,
+    statistics: DashMap<String, (ObjectMeta, Arc<Statistics>, Arc<SchemaFingerprint>, usize)>,
+    // Serializes every mutation of the map, queue, and memory accounting.
+    // Readers only acquire a DashMap shard; writers acquire this lock first.
     cacher: parking_lot::Mutex<VecDeque<String>>,
-    current_memory: AtomicI64,
+    current_memory: AtomicUsize,
 }
 
 impl FileStatisticsCache {
@@ -51,7 +56,7 @@ impl FileStatisticsCache {
         Self {
             statistics: DashMap::new(),
             cacher: parking_lot::Mutex::new(VecDeque::new()),
-            current_memory: AtomicI64::new(0),
+            current_memory: AtomicUsize::new(0),
         }
     }
 
@@ -63,8 +68,12 @@ impl FileStatisticsCache {
         self.statistics.is_empty()
     }
 
+    pub fn queue_len(&self) -> usize {
+        self.cacher.lock().len()
+    }
+
     pub fn memory_size(&self) -> usize {
-        self.current_memory.load(Ordering::Relaxed).max(0) as usize
+        self.current_memory.load(Ordering::Relaxed)
     }
 
     fn estimate_entry_size(key: &str, meta: &ObjectMeta, stats: &Statistics) -> usize {
@@ -99,30 +108,27 @@ impl FileStatisticsCache {
 
     fn evict(&self, max_bytes: usize) {
         let start = Instant::now();
-        let mut warned = false;
         let mut w = self.cacher.lock();
-        while self.current_memory.load(Ordering::Relaxed) > max_bytes as i64 && !w.is_empty() {
-            if !warned {
-                log::warn!(
-                    "FileStatisticsCache is full ({} bytes > {} bytes), evicting oldest entries",
-                    self.current_memory.load(Ordering::Relaxed),
-                    max_bytes,
-                );
-                warned = true;
-            }
+        let initial_memory = self.memory_size();
+        while self.memory_size() > max_bytes && !w.is_empty() {
             let batch = (w.len() / 20).max(1).min(w.len());
-            let mut removed_total = 0i64;
             for k in w.drain(0..batch) {
-                if let Some((_, (_, _, size))) = self.statistics.remove(&k) {
-                    removed_total += size as i64;
+                if let Some((_, (_, _, _, size))) = self.statistics.remove(&k) {
+                    self.current_memory.store(
+                        self.memory_size()
+                            .checked_sub(size)
+                            .expect("file statistics memory accounting underflow"),
+                        Ordering::Relaxed,
+                    );
                 }
-            }
-            if removed_total > 0 {
-                self.current_memory
-                    .fetch_sub(removed_total, Ordering::Relaxed);
             }
         }
         drop(w);
+        if initial_memory > max_bytes {
+            log::warn!(
+                "FileStatisticsCache is full ({initial_memory} bytes > {max_bytes} bytes), evicting oldest entries",
+            );
+        }
         metrics::QUERY_PARQUET_METADATA_CACHE_GC_COUNT
             .with_label_values::<&str>(&[])
             .inc();
@@ -149,7 +155,7 @@ impl Default for FileStatisticsCache {
     }
 }
 
-impl CacheAccessor<TableScopedPath, CachedFileMetadata> for FileStatisticsCache {
+impl Cache<TableScopedPath, CachedFileMetadata> for FileStatisticsCache {
     /// Get cached metadata for file location.
     fn get(&self, k: &TableScopedPath) -> Option<CachedFileMetadata> {
         let k = self.format_key(&k.path);
@@ -158,9 +164,10 @@ impl CacheAccessor<TableScopedPath, CachedFileMetadata> for FileStatisticsCache 
                 metrics::QUERY_PARQUET_METADATA_CACHE_HITS_TOTAL
                     .with_label_values::<&str>(&[])
                     .inc();
-                let (meta, statistics, _) = s.value();
+                let (meta, statistics, fingerprint, _) = s.value();
                 Some(CachedFileMetadata::new(
                     meta.clone(),
+                    fingerprint.clone(),
                     statistics.clone(),
                     None,
                 ))
@@ -177,41 +184,63 @@ impl CacheAccessor<TableScopedPath, CachedFileMetadata> for FileStatisticsCache 
     /// Save collected file statistics
     fn put(&self, k: &TableScopedPath, value: CachedFileMetadata) -> Option<CachedFileMetadata> {
         let k = self.format_key(&k.path);
-        let entry_size = Self::estimate_entry_size(&k, &value.meta, &value.statistics);
-
-        let old = self.statistics.insert(
-            k.clone(),
-            (value.meta.clone(), value.statistics.clone(), entry_size),
-        );
-        let old_size = old.as_ref().map(|(_, _, s)| *s).unwrap_or(0);
-        let delta = entry_size as i64 - old_size as i64;
-        self.current_memory.fetch_add(delta, Ordering::Relaxed);
-
-        // Only queue the key for eviction when it's a fresh insertion.
-        // When `old.is_some()` the key is already present in `cacher`
-        // (it hasn't been drained yet, otherwise stats wouldn't hold it),
-        // so pushing again would create a duplicate tombstone.
-        if old.is_none() {
-            self.cacher.lock().push_back(k);
-        }
+        let entry_size = Self::estimate_entry_size(&k, &value.meta, &value.statistics)
+            + std::mem::size_of::<Arc<SchemaFingerprint>>()
+            // Conservatively charge each entry even when a fingerprint is shared.
+            // DFHeapSize includes the Arc allocation and nested column names/types.
+            + value.schema_fingerprint.heap_size(&mut DFHeapSizeCtx::default());
 
         let max_bytes = config::get_config()
             .limit
             .datafusion_file_stat_cache_max_size;
-        if self.current_memory.load(Ordering::Relaxed) > max_bytes as i64 {
+        let mut queue = self.cacher.lock();
+        let old = self.statistics.insert(
+            k.clone(),
+            (
+                value.meta.clone(),
+                value.statistics.clone(),
+                value.schema_fingerprint.clone(),
+                entry_size,
+            ),
+        );
+        let old_size = old.as_ref().map(|(_, _, _, s)| *s).unwrap_or(0);
+        let memory = self
+            .memory_size()
+            .checked_sub(old_size)
+            .and_then(|size| size.checked_add(entry_size))
+            .expect("file statistics memory accounting overflow or underflow");
+        self.current_memory.store(memory, Ordering::Relaxed);
+
+        // Replacement preserves FIFO age; removal followed by insertion does not.
+        if old.is_none() {
+            queue.push_back(k);
+        }
+        drop(queue);
+
+        if memory > max_bytes {
             self.evict(max_bytes);
         }
 
-        old.map(|(meta, stats, _)| CachedFileMetadata::new(meta, stats, None))
+        old.map(|(meta, stats, fingerprint, _)| {
+            CachedFileMetadata::new(meta, fingerprint, stats, None)
+        })
     }
 
     fn remove(&self, k: &TableScopedPath) -> Option<CachedFileMetadata> {
         let k = self.format_key(&k.path);
-        self.statistics.remove(&k).map(|(_, (meta, stats, size))| {
-            self.current_memory
-                .fetch_sub(size as i64, Ordering::Relaxed);
-            CachedFileMetadata::new(meta, stats, None)
-        })
+        let mut queue = self.cacher.lock();
+        self.statistics
+            .remove(&k)
+            .map(|(_, (meta, stats, fingerprint, size))| {
+                queue.retain(|queued| queued != &k);
+                self.current_memory.store(
+                    self.memory_size()
+                        .checked_sub(size)
+                        .expect("file statistics memory accounting underflow"),
+                    Ordering::Relaxed,
+                );
+                CachedFileMetadata::new(meta, fingerprint, stats, None)
+            })
     }
 
     fn contains_key(&self, k: &TableScopedPath) -> bool {
@@ -224,17 +253,16 @@ impl CacheAccessor<TableScopedPath, CachedFileMetadata> for FileStatisticsCache 
     }
 
     fn clear(&self) {
+        let mut queue = self.cacher.lock();
         self.statistics.clear();
-        self.cacher.lock().clear();
+        queue.clear();
         self.current_memory.store(0, Ordering::Relaxed);
     }
 
     fn name(&self) -> String {
         "FileStatisticsCache".to_string()
     }
-}
 
-impl cache_manager::FileStatisticsCache for FileStatisticsCache {
     fn cache_limit(&self) -> usize {
         config::get_config()
             .limit
@@ -248,35 +276,40 @@ impl cache_manager::FileStatisticsCache for FileStatisticsCache {
         // per query) with its own per-session limit;
     }
 
-    fn list_entries(&self) -> HashMap<TableScopedPath, FileStatisticsCacheEntry> {
-        let mut entries = HashMap::<TableScopedPath, FileStatisticsCacheEntry>::new();
-
-        for entry in &self.statistics {
-            let path = TableScopedPath {
-                table: None,
-                path: Path::from(entry.key().as_str()),
-            };
-            let (object_meta, stats, _) = entry.value();
-            entries.insert(
-                path,
-                FileStatisticsCacheEntry {
-                    object_meta: object_meta.clone(),
-                    num_rows: stats.num_rows,
-                    num_columns: stats.column_statistics.len(),
-                    table_size_bytes: stats.total_byte_size,
-                    statistics_size_bytes: 0,
-                    has_ordering: false,
-                },
-            );
-        }
-
-        entries
+    fn cache_ttl(&self) -> Option<std::time::Duration> {
+        None
     }
 
-    fn drop_table_entries(
-        &self,
-        _table_ref: &Option<TableReference>,
-    ) -> datafusion::error::Result<()> {
+    fn update_cache_ttl(&self, _ttl: Option<std::time::Duration>) {}
+
+    fn list_entries(&self) -> HashMap<TableScopedPath, CacheEntryInfo<CachedFileMetadata>> {
+        self.statistics
+            .iter()
+            .map(|entry| {
+                let path = TableScopedPath {
+                    table: None,
+                    path: Path::from(entry.key().as_str()),
+                };
+                let (meta, stats, fingerprint, size) = entry.value();
+                (
+                    path,
+                    CacheEntryInfo {
+                        value: CachedFileMetadata::new(
+                            meta.clone(),
+                            fingerprint.clone(),
+                            stats.clone(),
+                            None,
+                        ),
+                        size_bytes: *size,
+                        hits: 0,
+                        expires: None,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn drop_table_entries(&self, _table_ref: &TableReference) -> datafusion::error::Result<()> {
         Ok(())
     }
 }
@@ -321,7 +354,12 @@ mod tests {
     fn put(cache: &FileStatisticsCache, meta: ObjectMeta, stats: Arc<Statistics>) {
         cache.put(
             &key(&meta.location),
-            CachedFileMetadata::new(meta, stats, None),
+            CachedFileMetadata::new(
+                meta,
+                Arc::new(SchemaFingerprint::from_schema(&Schema::empty())),
+                stats,
+                None,
+            ),
         );
     }
 
@@ -340,19 +378,28 @@ mod tests {
 
         // exact match is valid
         let cached = cache.get(&key(&meta.location)).expect("entry present");
-        assert!(cached.is_valid_for(&meta));
+        assert!(cached.is_valid_for(
+            &meta,
+            &Arc::new(SchemaFingerprint::from_schema(&Schema::empty()))
+        ));
 
         // same location but file size changed -> cached but stale
         let mut changed = meta.clone();
         changed.size = 2048;
         let cached = cache.get(&key(&changed.location)).expect("entry present");
-        assert!(!cached.is_valid_for(&changed));
+        assert!(!cached.is_valid_for(
+            &changed,
+            &Arc::new(SchemaFingerprint::from_schema(&Schema::empty()))
+        ));
 
         // same location but last_modified changed -> cached but stale
         let mut changed = meta.clone();
         changed.last_modified = ts("2024-01-15T01:00:00+00:00");
         let cached = cache.get(&key(&changed.location)).expect("entry present");
-        assert!(!cached.is_valid_for(&changed));
+        assert!(!cached.is_valid_for(
+            &changed,
+            &Arc::new(SchemaFingerprint::from_schema(&Schema::empty()))
+        ));
 
         // different location -> miss
         assert!(cache.get(&key(&Path::from("test2"))).is_none());
@@ -434,7 +481,7 @@ mod tests {
 
     #[test]
     fn test_list_entries() {
-        use datafusion::execution::cache::cache_manager::FileStatisticsCache as FscTrait;
+        use datafusion::execution::cache::Cache as FscTrait;
 
         let cache = FileStatisticsCache::new();
         let meta = object_meta("list_test", 256);
@@ -456,5 +503,154 @@ mod tests {
     fn test_cache_remove_nonexistent_returns_none() {
         let cache = FileStatisticsCache::new();
         assert!(cache.remove(&key(&Path::from("does_not_exist"))).is_none());
+    }
+
+    #[test]
+    fn replacement_and_fifo_eviction_account_for_schema_fingerprint() {
+        let cache = FileStatisticsCache::new();
+        let schema = Schema::new(vec![Field::new(
+            "long_column_name".repeat(64),
+            DataType::Utf8,
+            true,
+        )]);
+        let fingerprint = Arc::new(SchemaFingerprint::from_schema(&schema));
+        let stats = Arc::new(Statistics::new_unknown(&schema));
+        let first = object_meta("file_a", 512);
+        let second = object_meta("file_b", 512);
+        for meta in [&first, &second] {
+            cache.put(
+                &key(&meta.location),
+                CachedFileMetadata::new(
+                    meta.clone(),
+                    Arc::clone(&fingerprint),
+                    Arc::clone(&stats),
+                    None,
+                ),
+            );
+        }
+        let entry_size = cache.memory_size() / 2;
+        let stats_only = FileStatisticsCache::estimate_entry_size("file_a", &first, &stats);
+        assert!(entry_size > stats_only + schema.field(0).name().len());
+        cache.put(
+            &key(&first.location),
+            CachedFileMetadata::new(first.clone(), fingerprint, stats, None),
+        );
+        assert_eq!(cache.memory_size(), entry_size * 2);
+        assert_eq!(
+            cache.cacher.lock().len(),
+            2,
+            "replacement must not add a FIFO entry"
+        );
+        cache.evict(entry_size);
+        assert!(
+            !cache.contains_key(&key(&first.location)),
+            "replacement does not refresh FIFO age"
+        );
+        assert!(cache.contains_key(&key(&second.location)));
+        assert_eq!(cache.memory_size(), entry_size);
+        cache.remove(&key(&second.location));
+        assert_eq!(cache.memory_size(), 0);
+    }
+
+    fn assert_consistent(cache: &FileStatisticsCache) {
+        let queue = cache.cacher.lock();
+        let unique: std::collections::HashSet<_> = queue.iter().collect();
+        assert_eq!(queue.len(), unique.len(), "duplicate FIFO keys");
+        assert_eq!(queue.len(), cache.statistics.len(), "orphan FIFO keys");
+        let mut actual = 0usize;
+        for entry in &cache.statistics {
+            assert!(unique.contains(entry.key()));
+            actual = actual.checked_add(entry.value().3).unwrap();
+        }
+        assert_eq!(cache.memory_size(), actual);
+    }
+
+    #[test]
+    fn remove_reinsert_keeps_queue_bounded() {
+        let cache = FileStatisticsCache::new();
+        let stats = unknown_stats(vec![Field::new("col", DataType::Utf8, true)]);
+        for _ in 0..100 {
+            for i in 0..32 {
+                let meta = object_meta(&format!("file_{i}"), 512);
+                put(&cache, meta.clone(), Arc::clone(&stats));
+                assert_consistent(&cache);
+                put(&cache, meta.clone(), Arc::clone(&stats));
+                assert_consistent(&cache);
+                assert!(cache.remove(&key(&meta.location)).is_some());
+                assert_consistent(&cache);
+                assert!(cache.remove(&key(&meta.location)).is_none());
+                put(&cache, meta, Arc::clone(&stats));
+            }
+            assert_eq!(cache.queue_len(), 32);
+            assert_consistent(&cache);
+        }
+        cache.clear();
+        assert_eq!(cache.queue_len(), 0);
+        assert_consistent(&cache);
+    }
+
+    #[test]
+    fn reinserted_key_is_not_evicted_by_its_old_queue_slot() {
+        let cache = FileStatisticsCache::new();
+        let stats = unknown_stats(vec![]);
+        let first = object_meta("file_a", 512);
+        let second = object_meta("file_b", 512);
+        put(&cache, first.clone(), Arc::clone(&stats));
+        let entry_size = cache.memory_size();
+        put(&cache, second.clone(), Arc::clone(&stats));
+        cache.remove(&key(&first.location)).unwrap();
+        let mut replacement = first.clone();
+        replacement.size = 1024;
+        put(&cache, replacement, stats);
+        assert_consistent(&cache);
+
+        cache.evict(entry_size);
+        assert!(cache.get(&key(&second.location)).is_none());
+        assert_eq!(cache.get(&key(&first.location)).unwrap().meta.size, 1024);
+        assert_eq!(cache.memory_size(), entry_size);
+        assert_eq!(cache.queue_len(), 1);
+        assert_consistent(&cache);
+        cache.evict(0);
+        assert!(cache.is_empty());
+        assert_eq!(cache.queue_len(), 0);
+        assert_consistent(&cache);
+    }
+
+    #[test]
+    fn concurrent_mutations_keep_queue_and_memory_consistent() {
+        let cache = Arc::new(FileStatisticsCache::new());
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        std::thread::scope(|scope| {
+            for worker in 0..4 {
+                let cache = Arc::clone(&cache);
+                let barrier = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    for i in 0..1000 {
+                        let meta = object_meta(&format!("file_{}", i % 16), 512);
+                        let stats = unknown_stats(vec![Field::new(
+                            "col".repeat(i % 8 + 1),
+                            DataType::Utf8,
+                            true,
+                        )]);
+                        put(&cache, meta.clone(), stats);
+                        let _ = cache.get(&key(&meta.location));
+                        match (i + worker) % 4 {
+                            0 => {
+                                cache.remove(&key(&meta.location));
+                            }
+                            1 => cache.evict(4096),
+                            2 => cache.clear(),
+                            _ => {}
+                        }
+                        assert_consistent(&cache);
+                    }
+                });
+            }
+        });
+        assert_consistent(&cache);
+        cache.evict(0);
+        assert_eq!(cache.queue_len(), 0);
+        assert_eq!(cache.memory_size(), 0);
     }
 }

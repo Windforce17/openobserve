@@ -60,6 +60,7 @@ pub fn generate_remote_scan_rules(
     let RemoteScanContext {
         nodes,
         partitioned_file_lists,
+        partitioned_bloom_vers,
         context,
         is_leader,
     } = context;
@@ -83,6 +84,7 @@ pub fn generate_remote_scan_rules(
         req.clone(),
         nodes,
         partitioned_file_lists,
+        partitioned_bloom_vers,
         equal_keys,
         is_leader,
         context,
@@ -103,6 +105,7 @@ impl RemoteScanRule {
         req: Request,
         nodes: Vec<Arc<dyn NodeInfo>>,
         file_id_lists: HashMap<TableReference, Vec<Vec<i64>>>,
+        file_bloom_ver_lists: HashMap<TableReference, Vec<Vec<i64>>>,
         equal_keys: HashMap<TableReference, Vec<KvItem>>,
         is_leader: bool,
         opentelemetry_context: opentelemetry::Context,
@@ -116,7 +119,8 @@ impl RemoteScanRule {
             is_leader,
             opentelemetry_context,
             sampling_config,
-        );
+        )
+        .with_file_bloom_ver_lists(file_bloom_ver_lists);
         let remote_scan_nodes = Arc::new(remote_scan_nodes);
         let cfg = config::get_config();
         Self {
@@ -204,6 +208,8 @@ pub struct RemoteScanRewriter {
     pub remote_scan_nodes: Arc<RemoteScanNodes>,
     pub is_changed: bool,
     pub partial_reduce_enabled: bool,
+    pub skip_redundant_repartition: bool,
+    order_sensitive_ancestors: Vec<bool>,
 }
 
 impl RemoteScanRewriter {
@@ -213,6 +219,8 @@ impl RemoteScanRewriter {
             remote_scan_nodes,
             is_changed: false,
             partial_reduce_enabled: cfg.common.feature_partial_reduce_enabled,
+            skip_redundant_repartition: cfg.limit.query_skip_redundant_repartition,
+            order_sensitive_ancestors: Vec::new(),
         }
     }
 }
@@ -220,13 +228,31 @@ impl RemoteScanRewriter {
 impl TreeNodeRewriter for RemoteScanRewriter {
     type Node = Arc<dyn ExecutionPlan>;
 
+    fn f_down(&mut self, node: Self::Node) -> Result<Transformed<Self::Node>> {
+        if self.skip_redundant_repartition {
+            self.order_sensitive_ancestors.push(
+                self.order_sensitive_ancestors
+                    .last()
+                    .copied()
+                    .unwrap_or(false)
+                    || requires_legacy_arrival_order(&node),
+            );
+        }
+        Ok(Transformed::no(node))
+    }
+
     fn f_up(&mut self, node: Arc<dyn ExecutionPlan>) -> Result<Transformed<Self::Node>> {
+        let preserve_arrival_order = self.order_sensitive_ancestors.pop().unwrap_or(false);
         if node.name() == "RepartitionExec" || node.name() == "CoalescePartitionsExec" {
             let mut visitor = TableNameVisitor::new();
             node.visit(&mut visitor)?;
             if !visitor.has_remote_scan {
                 let table_name = visitor.table_name.clone().unwrap();
                 let input = node.children()[0];
+                let unsupported_grouping_reduce = self.partial_reduce_enabled
+                    && input
+                        .downcast_ref::<AggregateExec>()
+                        .is_some_and(|agg| !agg.group_expr().is_single());
                 let remote_scan_input =
                     wrap_partial_reduce(self.partial_reduce_enabled, input.clone())?;
                 let remote_scan_or_partial_reduce: Arc<dyn ExecutionPlan> =
@@ -234,13 +260,26 @@ impl TreeNodeRewriter for RemoteScanRewriter {
                         remote_scan_input,
                         self.remote_scan_nodes.get_remote_node(&table_name),
                     )?);
-                let output_partitioning =
-                    Partitioning::RoundRobinBatch(input.output_partitioning().partition_count());
-                let repartition = Arc::new(RepartitionExec::try_new(
-                    remote_scan_or_partial_reduce,
-                    output_partitioning,
-                )?);
-                let new_node = node.with_new_children(vec![repartition])?;
+                let repartition = if self.skip_redundant_repartition
+                    && !preserve_arrival_order
+                    && !unsupported_grouping_reduce
+                    && remote_scan_or_partial_reduce
+                        .output_partitioning()
+                        .partition_count()
+                        > 0
+                    && accepts_remote_partitioning(&node)
+                {
+                    remote_scan_or_partial_reduce
+                } else {
+                    let output_partitioning = Partitioning::RoundRobinBatch(
+                        input.output_partitioning().partition_count(),
+                    );
+                    Arc::new(RepartitionExec::try_new(
+                        remote_scan_or_partial_reduce,
+                        output_partitioning,
+                    )?)
+                };
+                let new_node = node.replace_children(vec![repartition], datafusion::physical_plan::execution_plan::ReplaceChildrenOptions::new(datafusion::physical_plan::execution_plan::ChildrenPropertiesMode::Recompute))?;
                 self.is_changed = true;
                 return Ok(Transformed::yes(new_node));
             }
@@ -251,13 +290,13 @@ impl TreeNodeRewriter for RemoteScanRewriter {
                 let table_name = visitor.table_name.clone().unwrap();
                 let follow_merge_node = node.clone();
                 let new_input =
-                    follow_merge_node.with_new_children(vec![node.children()[0].clone()])?;
+                    follow_merge_node.replace_children(vec![node.children()[0].clone()], datafusion::physical_plan::execution_plan::ReplaceChildrenOptions::new(datafusion::physical_plan::execution_plan::ChildrenPropertiesMode::Recompute))?;
 
                 let remote_scan = Arc::new(RemoteScanExec::new(
                     new_input,
                     self.remote_scan_nodes.get_remote_node(&table_name),
                 )?);
-                let new_node = node.with_new_children(vec![remote_scan])?;
+                let new_node = node.replace_children(vec![remote_scan], datafusion::physical_plan::execution_plan::ReplaceChildrenOptions::new(datafusion::physical_plan::execution_plan::ChildrenPropertiesMode::Recompute))?;
                 self.is_changed = true;
                 return Ok(Transformed::yes(new_node));
             }
@@ -288,14 +327,26 @@ impl TreeNodeRewriter for RemoteScanRewriter {
                         new_children.push(remote_scan);
                     } else {
                         let table_name = visitor.table_name.clone().unwrap();
+                        // The follower interleaves a multi-partition child, so a child whose
+                        // partitions are each sorted is merged there first: every node then
+                        // streams it in that order, as a merge above the union expects.
+                        let remote_input: Arc<dyn ExecutionPlan> = match child.output_ordering() {
+                            Some(ordering) if child.output_partitioning().partition_count() > 1 => {
+                                Arc::new(
+                                    SortPreservingMergeExec::new(ordering.clone(), child.clone())
+                                        .with_fetch(child.fetch()),
+                                )
+                            }
+                            _ => child.clone(),
+                        };
                         let remote_scan = Arc::new(RemoteScanExec::new(
-                            child.clone(),
+                            remote_input,
                             self.remote_scan_nodes.get_remote_node(&table_name),
                         )?);
                         new_children.push(remote_scan);
                     }
                 }
-                let new_node = node.with_new_children(new_children)?;
+                let new_node = node.replace_children(new_children, datafusion::physical_plan::execution_plan::ReplaceChildrenOptions::new(datafusion::physical_plan::execution_plan::ChildrenPropertiesMode::Recompute))?;
                 self.is_changed = true;
                 return Ok(Transformed::yes(new_node));
             }
@@ -321,12 +372,50 @@ impl TreeNodeRewriter for RemoteScanRewriter {
                     new_children.push(child.clone());
                 }
             }
-            let new_node = node.with_new_children(new_children)?;
+            let new_node = node.replace_children(
+                new_children,
+                datafusion::physical_plan::execution_plan::ReplaceChildrenOptions::new(
+                    datafusion::physical_plan::execution_plan::ChildrenPropertiesMode::Recompute,
+                ),
+            )?;
             self.is_changed = true;
             return Ok(Transformed::yes(new_node));
         }
         Ok(Transformed::no(node))
     }
+}
+
+fn requires_legacy_arrival_order(node: &Arc<dyn ExecutionPlan>) -> bool {
+    if node.fetch().is_some()
+        || matches!(
+            node.name(),
+            "GlobalLimitExec" | "LocalLimitExec" | "WindowAggExec" | "BoundedWindowAggExec"
+        )
+        || node.required_input_ordering().iter().any(Option::is_some)
+    {
+        return true;
+    }
+    // A row multiset proof is not enough for floating-point sums, ordered aggregates,
+    // or unknown UDAFs. Only allow the exact, order-independent aggregate subset.
+    node.downcast_ref::<AggregateExec>().is_some_and(|agg| {
+        agg.aggr_expr().iter().any(|expr| {
+            !matches!(expr.fun().name(), "count" | "sum" | "min" | "max")
+                || !expr.fun().order_sensitivity().is_insensitive()
+                || expr.field().data_type().is_floating()
+                || (expr.fun().name() == "sum" && !expr.field().data_type().is_integer())
+        })
+    })
+}
+
+fn accepts_remote_partitioning(parent: &Arc<dyn ExecutionPlan>) -> bool {
+    if parent.fetch().is_some() {
+        return false;
+    }
+    if let Some(repartition) = parent.downcast_ref::<RepartitionExec>() {
+        return !repartition.preserve_order()
+            && matches!(repartition.partitioning(), Partitioning::Hash(_, _));
+    }
+    parent.is::<CoalescePartitionsExec>()
 }
 
 // If partial reduce is enabled and the input is a partial aggregate, wrap it
@@ -408,11 +497,35 @@ pub fn wrap_partial_reduce_for_aggregate(
 }
 
 fn is_single_node_optimize(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    #[cfg(test)]
+    if test_cluster_role::is_multi_node() {
+        return false;
+    }
     let mut visitor = NewEmptyExecCountVisitor::default();
     plan.visit(&mut visitor)
         .expect("visit physical plan failed in is_single_node_optimize");
     let empty_exec_count = visitor.get_count();
     empty_exec_count <= 1 && config::cluster::LOCAL_NODE.is_single_node()
+}
+
+/// Test processes run as a single all-roles node, so `LOCAL_NODE.is_single_node()`
+/// is always true there. Tests that plan for a querier in a multi-node cluster
+/// switch the current thread to that role instead.
+#[cfg(test)]
+pub(crate) mod test_cluster_role {
+    use std::cell::Cell;
+
+    thread_local! {
+        static MULTI_NODE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn is_multi_node() -> bool {
+        MULTI_NODE.with(Cell::get)
+    }
+
+    pub(crate) fn set_multi_node(multi_node: bool) {
+        MULTI_NODE.with(|role| role.set(multi_node));
+    }
 }
 
 pub fn remote_scan_to_top_if_needed(
@@ -585,11 +698,18 @@ mod tests {
     -> datafusion::common::Result<()> {
         let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
         let group_by = PhysicalGroupBy::new(vec![], vec![], vec![vec![]], false);
+        let count = datafusion::physical_expr::aggregate::AggregateExprBuilder::new(
+            datafusion::functions_aggregate::count::count_udaf(),
+            vec![col("a", &schema)?],
+        )
+        .schema(Arc::clone(&schema))
+        .alias("count_a")
+        .build()?;
         let agg = AggregateExec::try_new(
             AggregateMode::Partial,
             group_by,
-            vec![],
-            vec![],
+            vec![Arc::new(count)],
+            vec![None],
             Arc::new(EmptyExec::new(Arc::clone(&schema))),
             Arc::clone(&schema),
         )?;
@@ -680,12 +800,19 @@ mod tests {
     -> datafusion::common::Result<()> {
         let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
         let group_by = PhysicalGroupBy::new(vec![], vec![], vec![vec![]], false);
+        let count = datafusion::physical_expr::aggregate::AggregateExprBuilder::new(
+            datafusion::functions_aggregate::count::count_udaf(),
+            vec![col("a", &schema)?],
+        )
+        .schema(Arc::clone(&schema))
+        .alias("count_a")
+        .build()?;
         // Partial agg over a 4-partition input but with no GROUP BY.
         let agg = AggregateExec::try_new(
             AggregateMode::Partial,
             group_by,
-            vec![],
-            vec![],
+            vec![Arc::new(count)],
+            vec![None],
             Arc::new(EmptyExec::new(Arc::clone(&schema)).with_partitions(4)),
             Arc::clone(&schema),
         )?;

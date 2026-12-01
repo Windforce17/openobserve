@@ -577,33 +577,76 @@ pub async fn create_table() -> Result<()> {
     Ok(())
 }
 
+/// Retry window for the first NATS connection. A pod that starts while the
+/// NATS endpoint is still resolving (every rollout: 1–5 restarts per roll,
+/// `nats.rs:604` panics 2026-09-25/28) gets a few seconds of retries with
+/// backoff before the process still fails loudly.
+const CONNECT_RETRIES: u32 = 12;
+const CONNECT_RETRY_BASE: Duration = Duration::from_millis(500);
+const CONNECT_RETRY_CAP: Duration = Duration::from_secs(5);
+
+fn build_connect_options(nats: &config::config::Nats) -> async_nats::ConnectOptions {
+    let mut opts = async_nats::ConnectOptions::new()
+        .connection_timeout(Duration::from_secs(nats.connect_timeout));
+    if nats.subscription_capacity > 0 {
+        opts = opts.subscription_capacity(nats.subscription_capacity);
+    }
+    if !nats.nkey_seed.is_empty() {
+        opts = opts.nkey(nats.nkey_seed.clone());
+    } else if !nats.user.is_empty() {
+        opts = opts.user_and_password(nats.user.clone(), nats.password.clone());
+    }
+    opts
+}
+
 pub async fn connect() -> async_nats::Client {
     let cfg = get_config();
     if cfg.common.print_key_config {
         log::info!("Nats init get_config(): {:?}", cfg.nats);
     }
 
-    let mut opts = async_nats::ConnectOptions::new()
-        .connection_timeout(Duration::from_secs(cfg.nats.connect_timeout));
-    if cfg.nats.subscription_capacity > 0 {
-        opts = opts.subscription_capacity(cfg.nats.subscription_capacity);
-    }
-    if !cfg.nats.user.is_empty() {
-        opts = opts.user_and_password(cfg.nats.user.to_string(), cfg.nats.password.to_string());
-    }
+    let opts = build_connect_options(&cfg.nats);
     let addrs = cfg
         .nats
         .addr
         .split(',')
         .map(|a| a.parse().unwrap())
         .collect::<Vec<ServerAddr>>();
-    match async_nats::connect_with_options(addrs.clone(), opts).await {
-        Ok(client) => client,
-        Err(e) => {
-            log::error!("NATS connect failed for address(es): {addrs:?}, err: {e}");
-            panic!("NATS connect failed");
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        match async_nats::connect_with_options(addrs.clone(), opts.clone()).await {
+            Ok(client) => {
+                if attempt > 1 {
+                    log::warn!("NATS connected to {addrs:?} after {attempt} attempts");
+                }
+                return client;
+            }
+            Err(e) if attempt < CONNECT_RETRIES => {
+                let delay = connect_retry_delay(attempt);
+                log::warn!(
+                    "NATS connect to {addrs:?} failed (attempt {attempt}/{CONNECT_RETRIES}), retrying in {delay:?}: {e}"
+                );
+                tokio::time::sleep(delay).await;
+            }
+            Err(e) => {
+                log::error!(
+                    "NATS connect failed for address(es): {addrs:?} after {attempt} attempts, err: {e}"
+                );
+                panic!("NATS connect failed");
+            }
         }
     }
+}
+
+/// Exponential backoff from `CONNECT_RETRY_BASE`, capped at
+/// `CONNECT_RETRY_CAP`: 0.5, 1, 2, 4, 5, 5, … seconds (≈ 45 s over the
+/// window), long enough for a NATS pod or its endpoint to come up during a
+/// rollout without turning a real outage into a silent hang.
+fn connect_retry_delay(attempt: u32) -> Duration {
+    CONNECT_RETRY_BASE
+        .saturating_mul(1u32 << attempt.saturating_sub(1).min(16))
+        .min(CONNECT_RETRY_CAP)
 }
 
 async fn keys(kv: &jetstream::kv::Store, prefix: &str) -> Result<Vec<String>> {
@@ -945,6 +988,22 @@ mod tests {
         assert!(!use_kv_watcher("/other_prefix/"));
     }
 
+    /// The startup retry window: doubling from 0.5 s, capped at 5 s, and
+    /// long enough in total (≈ 45 s over `CONNECT_RETRIES`) to outlast a
+    /// NATS endpoint coming up during a rollout.
+    #[test]
+    fn connect_retry_backoff_doubles_then_caps() {
+        assert_eq!(connect_retry_delay(1), Duration::from_millis(500));
+        assert_eq!(connect_retry_delay(2), Duration::from_secs(1));
+        assert_eq!(connect_retry_delay(3), Duration::from_secs(2));
+        assert_eq!(connect_retry_delay(4), Duration::from_secs(4));
+        assert_eq!(connect_retry_delay(5), CONNECT_RETRY_CAP);
+        assert_eq!(connect_retry_delay(60), CONNECT_RETRY_CAP);
+        let total: Duration = (1..CONNECT_RETRIES).map(connect_retry_delay).sum();
+        assert!(total >= Duration::from_secs(40), "{total:?}");
+        assert!(total <= Duration::from_secs(60), "{total:?}");
+    }
+
     #[test]
     fn test_key_encode_simple() {
         let key = "test_key";
@@ -1167,6 +1226,47 @@ mod tests {
             let encoded = key_encode(key);
             let decoded = key_decode(&encoded);
             assert_eq!(decoded, key, "Failed for key of length: {}", key.len());
+        }
+    }
+
+    /// Live end-to-end check against a local NATS server (no TLS): verifies
+    /// `build_connect_options` with `ZO_NATS_NKEY_SEED` connects, runs a
+    /// JetStream KV put/get, and rejects an unauthorized seed when provided.
+    #[tokio::test]
+    #[ignore]
+    async fn test_nats_nkey_connect_no_tls() {
+        let addr = std::env::var("TEST_NATS_ADDR").expect("TEST_NATS_ADDR");
+        let seed = std::env::var("TEST_NATS_NKEY_SEED").expect("TEST_NATS_NKEY_SEED");
+        let mut nats_cfg = config::config::Nats {
+            addr: addr.clone(),
+            connect_timeout: 5,
+            subscription_capacity: 1024,
+            nkey_seed: seed,
+            ..Default::default()
+        };
+        let opts = build_connect_options(&nats_cfg);
+        let client = async_nats::connect_with_options(addr.as_str(), opts)
+            .await
+            .expect("NKey connect without TLS should succeed");
+        let js = async_nats::jetstream::new(client);
+        let kv = js
+            .create_key_value(async_nats::jetstream::kv::Config {
+                bucket: "nkey_smoke".to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect("create_key_value");
+        kv.put("k1", Bytes::from_static(b"v1"))
+            .await
+            .expect("kv put");
+        let got = kv.get("k1").await.expect("kv get");
+        assert_eq!(got, Some(Bytes::from_static(b"v1")));
+
+        if let Ok(bad_seed) = std::env::var("TEST_NATS_BAD_NKEY_SEED") {
+            nats_cfg.nkey_seed = bad_seed;
+            let bad_opts = build_connect_options(&nats_cfg);
+            let res = async_nats::connect_with_options(addr.as_str(), bad_opts).await;
+            assert!(res.is_err(), "unauthorized NKey seed must be rejected");
         }
     }
 }

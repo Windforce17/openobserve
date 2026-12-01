@@ -77,6 +77,31 @@ pub async fn merge(
     Ok(ret)
 }
 
+pub async fn merge_pinned(
+    org_id: &str,
+    stream_name: &str,
+    stream_type: StreamType,
+    schema: &Schema,
+    min_ts: Option<i64>,
+) -> Result<Option<(Schema, Vec<Field>)>, anyhow::Error> {
+    let ret = infra::schema::merge_pinned(org_id, stream_name, stream_type, schema, min_ts).await?;
+
+    #[cfg(feature = "enterprise")]
+    if get_o2_config().super_cluster.enabled {
+        let key = mk_key(org_id, stream_type, stream_name);
+        o2_enterprise::enterprise::super_cluster::queue::schema_merge(
+            &key,
+            json::to_vec(&schema).unwrap().into(),
+            infra::db::NEED_WATCH,
+            min_ts,
+        )
+        .await
+        .map_err(|e| Error::Message(e.to_string()))?;
+    }
+
+    Ok(ret)
+}
+
 pub async fn update_setting(
     org_id: &str,
     stream_name: &str,
@@ -116,13 +141,9 @@ pub async fn set_stream_is_llm(
     if is_llm_stream {
         // Provision Gen-AI semantic-convention columns for the stream. Always merge
         // gen_ai_* fields into the Arrow schema so they are available at ingestion
-        // time, even for streams that only have legacy llm_* fields or for non-UDS
-        // streams. Legacy llm_* columns are left as-is so historical data still reads
-        // cleanly.
-        ensure_gen_ai_fields_in_schema_inner(org_id, stream_name, stream_type, false).await?;
-
-        // Add to defined_schema_fields only when UDS is already enabled
-        append_gen_ai_fields_to_defined_schema_fields(&mut settings.defined_schema_fields);
+        // time, even for streams that only have legacy llm_* fields. Legacy llm_*
+        // columns are left as-is so historical data still reads cleanly.
+        ensure_gen_ai_fields_in_schema(org_id, stream_name, stream_type).await?;
     }
 
     let mut metadata = std::collections::HashMap::with_capacity(1);
@@ -133,9 +154,8 @@ pub async fn set_stream_is_llm(
 /// Ensure gen_ai_* schema fields are present in a stream's Arrow schema.
 ///
 /// This adds any missing gen_ai_* fields from [`GEN_AI_SCHEMA_FIELDS`] into the
-/// stream's Arrow schema so they are available at ingestion time. For streams
-/// with User-Defined Schema already enabled, it also appends those fields to
-/// `defined_schema_fields`; non-UDS streams are left non-UDS.
+/// stream's Arrow schema so they are available at ingestion time (the `.vix`
+/// all-fields index picks them up like any other string field).
 ///
 /// Handles the case where a stream was already marked as an LLM stream but has
 /// only legacy `llm_*` fields — calling this ensures the newer `gen_ai_*`
@@ -144,15 +164,6 @@ pub async fn ensure_gen_ai_fields_in_schema(
     org_id: &str,
     stream_name: &str,
     stream_type: StreamType,
-) -> Result<(), anyhow::Error> {
-    ensure_gen_ai_fields_in_schema_inner(org_id, stream_name, stream_type, true).await
-}
-
-async fn ensure_gen_ai_fields_in_schema_inner(
-    org_id: &str,
-    stream_name: &str,
-    stream_type: StreamType,
-    update_defined_schema_fields: bool,
 ) -> Result<(), anyhow::Error> {
     let schema_cache = infra::schema::get_cache(org_id, stream_name, stream_type).await?;
     let missing_fields: Vec<Field> = GEN_AI_SCHEMA_FIELDS
@@ -165,47 +176,7 @@ async fn ensure_gen_ai_fields_in_schema_inner(
         let gen_ai_schema = Schema::new(missing_fields);
         merge(org_id, stream_name, stream_type, &gen_ai_schema, None).await?;
     }
-    if update_defined_schema_fields {
-        ensure_gen_ai_fields_in_defined_schema_fields(org_id, stream_name, stream_type).await?;
-    }
     Ok(())
-}
-
-async fn ensure_gen_ai_fields_in_defined_schema_fields(
-    org_id: &str,
-    stream_name: &str,
-    stream_type: StreamType,
-) -> Result<(), anyhow::Error> {
-    let mut settings = infra::schema::get_settings(org_id, stream_name, stream_type)
-        .await
-        .unwrap_or_default();
-    if append_gen_ai_fields_to_defined_schema_fields(&mut settings.defined_schema_fields) {
-        let mut metadata = std::collections::HashMap::with_capacity(1);
-        metadata.insert("settings".to_string(), json::to_string(&settings).unwrap());
-        update_setting(org_id, stream_name, stream_type, metadata).await?;
-    }
-    Ok(())
-}
-
-fn append_gen_ai_fields_to_defined_schema_fields(defined_schema_fields: &mut Vec<String>) -> bool {
-    if defined_schema_fields.is_empty() {
-        return false;
-    }
-
-    let mut updated = false;
-    for field in GEN_AI_SCHEMA_FIELDS.iter() {
-        if !defined_schema_fields
-            .iter()
-            .any(|name| name == field.name())
-        {
-            defined_schema_fields.push(field.name().to_string());
-            updated = true;
-        }
-    }
-    if updated {
-        defined_schema_fields.sort();
-    }
-    updated
 }
 
 /// Arrow schema fields provisioned on streams marked as LLM streams.
@@ -473,6 +444,47 @@ pub async fn list(
         .collect())
 }
 
+/// The versions of a stream this node keeps in `STREAM_SCHEMAS`, out of those
+/// it read from the store.
+///
+/// A compactor keeps `all_versions`: only `compact::retention::delete_by_date`
+/// uses the versions before the newest one, and it runs on compactors alone.
+/// Every other node keeps `latest` alone, the schema it also puts into
+/// `STREAM_SCHEMAS_LATEST`, so that the two caches share its fields and
+/// metadata. It takes nothing from `all_versions`: an iterator that parses
+/// each version as it yields it then parses none.
+fn versions_to_cache(
+    is_compactor: bool,
+    latest: (i64, Schema),
+    all_versions: impl IntoIterator<Item = (i64, Schema)>,
+) -> Vec<(i64, Schema)> {
+    if is_compactor {
+        all_versions.into_iter().collect()
+    } else {
+        vec![latest]
+    }
+}
+
+/// Updates `cached`, the versions `STREAM_SCHEMAS` has for a stream, with
+/// `loaded`, the result of [`versions_to_cache`] for a reload of that stream.
+///
+/// A compactor replaces the cached versions that were reloaded (same
+/// start_dt) and keeps the others. Every other node replaces them all:
+/// otherwise it would keep one more old version each time the stream gets a
+/// new one.
+fn update_cached_versions(
+    is_compactor: bool,
+    cached: &mut Vec<(i64, Schema)>,
+    loaded: Vec<(i64, Schema)>,
+) {
+    if is_compactor {
+        cached.retain(|(v, _)| loaded.iter().all(|(v1, _)| v1 != v));
+    } else {
+        cached.clear();
+    }
+    cached.extend(loaded);
+}
+
 pub async fn watch() -> Result<(), anyhow::Error> {
     #[cfg(feature = "enterprise")]
     let audit_enabled = get_o2_config().common.audit_enabled;
@@ -559,8 +571,24 @@ pub async fn watch() -> Result<(), anyhow::Error> {
                     continue;
                 }
                 let latest_schema = latest_schema.pop().unwrap();
+                // the value in `meta` is not the whole schema: fields
+                // registered as rows are applied on top of it
+                let latest_schema = match infra::schema::with_registered_fields(
+                    item_key,
+                    latest_schema,
+                )
+                .await
+                {
+                    Ok(schema) => schema,
+                    Err(e) => {
+                        log::error!(
+                            "[Schema:watch] stream {item_key} is not reloaded, its cached schema stays until its next event: {e}"
+                        );
+                        continue;
+                    }
+                };
                 let settings = unwrap_stream_settings(&latest_schema).unwrap_or_default();
-                if (settings.store_original_data || settings.index_original_data)
+                if settings.store_original_data
                     && let dashmap::Entry::Vacant(entry) =
                         STREAM_RECORD_ID_GENERATOR.entry(item_key.to_string())
                 {
@@ -580,8 +608,8 @@ pub async fn watch() -> Result<(), anyhow::Error> {
                 drop(w);
                 // remove latest, already parsed it
                 _ = schema_versions.pop().unwrap();
-                // parse other versions
-                let schema_versions = itertools::chain(
+                // the other versions, parsed as they are taken
+                let all_versions = itertools::chain(
                     schema_versions.into_iter().map(|(start_dt, data)| {
                         (
                             start_dt,
@@ -592,14 +620,15 @@ pub async fn watch() -> Result<(), anyhow::Error> {
                         )
                     }),
                     // add latest version here
-                    vec![(latest_start_dt, latest_schema)],
-                )
-                .collect::<Vec<_>>();
+                    vec![(latest_start_dt, latest_schema.clone())],
+                );
+                let is_compactor = config::cluster::LOCAL_NODE.is_compactor();
+                let schema_versions =
+                    versions_to_cache(is_compactor, (latest_start_dt, latest_schema), all_versions);
                 let mut w = STREAM_SCHEMAS.write().await;
                 w.entry(item_key.to_string())
                     .and_modify(|existing_vec| {
-                        existing_vec.retain(|(v, _)| schema_versions.iter().all(|(v1, _)| v1 != v));
-                        existing_vec.extend(schema_versions.clone())
+                        update_cached_versions(is_compactor, existing_vec, schema_versions.clone())
                     })
                     .or_insert(schema_versions);
                 drop(w);
@@ -702,6 +731,86 @@ pub async fn watch() -> Result<(), anyhow::Error> {
     Ok(())
 }
 
+/// Apply the fields other nodes registered in `schema_fields` to the cached
+/// schemas. The event carries the fields: nothing is read from the database.
+pub async fn watch_fields() -> Result<(), anyhow::Error> {
+    let key = infra::schema::FIELDS_EVENT_PREFIX;
+    let cluster_coordinator = db::get_coordinator().await;
+    let mut events = cluster_coordinator.watch(key).await?;
+    let events = Arc::get_mut(&mut events).unwrap();
+    log::info!("[Schema:watch] Start watching registered stream fields");
+    loop {
+        let ev = match events.recv().await {
+            Some(ev) => ev,
+            None => {
+                log::error!("[Schema:watch] Registered field event channel closed");
+                break;
+            }
+        };
+        let db::Event::Put(ev) = ev else {
+            continue;
+        };
+        let Some(stream_key) = ev.key.strip_prefix(key) else {
+            continue;
+        };
+        let fields = match ev.value.as_deref().map(json::from_slice::<Vec<Field>>) {
+            Some(Ok(fields)) => fields,
+            Some(Err(e)) => {
+                log::error!(
+                    "[Schema:watch] registered field event of stream {stream_key} is not a field list: {e}"
+                );
+                continue;
+            }
+            None => {
+                log::error!(
+                    "[Schema:watch] registered field event of stream {stream_key} has no fields"
+                );
+                continue;
+            }
+        };
+        infra::schema::apply_registered_fields(stream_key, &fields).await;
+    }
+    Ok(())
+}
+
+/// How often a node re-reads the recently updated rows of `schema_fields`.
+const FIELDS_RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
+/// How far behind its previous read each read starts, in microseconds. It
+/// covers the time between the timestamp of a row and its commit, and clock
+/// differences between nodes.
+const FIELDS_RECONCILE_OVERLAP: i64 = 10 * 60 * 1_000_000;
+
+/// Re-read the recently updated rows of `schema_fields` and apply them to
+/// the cached schemas. Events are the fast path but not a reliable one: a
+/// node cut off from the coordinator stream misses them, and a stream loaded
+/// while a registration commits can miss its row. This bounds both to
+/// [`FIELDS_RECONCILE_INTERVAL`].
+pub async fn reconcile_fields() {
+    let mut since = now_micros() - FIELDS_RECONCILE_OVERLAP;
+    let mut interval = tokio::time::interval(FIELDS_RECONCILE_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        if config::cluster::is_offline() {
+            break;
+        }
+        let started = now_micros();
+        match infra::schema::fields::list_updated_since(since).await {
+            Ok(streams) => {
+                for (stream_key, fields) in streams {
+                    infra::schema::apply_registered_fields(&stream_key, &fields).await;
+                }
+                since = started - FIELDS_RECONCILE_OVERLAP;
+            }
+            // `since` stays: the next read covers this one
+            Err(e) => log::error!(
+                "[Schema:reconcile] registered fields were not re-read, next attempt in {}s: {e}",
+                FIELDS_RECONCILE_INTERVAL.as_secs()
+            ),
+        }
+    }
+}
+
 pub async fn cache() -> Result<(), anyhow::Error> {
     let db_key = "/schema/";
     let items = db::list(db_key).await?;
@@ -722,6 +831,8 @@ pub async fn cache() -> Result<(), anyhow::Error> {
         }
     }
     log::info!("Stream schemas Cached {items_num} schemas");
+    // fields registered as rows, applied on top of each stream's `meta` value
+    let mut registered_fields = infra::schema::fields::list_all().await?;
     let keys_num = schemas.keys().len();
     let keys = schemas.keys().map(|k| k.to_string()).collect::<Vec<_>>();
     for (i, item_key) in keys.iter().enumerate() {
@@ -732,6 +843,7 @@ pub async fn cache() -> Result<(), anyhow::Error> {
             continue;
         }
         schema_versions.sort_by_key(|k| k.0);
+        let latest_start_dt = schema_versions.last().unwrap().0;
         let latest_schema: Vec<Schema> = match json::from_slice(&schema_versions.last().unwrap().1)
         {
             Ok(s) => s,
@@ -747,8 +859,12 @@ pub async fn cache() -> Result<(), anyhow::Error> {
             continue;
         }
         let latest_schema = latest_schema.last().unwrap();
-        let settings = unwrap_stream_settings(latest_schema).unwrap_or_default();
-        if (settings.store_original_data || settings.index_original_data)
+        let latest_schema = registered_fields
+            .remove(item_key)
+            .and_then(|fields| infra::schema::overlay_fields(latest_schema, &fields))
+            .unwrap_or_else(|| latest_schema.clone());
+        let settings = unwrap_stream_settings(&latest_schema).unwrap_or_default();
+        if settings.store_original_data
             && let dashmap::Entry::Vacant(entry) =
                 STREAM_RECORD_ID_GENERATOR.entry(item_key.to_string())
         {
@@ -766,21 +882,24 @@ pub async fn cache() -> Result<(), anyhow::Error> {
             SchemaCache::new(latest_schema.clone()),
         );
         drop(w);
-        let schema_versions = schema_versions
-            .into_iter()
-            .filter_map(
-                |(start_dt, data)| match json::from_slice::<Vec<Schema>>(&data) {
-                    Ok(mut v) => v.pop().map(|s| (start_dt, s)),
-                    Err(e) => {
-                        log::error!(
-                            "Error parsing schema version, key: {item_key}, \
-                             start_dt: {start_dt}, error: {e}; skipping version"
-                        );
-                        None
-                    }
-                },
-            )
-            .collect::<Vec<_>>();
+        // every version, parsed as it is taken
+        let all_versions = schema_versions.into_iter().filter_map(|(start_dt, data)| {
+            match json::from_slice::<Vec<Schema>>(&data) {
+                Ok(mut v) => v.pop().map(|s| (start_dt, s)),
+                Err(e) => {
+                    log::error!(
+                        "Error parsing schema version, key: {item_key}, \
+                         start_dt: {start_dt}, error: {e}; skipping version"
+                    );
+                    None
+                }
+            }
+        });
+        let schema_versions = versions_to_cache(
+            config::cluster::LOCAL_NODE.is_compactor(),
+            (latest_start_dt, latest_schema),
+            all_versions,
+        );
         let mut w = STREAM_SCHEMAS.write().await;
         w.insert(item_key.to_string(), schema_versions);
         drop(w);
@@ -1214,40 +1333,109 @@ mod tests {
         assert_eq!(filter_schema_version_id(&schemas, 0, 5000), Some(1));
     }
 
-    #[test]
-    fn test_append_gen_ai_fields_to_defined_schema_fields_skips_non_uds_streams() {
-        let mut fields = Vec::new();
+    // ── versions_to_cache / update_cached_versions ────────────────────────────
 
-        let updated = append_gen_ai_fields_to_defined_schema_fields(&mut fields);
+    /// A version of a stream schema as the store holds it, told apart by its only field.
+    fn version(start_dt: i64) -> (i64, Schema) {
+        let field = Field::new(format!("field_{start_dt}"), DataType::Utf8, true);
+        (start_dt, Schema::new(vec![field]))
+    }
 
-        assert!(!updated);
-        assert!(fields.is_empty());
+    /// The newest version as `STREAM_SCHEMAS_LATEST` holds it: with a field the store keeps
+    /// outside of the version, so that it differs from the version read from the store.
+    fn latest_with_registered_field(start_dt: i64) -> (i64, Schema) {
+        let registered = Field::new("registered", DataType::Int64, true);
+        let (start_dt, schema) = version(start_dt);
+        let schema = infra::schema::overlay_fields(&schema, &[registered]).unwrap();
+        (start_dt, schema)
     }
 
     #[test]
-    fn test_append_gen_ai_fields_to_defined_schema_fields_adds_missing_cache_fields() {
-        let mut fields = vec![
-            "trace_id".to_string(),
-            "gen_ai_usage_input_tokens".to_string(),
-        ];
+    fn test_versions_to_cache_compactor_holds_every_version_as_stored() {
+        let stored = vec![version(100), version(200), version(300)];
+        let held = versions_to_cache(true, latest_with_registered_field(300), stored.clone());
+        assert_eq!(held, stored);
 
-        let updated = append_gen_ai_fields_to_defined_schema_fields(&mut fields);
-
-        assert!(updated);
-        assert!(fields.contains(&"trace_id".to_string()));
-        assert!(fields.contains(&"gen_ai_usage_cache_read_input_tokens".to_string()));
-        assert!(fields.contains(&"gen_ai_usage_cache_creation_input_tokens".to_string()));
-        assert!(fields.contains(&"gen_ai_usage_cost_net_cache_impact".to_string()));
+        let stored = vec![version(100)];
+        let held = versions_to_cache(true, latest_with_registered_field(100), stored.clone());
+        assert_eq!(held, stored);
     }
 
     #[test]
-    fn test_append_gen_ai_fields_to_defined_schema_fields_is_idempotent() {
-        let mut fields = vec!["trace_id".to_string()];
+    fn test_versions_to_cache_other_node_holds_latest_alone() {
+        let latest = latest_with_registered_field(300);
+        let stored = vec![version(100), version(200), version(300)];
+        assert_eq!(
+            versions_to_cache(false, latest.clone(), stored),
+            vec![latest]
+        );
 
-        assert!(append_gen_ai_fields_to_defined_schema_fields(&mut fields));
-        let len_after_first_append = fields.len();
+        let latest = latest_with_registered_field(100);
+        assert_eq!(
+            versions_to_cache(false, latest.clone(), vec![version(100)]),
+            vec![latest]
+        );
+    }
 
-        assert!(!append_gen_ai_fields_to_defined_schema_fields(&mut fields));
-        assert_eq!(fields.len(), len_after_first_append);
+    #[test]
+    fn test_versions_to_cache_other_node_shares_fields_with_latest_cache() {
+        let latest = latest_with_registered_field(300);
+        let in_latest_cache = SchemaCache::new(latest.1.clone());
+        let held = versions_to_cache(false, latest, vec![version(200), version(300)]);
+        assert_eq!(held.len(), 1);
+        let held_fields = held[0].1.fields();
+        let latest_fields = in_latest_cache.schema().fields();
+        assert_eq!(held_fields.len(), latest_fields.len());
+        // one list of fields, not two lists of the same fields
+        assert!(std::ptr::eq(held_fields.as_ptr(), latest_fields.as_ptr()));
+        for (held_field, latest_field) in held_fields.iter().zip(latest_fields.iter()) {
+            assert!(Arc::ptr_eq(held_field, latest_field));
+        }
+    }
+
+    #[test]
+    fn test_versions_to_cache_parses_older_versions_on_compactor_only() {
+        let parsed = std::cell::Cell::new(0);
+        let parse = |start_dt: i64| {
+            parsed.set(parsed.get() + 1);
+            version(start_dt)
+        };
+        let stored = [100, 200, 300];
+
+        let held = versions_to_cache(false, version(300), stored.into_iter().map(parse));
+        assert_eq!(held, vec![version(300)]);
+        assert_eq!(parsed.get(), 0);
+
+        let held = versions_to_cache(true, version(300), stored.into_iter().map(parse));
+        assert_eq!(held, vec![version(100), version(200), version(300)]);
+        assert_eq!(parsed.get(), 3);
+    }
+
+    #[test]
+    fn test_update_cached_versions_compactor_replaces_reloaded_and_keeps_others() {
+        // a new version closes the previous one: the store returns both
+        let closed = (200, schema_with_end_dt(300));
+        let mut cached = vec![version(100), version(200)];
+        update_cached_versions(true, &mut cached, vec![closed.clone(), version(300)]);
+        assert_eq!(cached, vec![version(100), closed, version(300)]);
+    }
+
+    #[test]
+    fn test_update_cached_versions_other_node_replaces_entry() {
+        // start-up: the store has two versions of the stream
+        let mut cached = versions_to_cache(false, version(200), vec![version(100), version(200)]);
+        assert_eq!(cached, vec![version(200)]);
+
+        // a new version closes the previous one: the store returns both, and
+        // the entry does not grow
+        let closed = (200, schema_with_end_dt(300));
+        let loaded = versions_to_cache(false, version(300), vec![closed, version(300)]);
+        update_cached_versions(false, &mut cached, loaded);
+        assert_eq!(cached, vec![version(300)]);
+
+        // an update in place of the newest version
+        let updated = (300, schema_with_end_dt(400));
+        update_cached_versions(false, &mut cached, vec![updated.clone()]);
+        assert_eq!(cached, vec![updated]);
     }
 }

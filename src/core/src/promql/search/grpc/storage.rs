@@ -26,13 +26,13 @@ use config::{
 };
 use datafusion::{
     arrow::datatypes::Schema,
+    common::TableReference,
     error::{DataFusionError, Result},
-    sql::TableReference,
 };
 use hashbrown::{HashMap, HashSet};
 use infra::{
     cache::file_data,
-    schema::{get_partition_time_level, get_stream_setting_index_fields, unwrap_stream_settings},
+    schema::{get_partition_time_level, get_schema_index_fields, unwrap_stream_settings},
 };
 use itertools::Itertools;
 use promql_parser::label::{MatchOp, Matchers};
@@ -45,16 +45,20 @@ use crate::service::{
         datafusion::exec::register_metrics_table,
         grpc::{
             QueryParams,
-            storage::{cache_files, calc_target_partitions, tantivy_search},
+            storage::{cache_files, calc_target_partitions, vix_search},
         },
         index::{Condition, IndexCondition},
         match_source,
     },
 };
 
-#[tracing::instrument(name = "promql:search:grpc:storage:create_context", skip(trace_id))]
+#[tracing::instrument(
+    name = "promql:search:grpc:storage:create_context",
+    skip(trace_id, registry_owner)
+)]
 pub(crate) async fn create_context(
     trace_id: &str,
+    registry_owner: &str,
     org_id: &str,
     stream_name: &str,
     time_range: (i64, i64),
@@ -85,11 +89,11 @@ pub(crate) async fn create_context(
         return Ok(None);
     }
 
-    // get index fields
+    // the vix index term-indexes every string field: index eligibility is the
+    // set of string fields in the stream schema (minus the internal columns)
     let stream_settings = unwrap_stream_settings(&schema);
-    let index_fields = get_stream_setting_index_fields(&stream_settings)
+    let index_fields = get_schema_index_fields(&schema)
         .into_iter()
-        .filter(|field| schema.field_with_name(field).is_ok())
         .collect::<HashSet<_>>();
 
     // get partition time level
@@ -207,7 +211,11 @@ pub(crate) async fn create_context(
         "[trace_id {trace_id}] promql->search->storage: session target_partitions: {target_partitions}"
     );
 
-    let schema = Arc::new(schema.to_owned().with_metadata(Default::default()));
+    let schema = Arc::new(
+        schema
+            .to_owned()
+            .with_metadata(arrow_schema::Metadata::default()),
+    );
 
     let query = Arc::new(QueryParams {
         trace_id: trace_id.to_string(),
@@ -218,25 +226,32 @@ pub(crate) async fn create_context(
         time_range,
         work_group: None,
         use_inverted_index: true,
+        full_text_fields: None,
     });
 
-    // search tantivy index
+    // search vix inverted index. Index-off stream types (#40 — metrics is
+    // the default) never probe it: their core files are column-store only,
+    // so the label matchers stay on the scan (is_add_filter_back remains
+    // true and the caller keeps the full filter).
     let mut idx_took = 0;
     let mut is_add_filter_back = true;
     let (index_condition, is_full_convert) =
         convert_matchers_to_index_condition(&matchers, &schema, &index_fields)?;
-    if !index_condition.conditions.is_empty() && cfg.common.inverted_index_enabled {
+    if !index_condition.conditions.is_empty()
+        && cfg.common.inverted_index_enabled
+        && !config::is_vix_index_disabled(StreamType::Metrics)
+    {
         (idx_took, is_add_filter_back,..) =
-            tantivy_search(query.clone(), &mut files, Some(index_condition), None)
+            vix_search(query.clone(), &mut files, Some(index_condition), None)
                 .await
                 .map_err(|e| {
                     log::error!(
-                        "[trace_id {trace_id}] promql->search->storage: filter file list by tantivy index error: {e}"
+                        "[trace_id {trace_id}] promql->search->storage: filter file list by vix index error: {e}"
                     );
                     DataFusionError::Execution(e.to_string())
                 })?;
         log::info!(
-            "[trace_id {trace_id}] promql->search->storage: filter file list by tantivy index took: {idx_took} ms, is_add_filter_back: {is_add_filter_back}, is_full_convert: {is_full_convert}",
+            "[trace_id {trace_id}] promql->search->storage: filter file list by vix index took: {idx_took} ms, is_add_filter_back: {is_add_filter_back}, is_full_convert: {is_full_convert}",
         );
     }
     scan_stats.idx_took = idx_took as i64;
@@ -248,7 +263,8 @@ pub(crate) async fn create_context(
         target_partitions,
     };
 
-    let ctx = register_metrics_table(&session, schema.clone(), stream_name, files).await?;
+    let ctx = register_metrics_table(&session, registry_owner, schema.clone(), stream_name, files)
+        .await?;
 
     Ok(Some((
         ctx,

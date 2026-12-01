@@ -20,6 +20,7 @@ flamegraph.html
 /src/infra/data/
 /src/core/data/
 /src/search/data/
+/src/jobs/data/
 /.idea/
 /.vscode
 /.env
@@ -84,3 +85,7 @@ tests/ui-testing/.env.old
 !/.claude/skills/
 /.claude/skills/*
 !/.claude/skills/ui-architect/
+src/api_query/data/
+crates/vortex-array/target/
+crates/vortex-layout/target/
+__pycache__/

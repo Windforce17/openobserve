@@ -33,7 +33,7 @@ use config::{
     meta::triggers::{Trigger, TriggerModule, TriggerStatus},
     utils::size::bytes_to_human_readable,
 };
-use infra::runtime::{create_grpc_runtime, create_job_runtime};
+use infra::runtime::{create_grpc_runtime, create_job_runtime, create_main_runtime};
 use openobserve::{
     cli::basic::cli,
     common::{infra::cluster, meta},
@@ -95,12 +95,55 @@ use {
     o2_enterprise::enterprise::{ai, common::config::O2Config},
 };
 
+// M27: the real allocator stays underneath; the wrapper is fully inert (one
+// relaxed atomic load per alloc/dealloc) unless ZO_HEAP_PROFILE_SAMPLE_EVERY_MB
+// is set at process start (see config::heap_profile).
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: config::heap_profile::HeapProfileAlloc<mimalloc::MiMalloc> =
+    config::heap_profile::HeapProfileAlloc::new(mimalloc::MiMalloc);
 #[cfg(feature = "jemalloc")]
 #[global_allocator]
-static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+static GLOBAL: config::heap_profile::HeapProfileAlloc<tikv_jemallocator::Jemalloc> =
+    config::heap_profile::HeapProfileAlloc::new(tikv_jemallocator::Jemalloc);
+
+/// mimalloc returns freed arena memory to the OS only when one of its own
+/// code paths happens to run a purge pass: a whole page freed, a heap collect
+/// every 10,000 slow-path allocations on the owning thread, a thread exit. A
+/// process that goes quiet after a burst, or whose buffers are freed on
+/// threads that then stay idle, keeps the burst resident; 3.1.5 additionally
+/// drops pending purges outright once two arenas have different expiries
+/// (upstream mimalloc #1246). A forced pass (`mi_collect(true)`) bypasses
+/// that scheduler: it visits every arena and purges every free slice, so a
+/// dedicated OS thread forcing one on a fixed cadence makes RSS track live
+/// bytes regardless of the allocation pattern, on 3.1.5 as shipped. Harness,
+/// 2026-10-11 (6 GiB cache + 16-worker scan bursts, Linux, 3.1.5 + this
+/// thread): floor after bursts 10.2–12.0 GiB → 6.1 GiB, after dropping the
+/// cache 12.0 GiB → 0.04 GiB; a pass with nothing to purge is a bitmap walk
+/// over the arenas. (Upgrading to 3.3.2 instead was tried as `.212` and
+/// rolled back: +45 % steady-state anon RSS, see Cargo.toml.)
+#[cfg(feature = "mimalloc")]
+fn start_allocator_purge_thread(interval_secs: u64) {
+    if interval_secs == 0 {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("mimalloc-purge".into())
+        .spawn(move || {
+            // mi_collect acts through the calling thread's heap; a thread
+            // that has never allocated has none and the call is a no-op.
+            // The anchor lives for the thread's lifetime.
+            let _heap_anchor = Box::new(0u8);
+            loop {
+                std::thread::sleep(Duration::from_secs(interval_secs));
+                // SAFETY: mi_collect is thread-safe and takes no pointers;
+                // it purges free arena slices process-wide.
+                unsafe { libmimalloc_sys::mi_collect(true) };
+            }
+        })
+        .expect("spawn mimalloc-purge thread");
+}
+
 use tracing_subscriber::{
     EnvFilter, filter::LevelFilter as TracingLevelFilter, fmt::Layer, prelude::*,
 };
@@ -110,8 +153,16 @@ use tracing_subscriber::{
 #[unsafe(export_name = "malloc_conf")]
 pub static malloc_conf: &[u8] = b"prof:true,prof_active:true,lg_prof_sample:16\0";
 
-#[tokio::main]
-async fn main() -> Result<(), anyhow::Error> {
+fn main() -> Result<(), anyhow::Error> {
+    infra::diagnostics::init_from_env().map_err(anyhow::Error::msg)?;
+    create_main_runtime()?.block_on(run())
+}
+
+async fn run() -> Result<(), anyhow::Error> {
+    // M27: activate the sampling heap profiler if (and only if)
+    // ZO_HEAP_PROFILE_SAMPLE_EVERY_MB is set; no-op otherwise.
+    config::heap_profile::init();
+
     // CLI provides the path to the config file (if any)
     // In case a custom path is provided, the file will be read first
     // and config variables will be loaded.
@@ -121,6 +172,35 @@ async fn main() -> Result<(), anyhow::Error> {
     if cli::cli().await? {
         return Ok(());
     }
+
+    // Load .env/CLI configuration first; ledger errors propagate from run(),
+    // never through the legacy panic-based Config initializer or reload path.
+    let cfg = get_config();
+    let memory_ledger_config = config::QueryMemoryLedgerConfig::from_env()?;
+    config::datafusion_headroom::reserve_percent()?;
+
+    openobserve::service::search::vix::initialize_reader_compact()?;
+
+    // Validate even without mimalloc; invalid opt-in settings must fail startup.
+    let eval_reclaim = config::eval_reclaim::Settings::from_env().map_err(anyhow::Error::msg)?;
+    let park_reclaim =
+        config::allocator_reclaim::Settings::from_env().map_err(anyhow::Error::msg)?;
+    #[cfg(feature = "mimalloc")]
+    config::allocator_reclaim::register_collector(|force| unsafe {
+        libmimalloc_sys::mi_collect(force)
+    })
+    .map_err(anyhow::Error::msg)?;
+    config::eval_reclaim::initialize(eval_reclaim).map_err(anyhow::Error::msg)?;
+    config::allocator_reclaim::initialize(park_reclaim).map_err(anyhow::Error::msg)?;
+    openobserve_core::vix::register_park_hook(
+        park_reclaim
+            .enabled()
+            .then_some(config::allocator_reclaim::on_thread_park as fn()),
+    )
+    .map_err(anyhow::Error::msg)?;
+
+    #[cfg(feature = "mimalloc")]
+    start_allocator_purge_thread(get_config().common.allocator_purge_interval_secs);
 
     #[cfg(feature = "tokio-console")]
     console_subscriber::ConsoleLayer::builder()
@@ -137,8 +217,6 @@ async fn main() -> Result<(), anyhow::Error> {
             .parse::<SocketAddr>()?,
         )
         .init();
-
-    let cfg = get_config();
 
     // setup logs
     #[cfg(feature = "tokio-console")]
@@ -174,6 +252,7 @@ async fn main() -> Result<(), anyhow::Error> {
     };
 
     log::info!("Starting OpenObserve {}", config::VERSION);
+    config::memory_ledger::init(memory_ledger_config)?;
     log::info!(
         "System info: CPU cores {}, MEM total {}, Disk total {}, free {}",
         cfg.limit.real_cpu_num,
@@ -257,6 +336,24 @@ async fn main() -> Result<(), anyhow::Error> {
                 panic!("enterprise init failed: {e}");
             }
 
+            // one-time engine tunables from config (#39: fetch reduction —
+            // a bigger eager tail turns cold small-file opens into one GET;
+            // large-dictionary str_match walks verify candidates instead)
+            openobserve::service::search::vix::set_tail_fetch_size(
+                config::get_config().limit.vix_eager_tail_bytes,
+            );
+            openobserve::service::search::vix::set_walk_verify_min_bytes(
+                config::get_config().limit.vix_walk_verify_min_bytes,
+            );
+            openobserve::service::search::vix::set_source_prefix_decode(
+                config::get_config().limit.vix_source_prefix_decode,
+            );
+            // DESIGN-COLD-MISS §2 S3: one-GET cold misses on sidecars that
+            // embed the data footer
+            openobserve::service::search::vix::set_sidecar_first_open(
+                config::get_config().limit.vix_sidecar_first_open,
+            );
+
             // ingester init
             if let Err(e) = ingester::init().await {
                 job_init_tx.send(false).ok();
@@ -282,11 +379,35 @@ async fn main() -> Result<(), anyhow::Error> {
             _ = metadata::close().await;
             // flush WAL cache to disk
             _ = ingester::flush_all().await;
+            // segment-WAL (DESIGN-SEGMENT-WAL.md): the AUTHORITATIVE last
+            // ship. The flusher's own offline drain races the HTTP/gRPC
+            // shutdown grace, which keeps acking appends after it — this
+            // block only runs once both servers have stopped, so nothing can
+            // append after this flush. Deliberately unconditional (no
+            // ingest_segment_mode gate): a hot flag flip must not skip it,
+            // and it no-ops on an empty buffer.
+            if let Err(e) = segment_wal::flush_now().await {
+                log::error!(
+                    "[SEGMENT:FLUSH] shutdown flush failed, buffered segment frames are NOT durable: {e:#}"
+                );
+            }
+            // .26: upload the freshly-flushed WAL parquet to object storage
+            // before exit — scale-in must not strand data on the PVC
+            let shutdown_move = config::get_config().limit.shutdown_move_deadline;
+            if shutdown_move > 0 && config::cluster::LOCAL_NODE.is_ingester() {
+                _ = openobserve_jobs::job::run_final_move(std::time::Duration::from_secs(
+                    shutdown_move,
+                ))
+                .await;
+            }
             // flush compact offset cache to disk disk
             _ = db::compact::files::sync_cache_to_db().await;
             // flush db
             let db = infra::db::get_db().await;
             _ = db.close().await;
+            // The block tier's fill writers block this runtime's drop until
+            // their queue is closed; nothing reads through the tier now.
+            infra::cache::file_data::block::shutdown();
         });
     });
 
@@ -317,7 +438,7 @@ async fn main() -> Result<(), anyhow::Error> {
             rt.handle().clone(),
         );
 
-        let _guard = rt.enter();
+        let guard = rt.enter();
         rt.block_on(async move {
             let ret = if config::cluster::LOCAL_NODE.is_router() {
                 init_router_grpc_server(grpc_init_tx, grpc_shutdown_rx, grpc_stopped_tx).await
@@ -329,6 +450,12 @@ async fn main() -> Result<(), anyhow::Error> {
                 std::process::exit(1);
             }
         });
+        drop(guard);
+        // Dropping a runtime waits without limit for its blocking tasks; bound it so a stuck
+        // task cannot hold back the backend job shutdown (WAL flush, db close) that follows.
+        rt.shutdown_timeout(Duration::from_secs(
+            get_config().limit.grpc_runtime_shutdown_timeout,
+        ));
     });
 
     // wait for gRPC init
@@ -574,7 +701,13 @@ async fn init_common_grpc_server(
         .initial_connection_window_size(config::GRPC_HTTP2_CONNECTION_WINDOW_SIZE)
         .http2_adaptive_window(Some(cfg.grpc.http2_adaptive_window))
         .tcp_nodelay(true);
-    let ret = builder
+    let builder = infra::grpc_server::with_keepalive(
+        builder,
+        cfg.grpc.client_keepalive_interval,
+        cfg.grpc.client_keepalive_timeout,
+    );
+    let (drain_tx, drain_rx) = oneshot::channel();
+    let serve = builder
         .layer(tonic::service::InterceptorLayer::new(check_auth))
         .add_service(event_svc)
         .add_service(search_svc)
@@ -588,11 +721,17 @@ async fn init_common_grpc_server(
         .add_service(flight_svc)
         .add_service(node_svc)
         .add_service(cluster_info_svc)
-        .serve_with_shutdown(gaddr, async {
+        .serve_with_shutdown(gaddr, async move {
             shutdown_rx.await.ok();
             log::info!("gRPC server starts shutting down");
-        })
-        .await;
+            drain_tx.send(()).ok();
+        });
+    let ret = infra::grpc_server::serve_with_drain_timeout(
+        serve,
+        drain_rx,
+        Duration::from_secs(cfg.limit.grpc_runtime_shutdown_timeout),
+    )
+    .await;
     if let Err(e) = ret {
         return Err(anyhow::anyhow!("{e}"));
     }
@@ -644,16 +783,28 @@ async fn init_router_grpc_server(
         .initial_connection_window_size(config::GRPC_HTTP2_CONNECTION_WINDOW_SIZE)
         .http2_adaptive_window(Some(cfg.grpc.http2_adaptive_window))
         .tcp_nodelay(true);
-    let ret = builder
+    let builder = infra::grpc_server::with_keepalive(
+        builder,
+        cfg.grpc.client_keepalive_interval,
+        cfg.grpc.client_keepalive_timeout,
+    );
+    let (drain_tx, drain_rx) = oneshot::channel();
+    let serve = builder
         .layer(tonic::service::InterceptorLayer::new(check_auth))
         .add_service(logs_svc)
         .add_service(metrics_svc)
         .add_service(traces_svc)
-        .serve_with_shutdown(gaddr, async {
+        .serve_with_shutdown(gaddr, async move {
             shutdown_rx.await.ok();
             log::info!("gRPC server starts shutting down");
-        })
-        .await;
+            drain_tx.send(()).ok();
+        });
+    let ret = infra::grpc_server::serve_with_drain_timeout(
+        serve,
+        drain_rx,
+        Duration::from_secs(cfg.limit.grpc_runtime_shutdown_timeout),
+    )
+    .await;
     if let Err(e) = ret {
         return Err(anyhow::anyhow!("{e}"));
     }
@@ -1471,40 +1622,25 @@ mod tests {
 
     use super::*;
 
+    // setup_logs() and enable_tracing() both try to install the process-global
+    // tracing dispatcher, so they must run in ONE test with a fixed order:
+    // as separate #[test]s the loser of the install race panics ("a global
+    // default trace dispatcher has already been set") depending on scheduling.
     #[test]
     fn test_setup_logs() {
+        // Must be first in this test: asserts the install succeeds (panics on
+        // error inside .init()), so nothing may set the dispatcher before it.
         let _guard = setup_logs();
 
-        // Just verify that the guard is valid and the logs setup doesn't panic
-    }
-
-    #[test]
-    fn test_enable_tracing_error_handling() {
-        // Test that enable_tracing handles configuration errors gracefully
-        // This test verifies the function exists and can be called
-        // In a real environment, tracing setup might fail due to network issues
-
-        // We can't easily test the actual tracing setup without mocking external services
-        // But we can ensure the function signature and basic error handling work
+        // enable_tracing() is expected to fail now that a dispatcher is set
+        // (and may also fail on missing config / network); we only verify it
+        // can be called and errors are surfaced as Result / expected panics.
         let result = std::panic::catch_unwind(|| {
-            // Just verify the function can be called
             let rt = Runtime::new().unwrap();
             rt.block_on(async {
-                // This might fail in test environment due to missing config
-                // but that's expected and we're testing error handling
                 let _ = enable_tracing();
             });
         });
-
-        // The test should pass regardless of whether enable_tracing() succeeds or fails
-        // In test environments, it may fail due to:
-        // 1. Global subscriber already set by another test (when running in parallel)
-        // 2. Missing configuration
-        // 3. Network issues
-        // We're testing that it doesn't panic unexpectedly beyond expected tracing setup issues
-        // Don't assert result.is_ok() because parallel tests will fail due to global subscriber
-        // conflicts (expected in test environment when tests run in parallel)
-        // The important thing is that we can call the function without unexpected panics
         let _ = result;
     }
 

@@ -40,7 +40,8 @@ mod compactor;
 pub mod config_watcher;
 mod file_list_dump;
 pub(crate) mod files;
-mod flatten_compactor;
+/// .26 shutdown final-move — main.rs calls this after `ingester::flush_all`.
+pub use files::parquet::run_final_move;
 #[cfg(feature = "enterprise")]
 mod incidents;
 pub mod metrics;
@@ -52,6 +53,7 @@ pub(crate) mod pipeline;
 mod pipeline_error_cleanup;
 mod promql;
 mod promql_self_consume;
+mod segments;
 #[cfg(feature = "enterprise")]
 mod service_graph;
 mod session_cleanup;
@@ -295,6 +297,14 @@ pub async fn init() -> Result<(), anyhow::Error> {
 
     let cfg = config::get_config();
 
+    // Sweep leaked vix_spill scratch before any build/merge loop starts.
+    // Spill files (term spill, upload/output spools) are removed by their
+    // owners on completion, but a SIGKILL (OOM) leaks whatever was in
+    // flight, and the files survive container restarts on the pod volume —
+    // prod compactors accreted to a full 200Gi PVC (2026-08-20). At process
+    // start nothing owns the dir; writers recreate it on demand.
+    sweep_vix_spill_scratch(&cfg.common.data_dir);
+
     // init root user
     if !db::user::root_user_exists().await {
         if cfg.auth.root_user_email.is_empty()
@@ -381,11 +391,6 @@ pub async fn init() -> Result<(), anyhow::Error> {
         .await
         .expect("db version set failed");
 
-    // check tantivy _timestamp update time
-    _ = db::metas::tantivy_index::get_ttv_timestamp_updated_at().await;
-    // check tantivy secondary index update time
-    _ = db::metas::tantivy_index::get_ttv_secondary_index_updated_at().await;
-
     // Auth auditing should be done by router also
     #[cfg(feature = "enterprise")]
     if self_reporting::run_audit_publish().is_none() {
@@ -468,6 +473,8 @@ pub async fn init() -> Result<(), anyhow::Error> {
 
     // initialize metadata watcher
     tokio::task::spawn(db::schema::watch());
+    tokio::task::spawn(db::schema::watch_fields());
+    tokio::task::spawn(db::schema::reconcile_fields());
     tokio::task::spawn(db::functions::watch());
     tokio::task::spawn(db::compact::retention::watch());
     tokio::task::spawn(db::metrics::watch_prom_cluster_leader());
@@ -614,9 +621,36 @@ pub async fn init() -> Result<(), anyhow::Error> {
     }
 
     tokio::task::spawn(files::run());
+    // segment-WAL (DESIGN-SEGMENT-WAL.md): the flusher is the only path
+    // segment-mode ingest takes to object storage, and the L0 builder turns
+    // any node's uploaded segments into per-(stream, hour) L0 files. Both
+    // live HERE, not in main.rs, so every embedding of job::init() (the
+    // binary AND the e2e harness) gets them. The legacy ingester jobs above
+    // keep running — they drain any pre-flip WAL and are harmless once no
+    // new WAL is written.
+    //
+    // Deliberately NOT gated on ingest_segment_mode — only the ingest seam
+    // is. A flag-off rollback must keep building already-uploaded segments
+    // (or they strand unqueryable forever), and a hot flip ON must find the
+    // flusher already running (or acked appends pile up in a buffer nothing
+    // drains). Both are near-free when idle: the flusher ticks against an
+    // empty buffer, the builder claims from an empty table.
+    // The FLUSHER is ingest-local by definition (it drains this node's own
+    // in-memory buffer). The BUILDER is not: claims are leased in the
+    // shared table, so any node can build any node's segments. Running it
+    // on compactors too roughly triples fleet build throughput — build rate
+    // must exceed segment production with margin or the backlog grows
+    // (prod, 2026-07-31: ~25 segments/min/ingester capacity vs ~12-25/min
+    // produced was too thin), and compactors are the nodes with spare CPU
+    // and no ingest latency to protect.
+    if LOCAL_NODE.is_ingester() {
+        spawn_supervised_segment_flusher();
+    }
+    if LOCAL_NODE.is_ingester() || LOCAL_NODE.is_compactor() {
+        segments::run();
+    }
     tokio::task::spawn(stats::run());
     tokio::task::spawn(compactor::run());
-    tokio::task::spawn(flatten_compactor::run());
     #[cfg(feature = "enterprise")]
     tokio::task::spawn(service_graph::run());
     #[cfg(feature = "enterprise")]
@@ -1023,5 +1057,95 @@ pub async fn init_deferred() -> Result<(), anyhow::Error> {
         .await
         .expect("Dashboard id->org cache failed");
 
+    // Post-online index warmup (#39): queriers prefetch their
+    // consistent-hash share of the recent hours' .vix metadata so a fresh
+    // pod (ephemeral cache since the Deployment migration) serves index
+    // queries warm within minutes instead of paying cold S3 round trips
+    // per first-touch query. Spawned: readiness never waits on it.
+    if LOCAL_NODE.is_querier() {
+        tokio::task::spawn(crate::service::search::warmup::warm_recent_indexes());
+    }
+    {
+        let cfg = config::get_config();
+        if LOCAL_NODE.is_querier()
+            && cfg.common.ingest_segment_mode
+            && cfg.common.segment_prefetch_enabled
+        {
+            crate::service::search::grpc::segments_prefetch::spawn();
+        }
+    }
+
     Ok(())
+}
+
+/// Keep the segment-WAL flusher alive for the process's life: it is the only
+/// path segment-mode data takes to object storage, so a single unwind must
+/// never kill it silently (same supervision contract as the WAL mover in
+/// [`files`]). Restart on error or panic with a 5s delay; stop cleanly when
+/// the node goes offline (`run_flusher` exits Ok after a final drain).
+fn spawn_supervised_segment_flusher() {
+    tokio::task::spawn(async move {
+        loop {
+            match tokio::task::spawn(segment_wal::run_flusher()).await {
+                Ok(Ok(())) => {
+                    log::info!("[INGESTER:JOB] segment_wal::flusher exited cleanly");
+                    break;
+                }
+                Ok(Err(e)) => {
+                    log::error!(
+                        "[INGESTER:JOB] segment_wal::flusher exited with error, restarting in 5s: {e:#}"
+                    );
+                }
+                Err(e) => {
+                    log::error!(
+                        "[INGESTER:JOB] segment_wal::flusher panicked, restarting in 5s: {e}"
+                    );
+                }
+            }
+            if config::cluster::is_offline() {
+                break;
+            }
+            tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+        }
+    });
+}
+
+/// Remove the `vix_spill` scratch dir under `data_dir` wholesale.
+///
+/// Only compact merge/rebuild paths write there (upload spools, term
+/// spill), every writer `create_dir_all`s it on demand, and at process
+/// start nothing can own it — so removal is always safe at boot and is
+/// the only reclaim for files leaked by SIGKILL.
+fn sweep_vix_spill_scratch(data_dir: &str) {
+    let dir = std::path::Path::new(data_dir).join("vix_spill");
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => log::info!("swept stale vix_spill scratch at boot"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => log::warn!("failed to sweep vix_spill scratch at boot: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod vix_spill_sweep_tests {
+    use super::sweep_vix_spill_scratch;
+
+    #[test]
+    fn removes_files_and_subdirs_and_tolerates_missing() {
+        let base = tempfile::tempdir().unwrap();
+        let spill = base.path().join("vix_spill");
+        std::fs::create_dir_all(spill.join("sub")).unwrap();
+        std::fs::write(spill.join("a.upload.spool"), b"x").unwrap();
+        std::fs::write(spill.join("sub/b.vix.spool"), b"y").unwrap();
+        // unrelated sibling must survive
+        std::fs::write(base.path().join("keep.txt"), b"k").unwrap();
+
+        let data_dir = base.path().to_str().unwrap();
+        sweep_vix_spill_scratch(data_dir);
+        assert!(!spill.exists());
+        assert!(base.path().join("keep.txt").exists());
+
+        // second call: dir absent, must not error/panic
+        sweep_vix_spill_scratch(data_dir);
+        assert!(!spill.exists());
+    }
 }

@@ -18,7 +18,6 @@ enterprise = [
 ]
 cloud = ["enterprise", "o2_enterprise/cloud", "openobserve-core/cloud"]
 vectorscan = ["openobserve-core/vectorscan"]
-vortex = ["openobserve-core/vortex"]
 
 [dependencies]
 openobserve-core.workspace = true
@@ -42,7 +41,15 @@ proto.workspace = true
 regex.workspace = true
 report_server.workspace = true
 reqwest.workspace = true
+segment_wal.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tonic.workspace = true
 wal.workspace = true
+
+[dev-dependencies]
+# M12: the memory-backoff pin constructs a REAL DataFusion
+# ResourcesExhausted error to prove is_resources_exhausted matches the
+# canonical display through an anyhow context chain.
+datafusion.workspace = true
+tempfile.workspace = true

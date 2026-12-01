@@ -15,9 +15,9 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use config::{ALL_VALUES_COL_NAME, ORIGINAL_DATA_COL_NAME, datafusion::request::Request};
+use config::{ORIGINAL_DATA_COL_NAME, datafusion::request::Request};
 use datafusion::{
-    common::Result,
+    common::{Result, TableReference},
     optimizer::{
         AnalyzerRule, OptimizerRule, common_subexpr_eliminate::CommonSubexprEliminate,
         decorrelate_predicate_subquery::DecorrelatePredicateSubquery,
@@ -36,10 +36,9 @@ use datafusion::{
     physical_optimizer::{PhysicalOptimizerRule, limit_pushdown::LimitPushdown},
     physical_plan::ExecutionPlan,
     prelude::SessionContext,
-    sql::TableReference,
 };
 use hashbrown::HashSet;
-use infra::schema::get_stream_setting_index_fields;
+use infra::schema::{SchemaCache, get_stream_setting_fts_fields, unwrap_stream_settings};
 #[cfg(feature = "enterprise")]
 use {
     crate::datafusion::optimizer::context::generate_streaming_agg_rules,
@@ -55,8 +54,9 @@ use crate::{
         analyze::remove_index_fields::RemoveIndexFieldsRule,
         context::PhysicalOptimizerContext,
         logical_optimizer::{
-            add_sort_and_limit::AddSortAndLimitRule, limit_join_right_side::LimitJoinRightSide,
-            rewrite_histogram::RewriteHistogram,
+            add_sort_and_limit::AddSortAndLimitRule,
+            fuse_approx_percentiles::FuseApproxPercentiles,
+            limit_join_right_side::LimitJoinRightSide, rewrite_histogram::RewriteHistogram,
         },
         physical_optimizer::{
             distribute_analyze::optimize_distribute_analyze,
@@ -78,13 +78,13 @@ pub fn generate_analyzer_rules(sql: &Sql) -> Vec<Arc<dyn AnalyzerRule + Send + S
         sql.columns
             .iter()
             .any(|(_, columns)| columns.contains(ORIGINAL_DATA_COL_NAME)),
-        sql.columns
-            .iter()
-            .any(|(_, columns)| columns.contains(ALL_VALUES_COL_NAME)),
     ))]
 }
 
-pub fn generate_optimizer_rules(sql: &Sql) -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
+pub fn generate_optimizer_rules(
+    sql: &Sql,
+    allow_shared_percentiles: bool,
+) -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
     let cfg = config::get_config();
     let limit = if sql.limit > config::QUERY_WITH_NO_LIMIT {
         if sql.limit > 0 {
@@ -150,6 +150,9 @@ pub fn generate_optimizer_rules(sql: &Sql) -> Vec<Arc<dyn OptimizerRule + Send +
     rules.push(Arc::new(CommonSubexprEliminate::new()));
     rules.push(Arc::new(EliminateGroupByConstant::new()));
     rules.push(Arc::new(OptimizeProjections::new()));
+    if cfg.common.feature_query_shared_percentiles && allow_shared_percentiles {
+        rules.push(Arc::new(FuseApproxPercentiles::new()));
+    }
 
     // *********** custom rules ***********
     // should after ExtractEquijoinPredicate and PushDownFilter, because LimitJoinRightSide will
@@ -197,27 +200,81 @@ pub fn generate_physical_optimizer_rules(
     }
 
     // should after remote scan
+    // fast-path eligibility: v2 all-present-columns (DESIGN §2) makes every
+    // schema field a docs column of the files that carry it, so the
+    // plan-level eligibility set is the schema's fields (per-file capability
+    // probes stay the correctness backstop) — plus, for unfiltered
+    // single-field TopN/Distinct, any term-indexed string field (pilot fix
+    // B: served from the term dictionary alone, per-file capability check
+    // as backstop)
     let mut index_fields: HashMap<TableReference, HashSet<String>> = HashMap::new();
+    let mut unfiltered_index_fields: HashMap<TableReference, HashSet<String>> = HashMap::new();
     for (stream_name, schema) in sql.schemas.iter() {
-        let stream_settings = infra::schema::unwrap_stream_settings(schema.schema());
-        let idx_fields = get_stream_setting_index_fields(&stream_settings);
-        let idx_fields = idx_fields
-            .into_iter()
-            .filter_map(|index_field| {
-                if schema.contains_field(&index_field) {
-                    Some(index_field)
-                } else {
-                    None
-                }
-            })
-            .collect::<HashSet<_>>();
-        index_fields.insert(stream_name.clone(), idx_fields);
+        index_fields.insert(stream_name.clone(), stream_column_store_fields(schema));
+        unfiltered_index_fields.insert(stream_name.clone(), stream_term_index_fields(schema));
     }
-    rules.push(Arc::new(LeaderIndexOptimizerRule::new(index_fields)) as _);
+    rules.push(Arc::new(LeaderIndexOptimizerRule::new(
+        index_fields,
+        unfiltered_index_fields,
+    )) as _);
 
     rules.push(Arc::new(LimitPushdown::new()) as _);
 
     rules
+}
+
+/// Fast-path field eligibility set for a stream: EVERY schema field except
+/// the internal columns (v2 all-present-columns — a field a file carries is
+/// always a native docs column there; the per-file capability probes are
+/// the correctness backstop for files that lack the field).
+fn stream_column_store_fields(schema: &SchemaCache) -> HashSet<String> {
+    schema
+        .schema()
+        .fields()
+        .iter()
+        .filter(|f| {
+            f.name() != config::TIMESTAMP_COL_NAME
+                && f.name() != config::ID_COL_NAME
+                && f.name() != ORIGINAL_DATA_COL_NAME
+                && f.name() != vortex_index::SOURCE_COL_NAME
+        })
+        .map(|f| f.name().clone())
+        .collect()
+}
+
+/// Fields additionally eligible for the index-only TopN/Distinct fast paths
+/// when the query has no condition (pilot fix B): every string field of the
+/// schema except the internal columns and the fts fields — fts values are
+/// token-indexed only, never whole values, so their dictionaries cannot
+/// answer per-value counts. The per-file `field_value_counts` capability
+/// check is the correctness backstop.
+fn stream_term_index_fields(schema: &SchemaCache) -> HashSet<String> {
+    let settings = unwrap_stream_settings(schema.schema());
+    let fts_fields = get_stream_setting_fts_fields(&settings);
+    schema
+        .schema()
+        .fields()
+        .iter()
+        .filter(|f| {
+            matches!(
+                f.data_type(),
+                arrow_schema::DataType::Utf8
+                    | arrow_schema::DataType::LargeUtf8
+                    | arrow_schema::DataType::Utf8View
+            )
+        })
+        .map(|f| f.name())
+        .filter(|name| {
+            name.as_str() != config::TIMESTAMP_COL_NAME
+                && name.as_str() != config::ID_COL_NAME
+                && name.as_str() != ORIGINAL_DATA_COL_NAME
+                // the row-store star plan schema carries the raw `_source`
+                // column — an internal record image, never a queryable field
+                && name.as_str() != vortex_index::SOURCE_COL_NAME
+                && !fts_fields.contains(name)
+        })
+        .cloned()
+        .collect()
 }
 
 // create physical plan
@@ -230,4 +287,73 @@ pub async fn create_physical_plan(
     let plan = ctx.state().create_logical_plan(sql).await?;
     let physical_plan = ctx.state().create_physical_plan(&plan).await?;
     optimize_distribute_analyze(physical_plan)
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_schema::{DataType, Field, Schema};
+
+    use super::*;
+
+    #[test]
+    fn test_stream_column_store_fields_is_the_schema_minus_internals() {
+        // v2 all-present-columns: every non-internal schema field is
+        // column-eligible — settings play no role (the retired
+        // `column_store_fields` key in metadata is ignored)
+        let metadata = HashMap::from([(
+            "settings".to_string(),
+            r#"{"column_store_fields":["service","level"]}"#.to_string(),
+        )]);
+        let schema = Schema::new(vec![
+            Field::new("_timestamp", DataType::Int64, false),
+            Field::new("service", DataType::Utf8, false),
+            Field::new("log", DataType::Utf8, false),
+        ])
+        .with_metadata(metadata);
+
+        let fields = stream_column_store_fields(&SchemaCache::new(schema));
+        assert_eq!(
+            fields,
+            HashSet::from(["service".to_string(), "log".to_string()])
+        );
+
+        // no settings at all: same rule
+        let schema = Schema::new(vec![
+            Field::new("_timestamp", DataType::Int64, false),
+            Field::new("service", DataType::Utf8, false),
+        ]);
+        assert_eq!(
+            stream_column_store_fields(&SchemaCache::new(schema)),
+            HashSet::from(["service".to_string()])
+        );
+    }
+
+    #[test]
+    fn test_stream_term_index_fields_excludes_fts_numeric_and_internals() {
+        let metadata = HashMap::from([(
+            "settings".to_string(),
+            r#"{"full_text_search_keys":["note"],"column_store_fields":["service"]}"#.to_string(),
+        )]);
+        let schema = Schema::new(vec![
+            Field::new("_timestamp", DataType::Int64, false),
+            Field::new("_o2_id", DataType::Utf8, false),
+            Field::new("service", DataType::Utf8, false),
+            Field::new("level", DataType::Utf8, false),
+            Field::new("note", DataType::Utf8, false),
+            Field::new("code", DataType::Int64, false),
+        ])
+        .with_metadata(metadata);
+
+        let fields = stream_term_index_fields(&SchemaCache::new(schema));
+
+        // plain string fields are dictionary-eligible (column-store or not)
+        assert!(fields.contains("service"));
+        assert!(fields.contains("level"));
+        // fts fields hold tokens only; numeric and internal columns have no
+        // value terms
+        assert!(!fields.contains("note"));
+        assert!(!fields.contains("code"));
+        assert!(!fields.contains("_timestamp"));
+        assert!(!fields.contains("_o2_id"));
+    }
 }

@@ -13,17 +13,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::{
-    collections::{HashMap, HashSet},
-    io::BufReader,
-    sync::Arc,
-};
+use std::{collections::HashMap, io::BufReader, sync::Arc};
 
 use anyhow::{Result, anyhow};
 use axum::http;
 use bytes::Bytes;
 use config::{
-    TIMESTAMP_COL_NAME,
+    TIMESTAMP_COL_NAME, get_config,
     meta::{
         alerts::alert::Alert,
         promql::{HASH_LABEL, METADATA_LABEL, Metadata, NAME_LABEL, TYPE_LABEL, VALUE_LABEL},
@@ -56,7 +52,10 @@ use crate::{
             get_write_partition_key, write_file,
         },
         pipeline::batch_execution::ExecutablePipeline,
-        schema::check_for_schema,
+        schema::{
+            CanonicalizationSummary, canonicalize_field_value_into, canonicalize_record_into,
+            check_for_schema,
+        },
         self_reporting::report_request_usage_stats,
     },
 };
@@ -96,6 +95,11 @@ pub async fn ingest(
     body: Bytes,
     user: crate::common::meta::ingestion::IngestUser,
 ) -> Result<IngestionResponse> {
+    // ZO_INGEST_METRICS_DROP: acknowledge and discard before parsing the body.
+    if get_config().common.ingest_metrics_drop {
+        return Ok(IngestionResponse::new(http::StatusCode::OK.into(), vec![]));
+    }
+
     // check system resource
     if let Err(e) = check_ingestion_allowed(org_id, StreamType::Metrics, stream_name).await {
         // we do not want to log trial period expired errors
@@ -106,7 +110,14 @@ pub async fn ingest(
                 error: Some(e.to_string()),
             });
         } else {
-            log::error!("Metrics ingestion error: {e}");
+            if matches!(e, infra::errors::Error::ResourceError(_)) {
+                // resource backpressure storms: counts at info in windows,
+                // detail at debug — never per-request ERROR spam
+                ingester::admission::note_rejection(ingester::admission::REJECT_RESOURCE);
+                log::debug!("Metrics ingestion error: {e}");
+            } else {
+                log::error!("Metrics ingestion error: {e}");
+            }
             return Ok(IngestionResponse {
                 code: http::StatusCode::SERVICE_UNAVAILABLE.into(),
                 status: vec![],
@@ -123,12 +134,6 @@ pub async fn ingest(
     let mut stream_data_buf: HashMap<String, HashMap<String, SchemaRecords>> = HashMap::new();
     let mut stream_partitioning_map: HashMap<String, Vec<StreamPartition>> = HashMap::new();
 
-    // Start get user defined schema
-    let mut user_defined_schema_map: HashMap<String, Option<HashSet<String>>> = HashMap::new();
-    let mut streams_need_original_map: HashMap<String, bool> = HashMap::new();
-    let mut streams_need_all_values_map: HashMap<String, bool> = HashMap::new();
-    // End get user defined schema
-
     // associated pipeline
     let mut stream_executable_pipelines: HashMap<String, Vec<ExecutablePipeline>> = HashMap::new();
     let mut stream_pipeline_inputs: HashMap<String, Vec<(json::Value, String)>> = HashMap::new();
@@ -136,6 +141,9 @@ pub async fn ingest(
     // realtime alerts
     let mut stream_alerts_map: HashMap<String, Vec<Alert>> = HashMap::new();
     let mut stream_trigger_map: HashMap<String, Option<TriggerAlertData>> = HashMap::new();
+    let canonical_schema_enabled = get_config().common.ingest_canonical_schema;
+    let mut canonical_summary = CanonicalizationSummary::default();
+    let mut first_canonical_failure_stream = None;
 
     // records buffer
     let mut json_data_by_stream: HashMap<String, Vec<_>> = HashMap::new();
@@ -170,15 +178,6 @@ pub async fn ingest(
         }
         // End pipeline params construction
 
-        // get user defined schema
-        crate::service::ingestion::get_uds_and_original_data_streams(
-            std::slice::from_ref(&stream_param),
-            &mut user_defined_schema_map,
-            &mut streams_need_original_map,
-            &mut streams_need_all_values_map,
-        )
-        .await;
-
         // check metrics type
         if !VALID_METRICS_TYPES.contains(&metrics_type.to_lowercase().as_str()) {
             return Err(anyhow::anyhow!(
@@ -204,14 +203,28 @@ pub async fn ingest(
                     json::to_string(&metadata).unwrap(),
                 );
                 schema = schema.with_metadata(extra_metadata);
-                db::schema::merge(
-                    org_id,
-                    &stream_name,
-                    StreamType::Metrics,
-                    &schema,
-                    Some(now_micros()),
-                )
-                .await?;
+                let merged = if canonical_schema_enabled {
+                    db::schema::merge_pinned(
+                        org_id,
+                        &stream_name,
+                        StreamType::Metrics,
+                        &schema,
+                        Some(now_micros()),
+                    )
+                    .await?
+                } else {
+                    db::schema::merge(
+                        org_id,
+                        &stream_name,
+                        StreamType::Metrics,
+                        &schema,
+                        Some(now_micros()),
+                    )
+                    .await?
+                };
+                if let Some((registered_schema, _)) = merged {
+                    schema = registered_schema;
+                }
             }
             stream_schema_map.insert(stream_name.clone(), SchemaCache::new(schema));
         }
@@ -250,14 +263,10 @@ pub async fn ingest(
                 .push((value, metrics_type));
         } else {
             // get json object
-            let mut local_val = match value.take() {
+            let local_val = match value.take() {
                 json::Value::Object(val) => val,
                 _ => unreachable!(),
             };
-
-            if let Some(Some(fields)) = user_defined_schema_map.get(&stream_name) {
-                local_val = crate::service::ingestion::refactor_map(local_val, fields);
-            }
 
             // buffer to downstream processing directly
             json_data_by_stream
@@ -325,17 +334,10 @@ pub async fn ingest(
                         }
                         for (idx, mut res) in stream_pl_results {
                             // get json object
-                            let mut local_val = match res.take() {
+                            let local_val = match res.take() {
                                 json::Value::Object(v) => v,
                                 _ => unreachable!(),
                             };
-
-                            if let Some(Some(fields)) =
-                                user_defined_schema_map.get(&destination_stream)
-                            {
-                                local_val =
-                                    crate::service::ingestion::refactor_map(local_val, fields);
-                            }
 
                             // buffer to downstream processing directly
                             json_data_by_stream
@@ -350,14 +352,10 @@ pub async fn ingest(
 
         if !has_user_pipeline && !json_data_by_stream.contains_key(stream_name) {
             for (mut value, metrics_type) in records.into_iter().zip(metric_types) {
-                let mut local_val = match value.take() {
+                let local_val = match value.take() {
                     json::Value::Object(val) => val,
                     _ => unreachable!(),
                 };
-
-                if let Some(Some(fields)) = user_defined_schema_map.get(stream_name) {
-                    local_val = crate::service::ingestion::refactor_map(local_val, fields);
-                }
 
                 json_data_by_stream
                     .entry(stream_name.clone())
@@ -451,14 +449,28 @@ pub async fn ingest(
                         json::to_string(&metadata).unwrap(),
                     );
                     schema = inferred_schema.with_metadata(extra_metadata);
-                    db::schema::merge(
-                        org_id,
-                        &stream_name,
-                        StreamType::Metrics,
-                        &schema,
-                        Some(timestamp),
-                    )
-                    .await?;
+                    let merged = if canonical_schema_enabled {
+                        db::schema::merge_pinned(
+                            org_id,
+                            &stream_name,
+                            StreamType::Metrics,
+                            &schema,
+                            Some(timestamp),
+                        )
+                        .await?
+                    } else {
+                        db::schema::merge(
+                            org_id,
+                            &stream_name,
+                            StreamType::Metrics,
+                            &schema,
+                            Some(timestamp),
+                        )
+                        .await?
+                    };
+                    if let Some((registered_schema, _)) = merged {
+                        schema = registered_schema;
+                    }
                     crate::common::utils::auth::set_ownership(
                         org_id,
                         StreamType::Metrics.as_str(),
@@ -480,6 +492,32 @@ pub async fn ingest(
                 false, // is_derived is false for metrics
             )
             .await?;
+
+            if canonical_schema_enabled {
+                let canonical_schema = stream_schema_map.get(&stream_name).unwrap();
+                let had_failure = canonical_summary.first_failure.is_some();
+                canonicalize_record_into(
+                    StreamType::Metrics,
+                    canonical_schema,
+                    &mut record,
+                    &mut canonical_summary,
+                );
+
+                let hash = super::signature_without_labels(&record, &get_exclude_labels());
+                let mut hash_value = json::Value::Number(hash.into());
+                canonicalize_field_value_into(
+                    StreamType::Metrics,
+                    canonical_schema,
+                    HASH_LABEL,
+                    &mut hash_value,
+                    &mut canonical_summary,
+                );
+                if !had_failure && canonical_summary.first_failure.is_some() {
+                    first_canonical_failure_stream = Some(stream_name.clone());
+                }
+                record.insert(HASH_LABEL.to_string(), hash_value);
+            }
+            let record_str = json::to_string(&record).unwrap();
 
             // write into buffer
             let schema = stream_schema_map
@@ -537,6 +575,20 @@ pub async fn ingest(
             }
             // End check for alert trigger
         }
+    }
+
+    canonical_summary.flush_metrics(StreamType::Metrics);
+    if canonical_summary.nulled > 0 {
+        let stream_name = first_canonical_failure_stream.unwrap();
+        let failure = canonical_summary.first_failure.as_ref().unwrap();
+        log::warn!(
+            "[METRICS:JSON] canonical schema normalization for {org_id}/{stream_name}: converted {} value(s), nulled {} failed value(s); first failure field={:?}, source_type={}, target_type={}",
+            canonical_summary.converted,
+            canonical_summary.nulled,
+            failure.field,
+            failure.source_type,
+            failure.target_type,
+        );
     }
 
     // write data to wal

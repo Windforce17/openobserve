@@ -31,8 +31,8 @@ use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use hashbrown::HashMap;
 use object_store::{
     Attribute, AttributeValue, Attributes, GetOptions, GetResult, ListResult, MultipartUpload,
-    ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
-    WriteMultipart, path::Path,
+    ObjectMeta, ObjectStore, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    Result, WriteMultipart, path::Path,
 };
 use parquet::file::metadata::{FooterTail, ParquetMetaDataReader};
 
@@ -112,13 +112,13 @@ fn get_org_storage_key(org_id: &str) -> String {
 }
 
 pub async fn list(account: &str, prefix: &str) -> Result<Vec<String>> {
-    let files = MULTI_ACCOUNTS
+    // never panic here: callers run inside long-lived jobs (compactor bloom
+    // builder, GC) and handle an `Err` by skipping the step for this pass
+    MULTI_ACCOUNTS
         .list(account, Some(&prefix.into()))
         .map_ok(|meta| meta.location.to_string())
         .try_collect::<Vec<String>>()
         .await
-        .expect("Error listing files");
-    Ok(files)
 }
 
 /// List the immediate child "directories" (common prefixes) under `prefix`
@@ -176,6 +176,28 @@ pub async fn head(account: &str, file: &str) -> Result<ObjectMeta> {
     MULTI_ACCOUNTS.head(account, &file.into()).await
 }
 
+/// Whether an error (possibly wrapped/reformatted through anyhow layers)
+/// means "the object does not exist in the store" — the signal an S3
+/// lifecycle expiry leaves behind on a still-listed file (M19).
+///
+/// Checks the preserved error chain for a typed
+/// [`object_store::Error::NotFound`] first; falls back to matching the
+/// ALTERNATE-formatted text (`{e:#}` walks the chain, and layers that
+/// reformat instead of wrapping embed the inner `... not found ...`
+/// display verbatim). Timeouts / throttles / permission errors never
+/// carry either signal, so they are never misclassified.
+pub fn is_not_found_error(e: &anyhow::Error) -> bool {
+    if e.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<object_store::Error>(),
+            Some(object_store::Error::NotFound { .. })
+        )
+    }) {
+        return true;
+    }
+    format!("{e:#}").to_lowercase().contains("not found")
+}
+
 pub async fn get_bytes(account: &str, file: &str) -> Result<bytes::Bytes> {
     let data = get(account, file).await?;
     data.bytes().await
@@ -211,9 +233,8 @@ async fn put_multipart(account: &str, file: &str, data: bytes::Bytes) -> Result<
     Ok(())
 }
 
-pub async fn put_with_compliance(account: &str, file: &str, data: bytes::Bytes) -> Result<()> {
-    let cfg = get_config();
-    let attrs = match cfg.s3.provider.as_str() {
+fn compliance_attributes() -> Attributes {
+    match get_config().s3.provider.as_str() {
         "aws" | "s3" => Attributes::from_iter([(
             Attribute::StorageClass,
             AttributeValue::from("STANDARD_IA".to_string()),
@@ -227,7 +248,72 @@ pub async fn put_with_compliance(account: &str, file: &str, data: bytes::Bytes) 
             AttributeValue::from("Cool".to_string()),
         )]),
         _ => Attributes::new(),
+    }
+}
+
+/// Stream a LOCAL file to object storage without materializing it in
+/// memory: bounded multipart (16 MiB chunks, at most 4 in flight). The
+/// compactor's spooled merge outputs (multi-GB `.vix` containers) upload
+/// through this — the whole-object [`put`] would hold the container in RAM.
+pub async fn put_file(account: &str, file: &str, local_path: &std::path::Path) -> Result<()> {
+    put_file_opts(account, file, local_path, PutMultipartOptions::default()).await
+}
+
+/// [`put_file`] with the compliance storage-class attributes.
+pub async fn put_file_with_compliance(
+    account: &str,
+    file: &str,
+    local_path: &std::path::Path,
+) -> Result<()> {
+    let opts = PutMultipartOptions {
+        attributes: compliance_attributes(),
+        ..Default::default()
     };
+    put_file_opts(account, file, local_path, opts).await
+}
+
+async fn put_file_opts(
+    account: &str,
+    file: &str,
+    local_path: &std::path::Path,
+    opts: PutMultipartOptions,
+) -> Result<()> {
+    use tokio::io::AsyncReadExt;
+    const CHUNK: usize = 16 * 1024 * 1024;
+    let path = Path::from(file);
+    let upload = MULTI_ACCOUNTS
+        .put_multipart_opts(account, &path, opts)
+        .await?;
+    let mut write = WriteMultipart::new_with_chunk_size(upload, CHUNK);
+    let mut reader =
+        tokio::fs::File::open(local_path)
+            .await
+            .map_err(|e| object_store::Error::Generic {
+                store: "put_file",
+                source: format!("open local file {local_path:?}: {e}").into(),
+            })?;
+    let mut buf = vec![0u8; CHUNK];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .await
+            .map_err(|e| object_store::Error::Generic {
+                store: "put_file",
+                source: format!("read local file {local_path:?}: {e}").into(),
+            })?;
+        if n == 0 {
+            break;
+        }
+        write.wait_for_capacity(4).await?;
+        write.write(&buf[..n]);
+    }
+    write.finish().await?;
+    Ok(())
+}
+
+pub async fn put_with_compliance(account: &str, file: &str, data: bytes::Bytes) -> Result<()> {
+    let cfg = get_config();
+    let attrs = compliance_attributes();
     let multi_part_upload_size = cfg.s3.multi_part_upload_size;
     if multi_part_upload_size > 0 && multi_part_upload_size < bytes_size_in_mb(&data) as usize {
         let opts = PutMultipartOptions {
@@ -247,6 +333,36 @@ pub async fn put_with_compliance(account: &str, file: &str, data: bytes::Bytes) 
     Ok(())
 }
 
+/// Atomically create an immutable object, returning
+/// [`object_store::Error::AlreadyExists`] rather than replacing existing
+/// bytes. Generation-addressed VIX sidecars use this so an identifier
+/// collision can never mutate another query's object.
+///
+/// This intentionally uses one conditional PUT instead of multipart upload:
+/// multipart completion has no portable create-only precondition across the
+/// supported object stores. VIX sidecars are already resident `Bytes`, so
+/// this adds no process-memory copy.
+pub async fn put_if_absent(
+    account: &str,
+    file: &str,
+    data: bytes::Bytes,
+    compliance: bool,
+) -> Result<()> {
+    let opts = PutOptions {
+        mode: PutMode::Create,
+        attributes: if compliance {
+            compliance_attributes()
+        } else {
+            Attributes::new()
+        },
+        ..Default::default()
+    };
+    MULTI_ACCOUNTS
+        .put_opts(account, &file.into(), data.into(), opts)
+        .await?;
+    Ok(())
+}
+
 async fn put_multipart_opts(
     account: &str,
     file: &str,
@@ -261,6 +377,16 @@ async fn put_multipart_opts(
     write.write(data.as_bytes());
     write.finish().await?;
     Ok(())
+}
+
+/// Delete one object and surface failures. Missing objects are already in
+/// the desired state. Retirement/outbox consumers use this instead of
+/// [`del`], whose legacy bulk contract logs per-object errors.
+pub async fn delete(account: &str, file: &str) -> Result<()> {
+    match MULTI_ACCOUNTS.delete(account, &Path::from(file)).await {
+        Ok(_) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// Delete files from the object store.
@@ -534,5 +660,35 @@ mod tests {
         let b = bytes::Bytes::from(data);
         let result = bytes_size_in_mb(&b);
         assert!((result - 1.0).abs() < 1e-9);
+    }
+
+    /// M19: not-found classification across the wrapping styles errors
+    /// really travel through — typed chain, contexted chain, reformatted
+    /// text — and never on other error classes.
+    #[test]
+    fn test_is_not_found_error_classification() {
+        let not_found = || object_store::Error::NotFound {
+            path: "files/o/logs/s/2021/01/02/00/a.vix".to_string(),
+            source: Box::new(std::io::Error::new(std::io::ErrorKind::NotFound, "expired")),
+        };
+        // typed, direct
+        assert!(is_not_found_error(&anyhow::Error::from(not_found())));
+        // typed, under context layers (chain preserved)
+        let contexted = anyhow::Error::from(not_found())
+            .context("open docs blob")
+            .context("merge input fetch");
+        assert!(is_not_found_error(&contexted));
+        // reformatted (chain broken, display text embedded)
+        let reformatted = anyhow::anyhow!("vix open failed: {}", not_found());
+        assert!(is_not_found_error(&reformatted));
+        // other classes never classify
+        assert!(!is_not_found_error(&anyhow::anyhow!(
+            "vix range fetch timed out after 30s (ZO_VIX_FETCH_TIMEOUT)"
+        )));
+        let generic = object_store::Error::Generic {
+            store: "s3",
+            source: Box::new(std::io::Error::other("503 slow down")),
+        };
+        assert!(!is_not_found_error(&anyhow::Error::from(generic)));
     }
 }

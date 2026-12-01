@@ -37,8 +37,8 @@ use config::{
 use futures::StreamExt;
 use infra::{
     cluster::get_node_from_consistent_hash,
-    errors, file_list as infra_file_list,
-    file_list::FileRecord,
+    errors,
+    file_list::{self as infra_file_list, DumpJobRecord, FileListJobStatus, FileRecord},
     schema::{STREAM_SCHEMAS_LATEST, SchemaCache, get_partition_time_level, get_settings},
 };
 use itertools::Itertools;
@@ -47,13 +47,15 @@ use tokio::sync::mpsc;
 
 use crate::service::{db, file_list_dump::*};
 
-#[derive(Clone)]
 pub struct DumpJob {
     pub org_id: String,
     pub stream_type: StreamType,
     pub stream_name: String,
     pub job_id: i64,
     pub offset: i64,
+    pub lease_generation: i64,
+    pub cancel: super::worker::MergeCancellation,
+    pub lease: super::worker::JobLeaseGuard,
 }
 
 // compactor dump run steps:
@@ -63,34 +65,89 @@ pub struct DumpJob {
 //    check_running_jobs.
 // 3. if one job wasn't update for a long time, we will reset the node to empty and another job will
 //    pick it up
+async fn transition_dump_claim(
+    job: &DumpJobRecord,
+    cancel: &super::worker::MergeCancellation,
+    dumped: bool,
+    outcome: &'static str,
+) {
+    match infra_file_list::set_job_dumped_status_owned(
+        job.id,
+        &LOCAL_NODE.uuid,
+        job.lease_generation,
+        dumped,
+    )
+    .await
+    {
+        Ok(true) => log::info!(
+            "[COMPACTOR::DUMP] claim completed job_id={} generation={} outcome={outcome}",
+            job.id,
+            job.lease_generation,
+        ),
+        Ok(false) => {
+            cancel.cancel();
+            log::warn!(
+                "[COMPACTOR::DUMP] claim transition missed ownership job_id={} generation={} outcome={outcome}",
+                job.id,
+                job.lease_generation,
+            );
+        }
+        Err(e) => log::error!(
+            "[COMPACTOR::DUMP] claim transition failed job_id={} generation={} outcome={outcome}: {e}",
+            job.id,
+            job.lease_generation,
+        ),
+    }
+}
+
 pub async fn run(tx: mpsc::Sender<DumpJob>) -> Result<(), anyhow::Error> {
     let cfg = get_config();
-    let jobs =
-        infra_file_list::get_pending_dump_jobs(&LOCAL_NODE.uuid, cfg.compact.batch_size).await?;
+    let claim_limit = cfg
+        .compact
+        .batch_size
+        .max(0)
+        .min(cfg.limit.file_merge_thread_num.max(1) as i64);
+    let jobs = infra_file_list::get_pending_dump_jobs(&LOCAL_NODE.uuid, claim_limit).await?;
     if jobs.is_empty() {
         return Ok(());
     }
 
     let now = now();
     let data_lifecycle_end = now - Duration::try_days(cfg.compact.data_retention_days).unwrap();
+    let ttl = std::cmp::max(60, cfg.compact.job_run_timeout / 4) as u64;
 
-    // check jobs before dumping
-    let mut need_release_ids = Vec::new();
-    let mut need_done_ids = Vec::new();
-    let mut dump_jobs = Vec::with_capacity(jobs.len());
-    for (job_id, stream, offset) in jobs.iter() {
-        // if the stream partition_time_level is daily we only allow one compactor
-        let columns = stream.split('/').collect::<Vec<&str>>();
-        assert_eq!(columns.len(), 3);
+    let mut claimed_jobs = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        let cancel = super::worker::MergeCancellation::default();
+        let lease = super::worker::JobLeaseGuard::spawn(
+            job.id,
+            LOCAL_NODE.uuid.clone(),
+            job.lease_generation,
+            FileListJobStatus::Done,
+            ttl,
+            cfg.compact.job_run_timeout.max(1) as u64,
+            cancel.clone(),
+        );
+        claimed_jobs.push((job, cancel, lease));
+    }
+
+    let mut dump_jobs = Vec::with_capacity(claimed_jobs.len());
+
+    for (job, cancel, lease) in claimed_jobs {
+        let columns = job.stream.split('/').collect::<Vec<&str>>();
+        if columns.len() != 3 {
+            transition_dump_claim(&job, &cancel, true, "invalid_stream").await;
+            continue;
+        }
         let org_id = columns[0].to_string();
         let stream_type = StreamType::from(columns[1]);
         let stream_name = columns[2].to_string();
         if stream_type == StreamType::Filelist {
-            need_done_ids.push(*job_id); // we don't dump for file_list stream
+            transition_dump_claim(&job, &cancel, true, "filelist_stream").await;
             continue;
         }
-        if !super::is_past_hour(*offset) {
-            need_done_ids.push(*job_id); // the data is not past hour, need to wait
+        if !super::is_past_hour(job.offsets) {
+            transition_dump_claim(&job, &cancel, true, "open_hour").await;
             continue;
         }
         let stream_settings = get_settings(&org_id, &stream_name, stream_type)
@@ -103,13 +160,12 @@ pub async fn run(tx: mpsc::Sender<DumpJob>) -> Result<(), anyhow::Error> {
         } else {
             data_lifecycle_end
         };
-        if *offset <= stream_data_retention_end.timestamp_micros() {
-            need_done_ids.push(*job_id); // the data will be deleted by retention, just skip
+        if job.offsets <= stream_data_retention_end.timestamp_micros() {
+            transition_dump_claim(&job, &cancel, true, "retention_skip").await;
             continue;
         }
-        // check if we are allowed to merge or just skip
         if db::compact::retention::is_deleting_stream(&org_id, stream_type, &stream_name, None) {
-            need_done_ids.push(*job_id); // the data will be deleted by retention, just skip
+            transition_dump_claim(&job, &cancel, true, "deleting_stream").await;
             continue;
         }
         if partition_time_level == PartitionTimeLevel::Daily {
@@ -117,19 +173,20 @@ pub async fn run(tx: mpsc::Sender<DumpJob>) -> Result<(), anyhow::Error> {
             let Some(node_name) =
                 get_node_from_consistent_hash(&stream_name, &Role::Compactor, None).await
             else {
-                continue; // no compactor node
+                transition_dump_claim(&job, &cancel, false, "no_daily_owner").await;
+                continue;
             };
             if LOCAL_NODE.name.ne(&node_name) {
-                need_release_ids.push(*job_id); // not this node
+                transition_dump_claim(&job, &cancel, false, "daily_owner_reject").await;
                 continue;
             }
 
             // check if already running a job for this stream
-            if db::compact::stream::is_running(stream) {
-                need_release_ids.push(*job_id); // another job is running
+            if db::compact::stream::is_running(&job.stream) {
+                transition_dump_claim(&job, &cancel, false, "stream_busy").await;
                 continue;
             } else {
-                db::compact::stream::set_running(stream);
+                db::compact::stream::set_running(&job.stream);
             }
         }
         // collect the dump jobs
@@ -137,65 +194,97 @@ pub async fn run(tx: mpsc::Sender<DumpJob>) -> Result<(), anyhow::Error> {
             org_id,
             stream_type,
             stream_name,
-            job_id: *job_id,
-            offset: *offset,
+            job_id: job.id,
+            offset: job.offsets,
+            lease_generation: job.lease_generation,
+            cancel,
+            lease,
         });
     }
 
-    if !need_release_ids.is_empty() {
-        // release those jobs
-        if let Err(e) = infra_file_list::set_job_dumped_status(&need_release_ids, false).await {
-            log::error!("[COMPACTOR::DUMP] set_job_dumped_status failed: {e}");
-        }
-    }
-
-    if !need_done_ids.is_empty() {
-        // set those jobs to done
-        if let Err(e) = infra_file_list::set_job_dumped_status(&need_done_ids, true).await {
-            log::error!("[COMPACTOR::DUMP] set_job_dumped_status failed: {e}");
-        }
-    }
-
-    // create a thread to keep updating the job status
-    //
-    // Update job status (updated_at) to prevent pickup by another node
-    // convert job_timeout from secs to micros, and check 1/4 of job_timeout
-    // why 1/4 of job_run_timeout?
-    // because the timeout is for the entire job, we need to update the job status
-    // before it timeout, using 1/2 might still risk a timeout, so we use 1/4 for safety
-    let ttl = std::cmp::max(60, cfg.compact.job_run_timeout / 4) as u64;
-    let job_ids = dump_jobs.iter().map(|job| job.job_id).collect::<Vec<_>>();
-    let (_tx, mut rx) = mpsc::channel::<()>(1);
-    tokio::task::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = tokio::time::sleep(tokio::time::Duration::from_secs(ttl)) => {}
-                _ = rx.recv() => {
-                    log::debug!("[COMPACTOR::DUMP] update_running_jobs done");
-                    return;
-                }
-            }
-            if let Err(e) = infra_file_list::update_running_jobs(&job_ids).await {
-                log::error!("[COMPACTOR::DUMP] update_job_status failed: {e}");
-            }
-        }
-    });
-
     for job in dump_jobs {
-        if let Err(e) = tx.send(job.clone()).await {
+        if let Err(e) = tx.send(job).await {
+            let unsent = e.0;
             log::error!(
-                "[COMPACTOR::DUMP] error in sending dump job to worker thread for [{}/{}/{}] offset {}: {e}",
-                job.org_id,
-                job.stream_type,
-                job.stream_name,
-                job.offset,
+                "[COMPACTOR::DUMP] dispatch failed job_id={} generation={}",
+                unsent.job_id,
+                unsent.lease_generation,
             );
+            let stream = format!(
+                "{}/{}/{}",
+                unsent.org_id,
+                unsent.stream_type.as_str(),
+                unsent.stream_name,
+            );
+            crate::service::db::compact::stream::clear_running(&stream);
+            drop(unsent.lease);
+            match infra_file_list::set_job_dumped_status_owned(
+                unsent.job_id,
+                &LOCAL_NODE.uuid,
+                unsent.lease_generation,
+                false,
+            )
+            .await
+            {
+                Ok(true) => log::info!(
+                    "[COMPACTOR::DUMP] claim completed job_id={} generation={} outcome=send_failure",
+                    unsent.job_id,
+                    unsent.lease_generation,
+                ),
+                Ok(false) => {
+                    unsent.cancel.cancel();
+                    log::warn!(
+                        "[COMPACTOR::DUMP] send failure release missed ownership job_id={} generation={}",
+                        unsent.job_id,
+                        unsent.lease_generation,
+                    );
+                }
+                Err(release_error) => log::error!(
+                    "[COMPACTOR::DUMP] send failure release failed job_id={} generation={}: {release_error}",
+                    unsent.job_id,
+                    unsent.lease_generation,
+                ),
+            }
         }
     }
     Ok(())
 }
 
+async fn finish_dump_job(job: &DumpJob, outcome: &'static str) -> Result<(), anyhow::Error> {
+    match infra_file_list::set_job_dumped_status_owned(
+        job.job_id,
+        &LOCAL_NODE.uuid,
+        job.lease_generation,
+        true,
+    )
+    .await
+    {
+        Ok(true) => {
+            log::info!(
+                "[COMPACTOR::DUMP] job completed job_id={} generation={} outcome={outcome}",
+                job.job_id,
+                job.lease_generation,
+            );
+            Ok(())
+        }
+        Ok(false) => {
+            job.cancel.cancel();
+            Err(anyhow::anyhow!(
+                "dump job {} generation {} lost ownership before completion",
+                job.job_id,
+                job.lease_generation,
+            ))
+        }
+        Err(e) => Err(anyhow::anyhow!(
+            "set_job_dumped_status_owned failed for job {} generation {}: {e}",
+            job.job_id,
+            job.lease_generation,
+        )),
+    }
+}
+
 pub async fn dump(job: &DumpJob) -> Result<(), anyhow::Error> {
+    job.cancel.check("dump start")?;
     let start = std::time::Instant::now();
     let stream = format!("{}/{}/{}", job.org_id, job.stream_type, job.stream_name);
     log::debug!(
@@ -240,13 +329,9 @@ pub async fn dump(job: &DumpJob) -> Result<(), anyhow::Error> {
         (start_time, end_time),
     )
     .await?;
+    job.cancel.check("dump file-list query")?;
     if files.is_empty() {
-        if let Err(e) = infra_file_list::set_job_dumped_status(&[job.job_id], true).await {
-            log::error!(
-                "[COMPACTOR::DUMP] error in setting dumped = true for job with id {}, error: {e}",
-                job.job_id,
-            );
-        }
+        finish_dump_job(job, "empty_stream").await?;
         log::debug!(
             "[COMPACTOR::DUMP] no files to dump for stream [{}/{}/{}] offset [{start_time},{end_time}]",
             job.org_id,
@@ -315,8 +400,13 @@ pub async fn dump(job: &DumpJob) -> Result<(), anyhow::Error> {
         stats.doc_time_min = 0;
     }
 
-    // generate the dump file
-    let ids: Vec<i64> = files.iter().map(|r| r.id).collect();
+    // Snapshot identity used to fence deletion after the dump object upload.
+    // The date travels with each row so the DB layer can partition-prune its
+    // delete statements.
+    let expected = files
+        .iter()
+        .map(|r| (r.id, r.index_generation, r.index_size, r.date.clone()))
+        .collect::<Vec<_>>();
     let dump_file = match generate_dump(
         &job.org_id,
         job.stream_type,
@@ -333,31 +423,48 @@ pub async fn dump(job: &DumpJob) -> Result<(), anyhow::Error> {
         }
     };
 
-    if let Some(dump_file) = dump_file {
-        // update the entries in db
-        let records = dump_file.meta.records;
-        let file_name = dump_file.key.clone();
-        infra_file_list::update_dump_records(&dump_file, &ids).await?;
-
-        // insert dump stats
-        if let Err(e) = infra_file_list::insert_dump_stats(&file_name, &stats).await {
-            log::error!("[COMPACTOR::DUMP] error inserting dump stats for {file_name}: {e}");
-        }
-
-        infra_file_list::set_job_dumped_status(&[job.job_id], true).await?;
-
-        log::info!(
-            "[COMPACTOR::DUMP] successfully dumped {records} records to file {file_name}, took: {} ms",
-            start.elapsed().as_millis(),
-        );
-    } else {
-        log::error!(
-            "[COMPACTOR::DUMP] failed to generate dump file for stream [{}/{}/{}] offset [{start_time},{end_time}]",
+    let Some(dump_file) = dump_file else {
+        return Err(anyhow::anyhow!(
+            "failed to generate dump file for stream [{}/{}/{}] offset [{start_time},{end_time}]",
             job.org_id,
             job.stream_type,
             job.stream_name,
-        );
+        ));
+    };
+
+    // Fence the irreversible file-list update against the exact dump claim
+    // generation. A stale dumper may leave an uploaded object, but it must
+    // never move rows after a newer owner has taken the job.
+    let owned = infra_file_list::touch_job_lease(
+        job.job_id,
+        &LOCAL_NODE.uuid,
+        job.lease_generation,
+        FileListJobStatus::Done,
+    )
+    .await?;
+    if !owned {
+        job.cancel.cancel();
+        return Err(anyhow::anyhow!(
+            "dump job {} generation {} lost ownership before commit",
+            job.job_id,
+            job.lease_generation,
+        ));
     }
+    job.cancel.check("dump commit")?;
+
+    let records = dump_file.meta.records;
+    let file_name = dump_file.key.clone();
+    infra_file_list::update_dump_records(&dump_file, &expected).await?;
+
+    if let Err(e) = infra_file_list::insert_dump_stats(&file_name, &stats).await {
+        log::error!("[COMPACTOR::DUMP] error inserting dump stats for {file_name}: {e}");
+    }
+    finish_dump_job(job, "dumped").await?;
+
+    log::info!(
+        "[COMPACTOR::DUMP] successfully dumped {records} records to file {file_name}, took: {} ms",
+        start.elapsed().as_millis(),
+    );
 
     Ok(())
 }
@@ -441,23 +548,26 @@ pub async fn delete_by_time_range(
         }
     }
 
-    // Create deleted items for file_list_deleted table
-    let mut del_items: Vec<_> = files_to_delete
-        .iter()
-        .map(|f| FileListDeleted {
+    // Data tombstones carry their active generation so delayed deletion can
+    // derive the exact immutable sidecar without a duplicate tombstone.
+    let mut del_items = Vec::with_capacity(files_to_delete.len());
+    for file in &files_to_delete {
+        del_items.push(FileListDeleted {
             id: 0,
-            account: f.account.to_string(),
-            file: format!("files/{}/{}/{}", f.stream, f.date, f.file),
+            account: file.account.clone(),
+            file: format!("files/{}/{}/{}", file.stream, file.date, file.file),
+            index_generation: file.index_generation,
             index_file: false,
             flattened: false,
-        })
-        .collect();
+        });
+    }
 
     // we also need to delete the dump files
     del_items.extend(dump_files.iter().map(|f| FileListDeleted {
         id: 0,
         account: f.account.to_string(),
         file: f.key.clone(),
+        index_generation: 0,
         index_file: false,
         flattened: false,
     }));
@@ -478,25 +588,64 @@ pub async fn delete_by_time_range(
         items.extend(new_dump_files.clone());
     }
 
-    // Insert deleted items into file_list_deleted table with retry logic
+    // Move dump rows and enqueue their objects with bounded retries. A
+    // generation conflict cannot succeed for this immutable snapshot: abort
+    // so the retention pass re-reads instead of reporting false success.
+    const MAX_ATTEMPTS: usize = 5;
     let mut mark_deleted_done = false;
-    for _ in 0..5 {
-        if !mark_deleted_done && let Err(e) = infra::file_list::batch_process(&items).await {
-            log::error!("[FILE_LIST_DUMP] batch_process to db failed, retrying: {e}");
-            tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-            continue;
+    let mut committed = false;
+    let mut last_error = None;
+    for attempt in 1..=MAX_ATTEMPTS {
+        if !mark_deleted_done {
+            match infra::file_list::batch_process(&items).await {
+                Ok(()) => mark_deleted_done = true,
+                Err(e) => {
+                    let deterministic = e.is_deterministic_db_error();
+                    last_error = Some(e.to_string());
+                    if deterministic {
+                        return Err(e.into());
+                    }
+                    log::error!(
+                        "[FILE_LIST_DUMP] batch_process failed (attempt \
+                         {attempt}/{MAX_ATTEMPTS}): {e}"
+                    );
+                    if attempt < MAX_ATTEMPTS {
+                        tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+                    }
+                    continue;
+                }
+            }
         }
-        mark_deleted_done = true;
 
-        if let Err(e) =
-            infra::file_list::batch_add_deleted(org_id, Utc::now().timestamp_micros(), &del_items)
-                .await
+        match infra::file_list::batch_add_deleted(org_id, Utc::now().timestamp_micros(), &del_items)
+            .await
         {
-            log::error!("[FILE_LIST_DUMP] batch_add_deleted to db failed, retrying: {e}");
-            tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-            continue;
+            Ok(()) => {
+                committed = true;
+                break;
+            }
+            Err(e) => {
+                let deterministic = e.is_deterministic_db_error();
+                last_error = Some(e.to_string());
+                if deterministic {
+                    return Err(e.into());
+                }
+                log::error!(
+                    "[FILE_LIST_DUMP] batch_add_deleted failed (attempt \
+                     {attempt}/{MAX_ATTEMPTS}): {e}"
+                );
+                if attempt < MAX_ATTEMPTS {
+                    tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+                }
+            }
         }
-        break;
+    }
+    if !committed {
+        return Err(anyhow::anyhow!(
+            "[FILE_LIST_DUMP] deletion bookkeeping exhausted {MAX_ATTEMPTS} attempts: {}",
+            last_error.unwrap_or_else(|| "unknown error".to_string())
+        )
+        .into());
     }
 
     // Handle dump_stats: delete old and insert new if needed
@@ -594,6 +743,7 @@ async fn generate_dump(
         original_size: buf.len() as i64,
         compressed_size: buf.len() as i64,
         index_size: 0,
+        index_generation: 0,
         flattened: false,
         bloom_ver: 0,
     };
@@ -610,6 +760,8 @@ async fn generate_dump(
         deleted: false,
         selection: None,
         row_group_size: None,
+        selection_exact: false,
+        native_predicate: Default::default(),
     };
 
     Ok(Some(dump_file))
@@ -741,6 +893,7 @@ fn create_record_batch(files: Vec<FileRecord>) -> Result<RecordBatch, errors::Er
     let mut field_original_size = Int64Builder::with_capacity(batch_size);
     let mut field_compressed_size = Int64Builder::with_capacity(batch_size);
     let mut field_index_size = Int64Builder::with_capacity(batch_size);
+    let mut field_index_generation = Int64Builder::with_capacity(batch_size);
     let mut field_bloom_ver = Int64Builder::with_capacity(batch_size);
     let mut field_flattened = BooleanBuilder::with_capacity(batch_size);
     let mut field_updated_at = Int64Builder::with_capacity(batch_size);
@@ -759,6 +912,7 @@ fn create_record_batch(files: Vec<FileRecord>) -> Result<RecordBatch, errors::Er
         field_original_size.append_value(file.original_size);
         field_compressed_size.append_value(file.compressed_size);
         field_index_size.append_value(file.index_size);
+        field_index_generation.append_value(file.index_generation);
         field_bloom_ver.append_value(file.bloom_ver);
         field_flattened.append_value(file.flattened);
         field_updated_at.append_value(file.updated_at);
@@ -781,6 +935,7 @@ fn create_record_batch(files: Vec<FileRecord>) -> Result<RecordBatch, errors::Er
             Arc::new(field_original_size.finish()),
             Arc::new(field_compressed_size.finish()),
             Arc::new(field_index_size.finish()),
+            Arc::new(field_index_generation.finish()),
             Arc::new(field_bloom_ver.finish()),
             Arc::new(field_updated_at.finish()),
         ],
@@ -794,113 +949,6 @@ mod tests {
 
     use super::*;
 
-    // ---- DumpJob ----
-
-    #[test]
-    fn test_dump_job_creation() {
-        let job = DumpJob {
-            org_id: "test_org".to_string(),
-            stream_type: StreamType::Logs,
-            stream_name: "test_stream".to_string(),
-            job_id: 123,
-            offset: 1000000,
-        };
-
-        assert_eq!(job.org_id, "test_org");
-        assert_eq!(job.stream_type, StreamType::Logs);
-        assert_eq!(job.stream_name, "test_stream");
-        assert_eq!(job.job_id, 123);
-        assert_eq!(job.offset, 1000000);
-    }
-
-    #[test]
-    fn test_dump_job_clone() {
-        let job = DumpJob {
-            org_id: "test_org".to_string(),
-            stream_type: StreamType::Metrics,
-            stream_name: "metric_stream".to_string(),
-            job_id: 456,
-            offset: 2000000,
-        };
-
-        let cloned = job.clone();
-        assert_eq!(cloned.org_id, job.org_id);
-        assert_eq!(cloned.stream_type, job.stream_type);
-        assert_eq!(cloned.stream_name, job.stream_name);
-        assert_eq!(cloned.job_id, job.job_id);
-        assert_eq!(cloned.offset, job.offset);
-    }
-
-    #[test]
-    fn test_dump_job_traces_stream_type() {
-        let job = DumpJob {
-            org_id: "org".to_string(),
-            stream_type: StreamType::Traces,
-            stream_name: "trace_stream".to_string(),
-            job_id: 1,
-            offset: 100,
-        };
-        assert_eq!(job.stream_type, StreamType::Traces);
-    }
-
-    #[test]
-    fn test_dump_job_zero_offset() {
-        let job = DumpJob {
-            org_id: "org".to_string(),
-            stream_type: StreamType::Logs,
-            stream_name: "stream".to_string(),
-            job_id: 0,
-            offset: 0,
-        };
-        assert_eq!(job.job_id, 0);
-        assert_eq!(job.offset, 0);
-    }
-
-    #[test]
-    fn test_dump_job_negative_offset() {
-        // offsets can technically be any i64
-        let job = DumpJob {
-            org_id: "org".to_string(),
-            stream_type: StreamType::Logs,
-            stream_name: "stream".to_string(),
-            job_id: 99,
-            offset: -1,
-        };
-        assert_eq!(job.offset, -1);
-    }
-
-    #[test]
-    fn test_dump_job_max_values() {
-        let job = DumpJob {
-            org_id: "org".to_string(),
-            stream_type: StreamType::Metrics,
-            stream_name: "stream".to_string(),
-            job_id: i64::MAX,
-            offset: i64::MAX,
-        };
-        assert_eq!(job.job_id, i64::MAX);
-        assert_eq!(job.offset, i64::MAX);
-    }
-
-    #[test]
-    fn test_dump_job_clone_independence() {
-        // Modifying the original should not affect the clone (String fields are value types)
-        let original = DumpJob {
-            org_id: "original_org".to_string(),
-            stream_type: StreamType::Logs,
-            stream_name: "original_stream".to_string(),
-            job_id: 1,
-            offset: 100,
-        };
-        let mut cloned = original.clone();
-        cloned.job_id = 999;
-        cloned.offset = 9999;
-        assert_eq!(original.job_id, 1);
-        assert_eq!(original.offset, 100);
-    }
-
-    // ---- create_record_batch ----
-
     #[test]
     fn test_dump_create_record_batch_empty() {
         let files: Vec<FileRecord> = vec![];
@@ -909,7 +957,7 @@ mod tests {
         assert!(result.is_ok());
         let batch = result.unwrap();
         assert_eq!(batch.num_rows(), 0);
-        assert_eq!(batch.num_columns(), 16);
+        assert_eq!(batch.num_columns(), 17);
     }
 
     #[test]
@@ -929,6 +977,7 @@ mod tests {
             original_size: 10000,
             compressed_size: 5000,
             index_size: 500,
+            index_generation: 0,
             bloom_ver: 0,
             updated_at: 1100,
         };
@@ -939,7 +988,7 @@ mod tests {
         assert!(result.is_ok());
         let batch = result.unwrap();
         assert_eq!(batch.num_rows(), 1);
-        assert_eq!(batch.num_columns(), 16);
+        assert_eq!(batch.num_columns(), 17);
 
         // Verify column values
         let id_col = batch
@@ -989,6 +1038,7 @@ mod tests {
                 original_size: 10000,
                 compressed_size: 5000,
                 index_size: 500,
+                index_generation: 0,
                 bloom_ver: 0,
                 updated_at: 1100,
             },
@@ -1007,6 +1057,7 @@ mod tests {
                 original_size: 20000,
                 compressed_size: 10000,
                 index_size: 1000,
+                index_generation: 0,
                 bloom_ver: 0,
                 updated_at: 2100,
             },
@@ -1025,6 +1076,7 @@ mod tests {
                 original_size: 30000,
                 compressed_size: 15000,
                 index_size: 1500,
+                index_generation: 0,
                 bloom_ver: 0,
                 updated_at: 3100,
             },
@@ -1082,6 +1134,7 @@ mod tests {
             original_size: 500000,
             compressed_size: 250000,
             index_size: 25000,
+            index_generation: 0,
             bloom_ver: 0,
             updated_at: 1234568000,
         };
@@ -1124,6 +1177,7 @@ mod tests {
             original_size: 10000,
             compressed_size: 5000,
             index_size: 500,
+            index_generation: 0,
             bloom_ver: 0,
             updated_at: 1100,
         };
@@ -1150,6 +1204,7 @@ mod tests {
             "original_size",
             "compressed_size",
             "index_size",
+            "index_generation",
             "bloom_ver",
             "updated_at",
         ];
@@ -1179,6 +1234,7 @@ mod tests {
             original_size: 0,
             compressed_size: 0,
             index_size: 0,
+            index_generation: 0,
             bloom_ver: 0,
             updated_at: 0,
         };
@@ -1220,6 +1276,7 @@ mod tests {
             original_size: i64::MAX,
             compressed_size: i64::MAX,
             index_size: i64::MAX,
+            index_generation: 0,
             bloom_ver: 0,
             updated_at: i64::MAX,
         };
@@ -1261,6 +1318,7 @@ mod tests {
                 original_size: 1024,
                 compressed_size: 512,
                 index_size: 64,
+                index_generation: 0,
                 bloom_ver: 0,
                 updated_at: i * 1000 + 1000,
             })
@@ -1299,6 +1357,7 @@ mod tests {
                 original_size: 2048,
                 compressed_size: 1024,
                 index_size: 128,
+                index_generation: 0,
                 bloom_ver: 0,
                 updated_at: 3000,
             })
@@ -1336,6 +1395,7 @@ mod tests {
             original_size: 100,
             compressed_size: 50,
             index_size: 5,
+            index_generation: 0,
             bloom_ver: 0,
             updated_at: 200,
         };
@@ -1369,6 +1429,7 @@ mod tests {
             original_size: 0,
             compressed_size: 0,
             index_size: 0,
+            index_generation: 0,
             bloom_ver: 0,
             updated_at: 0,
         };
@@ -1409,6 +1470,7 @@ mod tests {
             original_size: 100_000,
             compressed_size: 40_000,
             index_size: 5_000,
+            index_generation: 0,
             bloom_ver: 0,
             updated_at: 9999,
         };
@@ -1438,13 +1500,19 @@ mod tests {
             .unwrap();
         assert_eq!(idx_col.value(0), 5_000);
 
-        // bloom_ver was inserted at index 14 between index_size (13) and updated_at (15).
-        let upd_col = batch
-            .column(15)
+        let generation_col = batch
+            .column(14)
             .as_any()
             .downcast_ref::<Int64Array>()
             .unwrap();
-        assert_eq!(upd_col.value(0), 9999);
+        assert_eq!(generation_col.value(0), 0);
+
+        let updated_col = batch
+            .column(16)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(updated_col.value(0), 9999);
     }
 
     #[test]
@@ -1466,6 +1534,7 @@ mod tests {
                 original_size: i * 1000,
                 compressed_size: i * 500,
                 index_size: i * 50,
+                index_generation: 0,
                 bloom_ver: 0,
                 updated_at: i * 100 + 100,
             })
@@ -1496,13 +1565,13 @@ mod tests {
             original_size: 25_000,
             compressed_size: 12_500,
             index_size: 1_250,
+            index_generation: 42,
             bloom_ver: 0,
             updated_at: 20_001,
         };
 
         let batch = create_record_batch(vec![original.clone()]).unwrap();
         let recovered = crate::service::file_list_dump::record_batch_to_file_record(batch);
-
         assert_eq!(recovered.len(), 1);
         let r = &recovered[0];
         assert_eq!(r.id, original.id);
@@ -1519,6 +1588,7 @@ mod tests {
         assert_eq!(r.original_size, original.original_size);
         assert_eq!(r.compressed_size, original.compressed_size);
         assert_eq!(r.index_size, original.index_size);
+        assert_eq!(r.index_generation, original.index_generation);
         assert_eq!(r.updated_at, original.updated_at);
     }
 
@@ -1540,6 +1610,7 @@ mod tests {
                 original_size: i * 100,
                 compressed_size: i * 50,
                 index_size: i * 5,
+                index_generation: 0,
                 bloom_ver: 0,
                 updated_at: i * 1000 + 1000,
             })
@@ -1548,7 +1619,6 @@ mod tests {
         let count = files.len();
         let batch = create_record_batch(files).unwrap();
         let recovered = crate::service::file_list_dump::record_batch_to_file_record(batch);
-
         assert_eq!(recovered.len(), count);
         // Verify sorting: record_batch_to_file_record sorts by id
         for w in recovered.windows(2) {
@@ -1722,32 +1792,5 @@ mod tests {
         }
 
         assert_eq!(stats.doc_time_min, 0);
-    }
-
-    #[test]
-    fn test_dump_job_various_stream_types_for_stream_format() {
-        // The dump function formats stream as "org/stream_type/name"
-        // Verify this pattern is consistent with DumpJob fields
-        let cases = vec![
-            (StreamType::Logs, "logs"),
-            (StreamType::Metrics, "metrics"),
-            (StreamType::Traces, "traces"),
-        ];
-        for (stype, type_str) in cases {
-            let job = DumpJob {
-                org_id: "org".to_string(),
-                stream_type: stype,
-                stream_name: "stream".to_string(),
-                job_id: 1,
-                offset: 0,
-            };
-            let formatted = format!("{}/{}/{}", job.org_id, job.stream_type, job.stream_name);
-            assert!(
-                formatted.contains(type_str),
-                "formatted stream '{}' should contain type '{}'",
-                formatted,
-                type_str
-            );
-        }
     }
 }

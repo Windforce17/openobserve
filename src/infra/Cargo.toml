@@ -9,11 +9,13 @@ default = []
 cloud = []
 
 [dependencies]
+vortex_index = { path = "../vortex_index" }
 anyhow.workspace = true
 arc-swap.workspace = true
 arrow.workspace = true
 async-recursion.workspace = true
 async-trait.workspace = true
+backtrace.workspace = true
 base64.workspace = true
 bytes.workspace = true
 chrono.workspace = true
@@ -24,6 +26,7 @@ hashbrown.workspace = true
 hashlink.workspace = true
 itertools.workspace = true
 log.workspace = true
+moka.workspace = true
 async-nats.workspace = true
 object_store.workspace = true
 parking_lot.workspace = true
@@ -31,6 +34,7 @@ parquet.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
+sha256.workspace = true
 sqlx.workspace = true
 svix-ksuid.workspace = true
 thiserror.workspace = true
@@ -44,6 +48,10 @@ tonic.workspace = true
 opentelemetry.workspace = true
 tracing-opentelemetry.workspace = true
 proto.workspace = true
+zstd.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 collapse.workspace = true

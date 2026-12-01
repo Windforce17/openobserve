@@ -124,8 +124,12 @@ pub async fn get_enrichment_table_data(
             .await;
     }
 
-    let result =
-        search_cluster::search_inner(request, search_query, regions, vec![], true, None).await;
+    let result = async {
+        let sql = crate::service::search::sql::Sql::new_from_req(&request, &search_query).await?;
+        search_cluster::search_inner(request, search_query, regions, vec![], true, Arc::new(sql))
+            .await
+    }
+    .await;
 
     #[cfg(feature = "enterprise")]
     {
@@ -135,6 +139,11 @@ pub async fn get_enrichment_table_data(
     // do search using search_inner which returns RecordBatches
     match result {
         Ok((batches, _scan_stats, _took_wait, _is_partial, _partial_err)) => {
+            if _partial_err.contains(flight::engine::GENERATION_ERROR) {
+                return Err(anyhow::anyhow!(
+                    "[trace_id {trace_id}] enrichment table {org_id}/{name} is incomplete: {_partial_err}"
+                ));
+            }
             log::info!(
                 "get enrichment table {org_id}/{name} data success with {} rows",
                 batches.iter().map(|b| b.num_rows()).sum::<usize>()
@@ -355,7 +364,7 @@ pub async fn save_enrichment_data_to_db(
 /// ## Usage Examples
 ///
 /// **From search context (enrich_exec.rs):**
-/// ```rust
+/// ```rust,ignore
 /// // Pass db_stats.end_time + 1 to include data up to and including the last complete upload
 /// // (+1 because search end_time is exclusive)
 /// let end_time = db_stats.end_time + 1;
@@ -363,7 +372,7 @@ pub async fn save_enrichment_data_to_db(
 /// ```
 ///
 /// **From storage/caching context:**
-/// ```rust
+/// ```rust,ignore
 /// // Pass None to fetch all data (when not in search context)
 /// get_enrichment_data_from_db(org_id, name, None).await
 /// ```

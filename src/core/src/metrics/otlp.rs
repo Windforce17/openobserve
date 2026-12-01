@@ -13,11 +13,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::{
-    collections::{HashMap, HashSet},
-    io::Error,
-    sync::Arc,
-};
+use std::{collections::HashMap, io::Error, sync::Arc};
 
 use axum::{
     Json, http,
@@ -26,7 +22,7 @@ use axum::{
 use bytes::{Bytes, BytesMut};
 use chrono::Utc;
 use config::{
-    TIMESTAMP_COL_NAME,
+    TIMESTAMP_COL_NAME, get_config,
     meta::{
         alerts::alert,
         otlp::OtlpRequestType,
@@ -64,7 +60,10 @@ use crate::{
         },
         metrics::get_exclude_labels,
         pipeline::batch_execution::ExecutablePipeline,
-        schema::{check_for_schema, stream_schema_exists},
+        schema::{
+            CanonicalizationSummary, canonicalize_field_value_into, canonicalize_record_into,
+            check_for_schema, stream_schema_exists,
+        },
         self_reporting::report_request_usage_stats,
     },
 };
@@ -137,13 +136,25 @@ pub async fn handle_otlp_request(
     req_type: OtlpRequestType,
     user: crate::common::meta::ingestion::IngestUser,
 ) -> Result<HttpResponse, anyhow::Error> {
+    // ZO_INGEST_METRICS_DROP: acknowledge and discard before any parsing or admission work.
+    if get_config().common.ingest_metrics_drop {
+        return format_response(ExportMetricsPartialSuccess::default(), req_type);
+    }
+
     // check system resource
     if let Err(e) = check_ingestion_allowed(org_id, StreamType::Metrics, None).await {
         // we do not want to log trial period expired errors
         if matches!(e, infra::errors::Error::TrialPeriodExpired) {
             return Ok(MetaHttpResponse::too_many_requests(e));
         } else {
-            log::error!("[METRICS:OTLP] ingestion error: {e}");
+            if matches!(e, infra::errors::Error::ResourceError(_)) {
+                // resource backpressure storms: counts at info in windows,
+                // detail at debug — never per-request ERROR spam
+                ingester::admission::note_rejection(ingester::admission::REJECT_RESOURCE);
+                log::debug!("[METRICS:OTLP] ingestion error: {e}");
+            } else {
+                log::error!("[METRICS:OTLP] ingestion error: {e}");
+            }
             return Ok((
                 http::StatusCode::SERVICE_UNAVAILABLE,
                 Json(MetaHttpResponse::error(
@@ -161,12 +172,9 @@ pub async fn handle_otlp_request(
     let mut metric_data_map: HashMap<String, HashMap<String, SchemaRecords>> = HashMap::new();
     let mut metric_schema_map: HashMap<String, SchemaCache> = HashMap::new();
     let mut stream_partitioning_map: HashMap<String, Vec<StreamPartition>> = HashMap::new();
-
-    // Start get user defined schema
-    let mut user_defined_schema_map: HashMap<String, Option<HashSet<String>>> = HashMap::new();
-    let mut streams_need_original_map: HashMap<String, bool> = HashMap::new();
-    let mut streams_need_all_values_map: HashMap<String, bool> = HashMap::new();
-    // End get user defined schema
+    let canonical_schema_enabled = get_config().common.ingest_canonical_schema;
+    let mut canonical_summary = CanonicalizationSummary::default();
+    let mut first_canonical_failure_stream = None;
 
     // associated pipeline
     let mut stream_executable_pipelines: HashMap<String, Vec<ExecutablePipeline>> = HashMap::new();
@@ -275,15 +283,6 @@ pub async fn handle_otlp_request(
                 .await;
                 // End get stream alert
 
-                // get user defined schema
-                crate::service::ingestion::get_uds_and_original_data_streams(
-                    std::slice::from_ref(&stream_param),
-                    &mut user_defined_schema_map,
-                    &mut streams_need_original_map,
-                    &mut streams_need_all_values_map,
-                )
-                .await;
-
                 // update schema metadata
                 if !schema_exists.has_metrics_metadata {
                     if !prom_meta.contains_key(METADATA_LABEL) {
@@ -350,14 +349,6 @@ pub async fn handle_otlp_request(
                         )
                         .await;
                         // End get stream alert
-
-                        crate::service::ingestion::get_uds_and_original_data_streams(
-                            std::slice::from_ref(&stream_param),
-                            &mut user_defined_schema_map,
-                            &mut streams_need_original_map,
-                            &mut streams_need_all_values_map,
-                        )
-                        .await;
                     }
 
                     // get stream pipeline -- for the stream this record actually lands in, which
@@ -389,15 +380,10 @@ pub async fn handle_otlp_request(
                             .push(rec);
                     } else {
                         // get json object
-                        let mut local_val = match rec.take() {
+                        let local_val = match rec.take() {
                             json::Value::Object(val) => val,
                             _ => unreachable!(),
                         };
-
-                        if let Some(Some(fields)) = user_defined_schema_map.get(&local_metric_name)
-                        {
-                            local_val = crate::service::ingestion::refactor_map(local_val, fields);
-                        }
 
                         json_data_by_stream
                             .entry(local_metric_name.clone())
@@ -464,17 +450,10 @@ pub async fn handle_otlp_request(
                         }
                         for (_, mut res) in stream_pl_results {
                             // get json object
-                            let mut local_val = match res.take() {
+                            let local_val = match res.take() {
                                 json::Value::Object(v) => v,
                                 _ => unreachable!(),
                             };
-
-                            if let Some(Some(fields)) =
-                                user_defined_schema_map.get(&destination_stream)
-                            {
-                                local_val =
-                                    crate::service::ingestion::refactor_map(local_val, fields);
-                            }
 
                             // buffer to downstream processing directly
                             json_data_by_stream
@@ -489,14 +468,10 @@ pub async fn handle_otlp_request(
 
         if !has_user_pipeline && !json_data_by_stream.contains_key(stream_name) {
             for mut rec in pipeline_inputs {
-                let mut local_val = match rec.take() {
+                let local_val = match rec.take() {
                     json::Value::Object(val) => val,
                     _ => unreachable!(),
                 };
-
-                if let Some(Some(fields)) = user_defined_schema_map.get(stream_name) {
-                    local_val = crate::service::ingestion::refactor_map(local_val, fields);
-                }
 
                 json_data_by_stream
                     .entry(stream_name.clone())
@@ -528,7 +503,39 @@ pub async fn handle_otlp_request(
         )
         .await?;
 
-        for val_map in json_data {
+        let canonical_schema = metric_schema_map.get(&local_metric_name).unwrap();
+        let record_schema = Arc::new(
+            canonical_schema
+                .schema()
+                .as_ref()
+                .clone()
+                .with_metadata(HashMap::new()),
+        );
+        let schema_key = record_schema.hash_key();
+        for mut val_map in json_data {
+            if canonical_schema_enabled {
+                let had_failure = canonical_summary.first_failure.is_some();
+                canonicalize_record_into(
+                    StreamType::Metrics,
+                    canonical_schema,
+                    &mut val_map,
+                    &mut canonical_summary,
+                );
+
+                let hash = super::signature_without_labels(&val_map, &get_exclude_labels());
+                let mut hash_value = json::Value::Number(hash.into());
+                canonicalize_field_value_into(
+                    StreamType::Metrics,
+                    canonical_schema,
+                    HASH_LABEL,
+                    &mut hash_value,
+                    &mut canonical_summary,
+                );
+                if !had_failure && canonical_summary.first_failure.is_some() {
+                    first_canonical_failure_stream = Some(local_metric_name.clone());
+                }
+                val_map.insert(HASH_LABEL.to_string(), hash_value);
+            }
             let timestamp = val_map
                 .get(TIMESTAMP_COL_NAME)
                 .and_then(|ts| ts.as_i64())
@@ -539,14 +546,6 @@ pub async fn handle_otlp_request(
             let buf = metric_data_map
                 .entry(local_metric_name.to_owned())
                 .or_default();
-            let schema = metric_schema_map
-                .get(&local_metric_name)
-                .unwrap()
-                .schema()
-                .as_ref()
-                .clone()
-                .with_metadata(HashMap::new());
-            let schema_key = schema.hash_key();
             // get hour key
             let hour_key = crate::service::ingestion::get_write_partition_key(
                 timestamp,
@@ -556,8 +555,8 @@ pub async fn handle_otlp_request(
                 Some(&schema_key),
             );
             let hour_buf = buf.entry(hour_key).or_insert_with(|| SchemaRecords {
-                schema_key,
-                schema: Arc::new(schema),
+                schema_key: schema_key.clone(),
+                schema: record_schema.clone(),
                 records: vec![],
                 records_size: 0,
             });
@@ -588,6 +587,20 @@ pub async fn handle_otlp_request(
             }
             // End check for alert trigger
         }
+    }
+
+    canonical_summary.flush_metrics(StreamType::Metrics);
+    if canonical_summary.nulled > 0 {
+        let stream_name = first_canonical_failure_stream.unwrap();
+        let failure = canonical_summary.first_failure.as_ref().unwrap();
+        log::warn!(
+            "[METRICS:OTLP] canonical schema normalization for {org_id}/{stream_name}: converted {} value(s), nulled {} failed value(s); first failure field={:?}, source_type={}, target_type={}",
+            canonical_summary.converted,
+            canonical_summary.nulled,
+            failure.field,
+            failure.source_type,
+            failure.target_type,
+        );
     }
 
     // write data to wal

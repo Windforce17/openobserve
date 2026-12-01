@@ -24,10 +24,16 @@ pub mod peak_memory_pool;
 pub mod plan;
 pub mod plan_metrics;
 pub mod planner;
+pub mod runtime_cache;
+pub mod source_synthesis;
+mod spill_disk;
+mod spillable_reserve_pool;
 pub mod storage;
 pub mod table_provider;
 pub mod udaf;
 pub mod udf;
+pub mod vix_format;
+pub mod vortex_support;
 
 #[derive(PartialEq, Debug)]
 pub enum MemoryPoolType {
@@ -85,3 +91,8 @@ mod tests {
         assert!("pool".parse::<MemoryPoolType>().is_err());
     }
 }
+
+#[cfg(test)]
+mod headroom_aggregate_tests;
+#[cfg(test)]
+mod repartition_spill_tests;

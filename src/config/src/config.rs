@@ -17,7 +17,7 @@ use std::{
     cmp::max,
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock as Lazy},
+    sync::{Arc, LazyLock as Lazy, OnceLock},
 };
 
 use arc_swap::ArcSwap;
@@ -52,7 +52,7 @@ pub type RwAHashSet<K> = tokio::sync::RwLock<HashSet<K>>;
 pub type RwBTreeMap<K, V> = tokio::sync::RwLock<BTreeMap<K, V>>;
 
 // for DDL commands and migrations
-pub const DB_SCHEMA_VERSION: u64 = 49;
+pub const DB_SCHEMA_VERSION: u64 = 52;
 pub const DB_SCHEMA_KEY: &str = "/db_schema_version/";
 
 // global version variables
@@ -74,7 +74,7 @@ pub const SIZE_IN_MB: f64 = 1024.0 * 1024.0;
 pub const GRPC_HTTP2_STREAM_WINDOW_SIZE: u32 = 8 * 1024 * 1024; // 8 MB
 pub const GRPC_HTTP2_CONNECTION_WINDOW_SIZE: u32 = 16 * 1024 * 1024; // 16 MB
 pub const SIZE_IN_GB: f64 = 1024.0 * 1024.0 * 1024.0;
-// The current value is recorded in each tantivy index file (puffin `row_group_size`
+// The current value is recorded in each `.vix` core file (puffin `row_group_size`
 // property) so it can be changed safely without breaking row_id → row_group mapping
 // for older files.
 pub const PARQUET_MAX_ROW_GROUP_SIZE: usize = 128 * 1024;
@@ -95,10 +95,26 @@ pub const FILE_EXT_JSON: &str = ".json";
 pub const FILE_EXT_ARROW: &str = ".arrow";
 pub const FILE_EXT_PARQUET: &str = ".parquet";
 pub const FILE_EXT_VORTEX: &str = ".vortex";
-pub const FILE_EXT_PUFFIN: &str = ".puffin";
-pub const FILE_EXT_TANTIVY: &str = ".ttv";
+pub const FILE_EXT_VIX: &str = ".vix";
+/// The per-file INDEX SIDECAR of a `.vix` data object (format v3). Generation
+/// zero uses the legacy extension-swapped key; healed generations use an
+/// immutable generation-suffixed key. Sidecars are not file-list data rows;
+/// `FileMeta::index_size == 0` means no active sidecar.
+pub const FILE_EXT_VXI: &str = ".vxi";
 
-pub const INDEX_FIELD_NAME_FOR_ALL: &str = "_all";
+/// Derive the immutable `.vxi` object key for one `.vix` data object and
+/// sidecar generation. Existing files use generation zero
+/// (`file.vix` -> `file.vxi`); healed generations are distinct objects
+/// (`file.vix`, generation 42 -> `file.42.vxi`). A negative generation is
+/// invalid and fails closed.
+pub fn vix_sidecar_key(data_key: &str, index_generation: i64) -> Option<String> {
+    let stem = data_key.strip_suffix(FILE_EXT_VIX)?;
+    match index_generation {
+        0 => Some(format!("{stem}{FILE_EXT_VXI}")),
+        1.. => Some(format!("{stem}.{index_generation}{FILE_EXT_VXI}")),
+        _ => None,
+    }
+}
 
 pub const QUERY_WITH_NO_LIMIT: i64 = -999;
 
@@ -110,17 +126,6 @@ pub const TIMESTAMP_COL_NAME: &str = "_timestamp";
 // Used for storing and querying unflattened original data
 pub const ID_COL_NAME: &str = "_o2_id";
 pub const ORIGINAL_DATA_COL_NAME: &str = "_original";
-pub const ALL_VALUES_COL_NAME: &str = "_all_values";
-
-/// Internal columns are implicitly part of every user-defined schema:
-/// never persisted in `defined_schema_fields` and exempt from the UDS limit.
-pub fn is_uds_internal_column(name: &str) -> bool {
-    name == TIMESTAMP_COL_NAME
-        || name == ID_COL_NAME
-        || name == ORIGINAL_DATA_COL_NAME
-        || name == ALL_VALUES_COL_NAME
-        || name == get_config().common.column_all
-}
 
 pub const MESSAGE_COL_NAME: &str = "message";
 pub const STREAM_NAME_LABEL: &str = "o2_stream_name";
@@ -150,35 +155,6 @@ pub static SQL_FULL_TEXT_SEARCH_FIELDS: Lazy<Vec<String>> = Lazy::new(|| {
         default_fields.iter().map(|s| s.to_string()),
         cfg.common
             .feature_fulltext_extra_fields
-            .split(',')
-            .filter_map(|s| {
-                let s = s.trim();
-                if s.is_empty() {
-                    None
-                } else {
-                    Some(s.to_string())
-                }
-            }),
-    )
-    .collect::<Vec<_>>();
-    fields.sort();
-    fields.dedup();
-    fields
-});
-
-const _DEFAULT_SQL_SECONDARY_INDEX_SEARCH_FIELDS: [&str; 3] =
-    ["trace_id", "service_name", "operation_name"];
-pub static SQL_SECONDARY_INDEX_SEARCH_FIELDS: Lazy<Vec<String>> = Lazy::new(|| {
-    let cfg = get_config();
-    let default_fields: &[&str] = if cfg.common.feature_default_index_fields_enabled {
-        &_DEFAULT_SQL_SECONDARY_INDEX_SEARCH_FIELDS
-    } else {
-        &[]
-    };
-    let mut fields = chain(
-        default_fields.iter().map(|s| s.to_string()),
-        cfg.common
-            .feature_secondary_index_extra_fields
             .split(',')
             .filter_map(|s| {
                 let s = s.trim();
@@ -241,6 +217,116 @@ pub static DISTINCT_FIELDS: Lazy<Vec<String>> = Lazy::new(|| {
     fields.dedup();
     fields
 });
+
+/// Stream types whose core .vix files are COLUMN-STORE ONLY (#40): no
+/// term index is built or merged for them, and queriers never probe their
+/// files. Owner call 2026-08-12 for metrics: one metric family per stream,
+/// low-cardinality labels, whole-window aggregations — the index is pure
+/// build/merge overhead there.
+pub static VIX_INDEX_DISABLED_STREAM_TYPES: Lazy<
+    std::collections::HashSet<crate::meta::stream::StreamType>,
+> = Lazy::new(|| {
+    get_config()
+        .common
+        .vix_index_disabled_stream_types
+        .split(',')
+        .filter_map(|s| {
+            let s = s.trim();
+            if s.is_empty() {
+                None
+            } else {
+                Some(crate::meta::stream::StreamType::from(s))
+            }
+        })
+        .collect()
+});
+
+pub fn is_vix_index_disabled(stream_type: crate::meta::stream::StreamType) -> bool {
+    VIX_INDEX_DISABLED_STREAM_TYPES.contains(&stream_type)
+}
+
+/// Stream types whose INGEST-SIDE builds (WAL move + segment L0) write
+/// column-store-only core files (#42). Merge plans ignore this set — the
+/// index materializes at compaction.
+pub static VIX_L0_INDEX_OFF_STREAM_TYPES: Lazy<
+    std::collections::HashSet<crate::meta::stream::StreamType>,
+> = Lazy::new(|| {
+    get_config()
+        .common
+        .vix_l0_index_off_stream_types
+        .split(',')
+        .filter_map(|s| {
+            let s = s.trim();
+            if s.is_empty() {
+                None
+            } else {
+                Some(crate::meta::stream::StreamType::from(s))
+            }
+        })
+        .collect()
+});
+
+pub fn is_vix_l0_index_off(stream_type: crate::meta::stream::StreamType) -> bool {
+    VIX_L0_INDEX_OFF_STREAM_TYPES.contains(&stream_type)
+}
+
+/// Fields whose equality terms may be written to and queried through the
+/// per-file composite Bloom section.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum VixBloomCompositeScope {
+    /// Every eligible term field participates.
+    All,
+    /// Only the named Bloom-only fields participate.
+    Only(HashSet<String>),
+}
+
+impl VixBloomCompositeScope {
+    /// Builds the effective scope from the broad switch and comma-separated
+    /// Bloom-only allow/deny lists.
+    pub fn new(broad: bool, explicit_fields: &str, never_fields: &str) -> Self {
+        if broad {
+            return Self::All;
+        }
+
+        let mut fields = explicit_fields
+            .split(',')
+            .map(str::trim)
+            .filter(|field| !field.is_empty())
+            .map(str::to_owned)
+            .collect::<HashSet<_>>();
+        for field in never_fields.split(',').map(str::trim) {
+            if !field.is_empty() {
+                fields.remove(field);
+            }
+        }
+        Self::Only(fields)
+    }
+
+    pub fn enabled(&self) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(fields) => !fields.is_empty(),
+        }
+    }
+
+    pub fn allows(&self, field: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(fields) => fields.contains(field),
+        }
+    }
+}
+
+/// Derives the effective composite Bloom policy from one configuration
+/// snapshot. Callers must pass the same snapshot they use for the rest of
+/// their operation so a config reload cannot mix old policy with new knobs.
+pub fn vix_bloom_composite_scope(cfg: &Config) -> VixBloomCompositeScope {
+    VixBloomCompositeScope::new(
+        cfg.common.vix_bloom_composite,
+        &cfg.common.vix_bloom_only_fields,
+        &cfg.common.vix_bloom_only_never,
+    )
+}
 
 pub static BLOOM_FILTER_DEFAULT_FIELDS: Lazy<Vec<String>> = Lazy::new(|| {
     let mut fields = get_config()
@@ -364,7 +450,193 @@ pub static NATS_KV_WATCH_MODULES: Lazy<HashSet<String>> = Lazy::new(|| {
         .collect()
 });
 
-pub static CONFIG: Lazy<ArcSwap<Config>> = Lazy::new(|| ArcSwap::from(Arc::new(init())));
+/// Startup-only settings, outside the legacy panic-based EnvConfig loader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueryMemoryLedgerMode {
+    Off,
+    Observe,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryMemoryLedgerConfig {
+    pub mode: QueryMemoryLedgerMode,
+    pub anon_target_bytes: u64,
+    pub safety_bytes: u64,
+    pub sample_interval_ms: u64,
+    pub sample_max_age_ms: u64,
+}
+
+impl QueryMemoryLedgerConfig {
+    pub fn from_env() -> anyhow::Result<Self> {
+        Self::from_lookup(|name| match std::env::var(name) {
+            Ok(value) => Ok(Some(value)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(error) => Err(anyhow::anyhow!("{name}: {error}")),
+        })
+    }
+
+    pub fn from_lookup(
+        mut lookup: impl FnMut(&str) -> anyhow::Result<Option<String>>,
+    ) -> anyhow::Result<Self> {
+        let mode = match lookup("ZO_QUERY_MEMORY_LEDGER_MODE")?
+            .as_deref()
+            .unwrap_or("off")
+        {
+            "off" => QueryMemoryLedgerMode::Off,
+            "observe" => QueryMemoryLedgerMode::Observe,
+            "enforce" => anyhow::bail!(
+                "ZO_QUERY_MEMORY_LEDGER_MODE=enforce is unsupported in stage 0; use observe for telemetry or off for the legacy path"
+            ),
+            _ => anyhow::bail!(
+                "ZO_QUERY_MEMORY_LEDGER_MODE must be off or observe (enforce is not implemented)"
+            ),
+        };
+        let mut number = |name: &str, default: u64| -> anyhow::Result<u64> {
+            match lookup(name)? {
+                None => Ok(default),
+                Some(value) => value
+                    .parse::<u64>()
+                    .map_err(|_| anyhow::anyhow!("{name} must be an unsigned 64-bit integer")),
+            }
+        };
+        let cfg = Self {
+            mode,
+            anon_target_bytes: number("ZO_QUERY_MEMORY_ANON_TARGET_BYTES", 0)?,
+            safety_bytes: number("ZO_QUERY_MEMORY_SAFETY_BYTES", 512 * 1024 * 1024)?,
+            sample_interval_ms: number("ZO_QUERY_MEMORY_SAMPLE_INTERVAL_MS", 200)?,
+            sample_max_age_ms: number("ZO_QUERY_MEMORY_SAMPLE_MAX_AGE_MS", 1000)?,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (1..=1000).contains(&self.sample_interval_ms),
+            "ZO_QUERY_MEMORY_SAMPLE_INTERVAL_MS must be in 1..=1000"
+        );
+        anyhow::ensure!(
+            (self.sample_interval_ms..=60_000).contains(&self.sample_max_age_ms),
+            "ZO_QUERY_MEMORY_SAMPLE_MAX_AGE_MS must be >= SAMPLE_INTERVAL_MS and <= 60000"
+        );
+        anyhow::ensure!(
+            self.safety_bytes > 0,
+            "ZO_QUERY_MEMORY_SAFETY_BYTES must be positive"
+        );
+        anyhow::ensure!(
+            self.anon_target_bytes == 0 || self.anon_target_bytes > self.safety_bytes,
+            "ZO_QUERY_MEMORY_ANON_TARGET_BYTES must be 0 (derive from cgroup) or greater than SAFETY_BYTES"
+        );
+        Ok(())
+    }
+
+    /// Leave a quarter of the visible budget for non-anonymous use. This is an
+    /// observation starting point, not a calibrated physical guarantee.
+    pub fn target(&self, effective_limit: Option<u64>) -> (Option<u64>, &'static str) {
+        if self.anon_target_bytes != 0 {
+            return (
+                Some(effective_limit.map_or(self.anon_target_bytes, |limit| {
+                    limit.min(self.anon_target_bytes)
+                })),
+                "configured_capped_by_visible_limit",
+            );
+        }
+        (
+            effective_limit.and_then(|limit| limit.checked_sub(limit.div_ceil(4))),
+            "visible_cgroup_75_percent",
+        )
+    }
+}
+
+#[cfg(test)]
+mod memory_ledger_config_tests {
+    use super::*;
+
+    fn parse(values: &[(&str, &str)]) -> anyhow::Result<QueryMemoryLedgerConfig> {
+        QueryMemoryLedgerConfig::from_lookup(|name| {
+            Ok(values
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.to_string()))
+        })
+    }
+
+    #[test]
+    fn defaults_and_observe_parse() {
+        let cfg = parse(&[]).unwrap();
+        assert_eq!(cfg.mode, QueryMemoryLedgerMode::Off);
+        assert_eq!(cfg.sample_interval_ms, 200);
+        assert_eq!(cfg.sample_max_age_ms, 1000);
+        assert_eq!(cfg.safety_bytes, 512 * 1024 * 1024);
+        assert_eq!(
+            parse(&[("ZO_QUERY_MEMORY_LEDGER_MODE", "observe")])
+                .unwrap()
+                .mode,
+            QueryMemoryLedgerMode::Observe
+        );
+    }
+
+    #[test]
+    fn rejects_enforce_and_invalid_values_without_panicking() {
+        let error = parse(&[("ZO_QUERY_MEMORY_LEDGER_MODE", "enforce")])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unsupported") && error.contains("observe"));
+        for (key, value) in [
+            ("ZO_QUERY_MEMORY_LEDGER_MODE", "Observe"),
+            ("ZO_QUERY_MEMORY_SAFETY_BYTES", "-1"),
+            ("ZO_QUERY_MEMORY_SAFETY_BYTES", "18446744073709551616"),
+            ("ZO_QUERY_MEMORY_SAFETY_BYTES", "0"),
+            ("ZO_QUERY_MEMORY_ANON_TARGET_BYTES", "10"),
+            ("ZO_QUERY_MEMORY_SAMPLE_INTERVAL_MS", "0"),
+            ("ZO_QUERY_MEMORY_SAMPLE_INTERVAL_MS", "1001"),
+            ("ZO_QUERY_MEMORY_SAMPLE_MAX_AGE_MS", "199"),
+            ("ZO_QUERY_MEMORY_SAMPLE_MAX_AGE_MS", "60001"),
+        ] {
+            assert!(parse(&[(key, value)]).is_err(), "{key}={value}");
+        }
+    }
+
+    #[test]
+    fn target_derivation_rounds_down_without_overflow() {
+        let mut cfg = parse(&[]).unwrap();
+        assert_eq!(
+            cfg.target(Some(24 * 1024 * 1024 * 1024)).0,
+            Some(18 * 1024 * 1024 * 1024)
+        );
+        assert_eq!(cfg.target(Some(7)).0, Some(5));
+        assert_eq!(
+            cfg.target(Some(u64::MAX)).0,
+            Some(u64::MAX - u64::MAX.div_ceil(4))
+        );
+        assert_eq!(cfg.target(None).0, None);
+        cfg.anon_target_bytes = 100;
+        assert_eq!(cfg.target(None).0, Some(100));
+        assert_eq!(cfg.target(Some(80)).0, Some(80));
+    }
+}
+
+#[derive(Debug)]
+pub struct DatafusionMemoryPoolStartupConfig {
+    pub shared_query_pool: bool,
+    pub max_size: usize,
+    pub pool_type: String,
+}
+
+static DATAFUSION_MEMORY_POOL_STARTUP_CONFIG: OnceLock<DatafusionMemoryPoolStartupConfig> =
+    OnceLock::new();
+
+pub static CONFIG: Lazy<ArcSwap<Config>> = Lazy::new(|| {
+    let cfg = init();
+    DATAFUSION_MEMORY_POOL_STARTUP_CONFIG
+        .set(DatafusionMemoryPoolStartupConfig {
+            shared_query_pool: cfg.memory_cache.datafusion_shared_query_pool,
+            max_size: cfg.memory_cache.datafusion_max_size,
+            pool_type: cfg.memory_cache.datafusion_memory_pool.clone(),
+        })
+        .expect("DataFusion memory pool startup config initialized once");
+    ArcSwap::from(Arc::new(cfg))
+});
 static INSTANCE_ID: Lazy<RwHashMap<String, String>> = Lazy::new(Default::default);
 
 pub fn get_config() -> Arc<Config> {
@@ -374,6 +646,15 @@ pub fn get_config() -> Arc<Config> {
 pub fn refresh_config() -> Result<(), anyhow::Error> {
     CONFIG.store(Arc::new(init()));
     Ok(())
+}
+
+/// DataFusion query-pool settings captured atomically from the initial
+/// process configuration. Config refreshes cannot change these values.
+pub fn get_datafusion_memory_pool_startup_config() -> &'static DatafusionMemoryPoolStartupConfig {
+    Lazy::force(&CONFIG);
+    DATAFUSION_MEMORY_POOL_STARTUP_CONFIG
+        .get()
+        .expect("DataFusion memory pool startup config must accompany CONFIG")
 }
 
 pub fn cache_instance_id(instance_id: &str) {
@@ -553,6 +834,13 @@ pub enum FileFormat {
     #[default]
     Parquet,
     Vortex,
+    /// Core-file format (v3): a `.vix` puffin DATA object carrying the
+    /// records (`docs` blob) plus a generation-addressed `.vxi` INDEX
+    /// SIDECAR carrying the inverted index. The sidecar exists iff the file
+    /// is indexed (`FileMeta::index_size > 0`) and is never a data file
+    /// itself. The unconditional format of logs/traces; never a valid value
+    /// for `ZO_FILE_FORMAT`.
+    Vix,
 }
 
 impl std::fmt::Display for FileFormat {
@@ -560,6 +848,7 @@ impl std::fmt::Display for FileFormat {
         match self {
             Self::Parquet => write!(f, "parquet"),
             Self::Vortex => write!(f, "vortex"),
+            Self::Vix => write!(f, "vix"),
         }
     }
 }
@@ -571,6 +860,7 @@ impl std::str::FromStr for FileFormat {
         match s.to_lowercase().as_str() {
             "parquet" => Ok(Self::Parquet),
             "vortex" => Ok(Self::Vortex),
+            "vix" => Ok(Self::Vix),
             _ => Err(anyhow::anyhow!("Invalid file format: {}", s)),
         }
     }
@@ -589,6 +879,7 @@ impl FileFormat {
         match self {
             Self::Parquet => FILE_EXT_PARQUET,
             Self::Vortex => FILE_EXT_VORTEX,
+            Self::Vix => FILE_EXT_VIX,
         }
     }
 
@@ -597,6 +888,8 @@ impl FileFormat {
             Some(Self::Parquet)
         } else if path.ends_with(FILE_EXT_VORTEX) {
             Some(Self::Vortex)
+        } else if path.ends_with(FILE_EXT_VIX) {
+            Some(Self::Vix)
         } else {
             None
         }
@@ -820,6 +1113,25 @@ pub struct Grpc {
     #[env_config(name = "ZO_GRPC_CHANNEL_CACHE_DISABLED", default = false)]
     pub channel_cache_disabled: bool,
     #[env_config(
+        name = "ZO_GRPC_CLIENT_KEEPALIVE_INTERVAL",
+        default = 10,
+        help = "Seconds between HTTP/2 keepalive PINGs on inter-node gRPC connections, also \
+                while the connection is idle. Applies to client connections and to the \
+                connections this node's gRPC server accepts. A peer that does not acknowledge \
+                a PING within ZO_GRPC_CLIENT_KEEPALIVE_TIMEOUT is treated as dead: the \
+                connection is closed and its in-flight calls fail instead of hanging, and a \
+                server no longer waits for it at shutdown. 0 disables keepalive."
+    )]
+    pub client_keepalive_interval: u64,
+    #[env_config(
+        name = "ZO_GRPC_CLIENT_KEEPALIVE_TIMEOUT",
+        default = 10,
+        help = "Seconds to wait for a keepalive PING acknowledgement before the connection is \
+                closed. Keep it well above the worst runtime stall of a busy peer: closing the \
+                connection fails every call multiplexed on it."
+    )]
+    pub client_keepalive_timeout: u64,
+    #[env_config(
         name = "ZO_GRPC_HTTP2_ADAPTIVE_WINDOW",
         default = false,
         help = "Enable HTTP/2 adaptive (BDP-based) flow-control window growth for inter-node \
@@ -990,14 +1302,11 @@ pub struct Common {
     pub data_cache_dir: String,
     #[env_config(name = "ZO_DATA_TMP_DIR", default = "")] // ./data/openobserve/tmp/
     pub data_tmp_dir: String,
-    // TODO: should rename to column_all
-    #[env_config(name = "ZO_CONCATENATED_SCHEMA_FIELD_NAME", default = "_all")]
-    pub column_all: String,
     #[env_config(
         name = "ZO_FILE_FORMAT",
         parse,
         default = "parquet",
-        help = "File format for data storage: parquet or vortex"
+        help = "Flat columnar file format (parquet or vortex) for streams NOT stored as core .vix files, i.e. metrics (compactor output; ingester metrics always parquet) and internal streams. Logs/traces are always core .vix files and ignore this. 'vix' is not a valid value (normalized to parquet)"
     )]
     pub file_format: FileFormat,
     #[env_config(name = "ZO_PARQUET_COMPRESSION", default = "zstd")]
@@ -1019,23 +1328,24 @@ pub struct Common {
     #[env_config(
         name = "ZO_FEATURE_DEFAULT_INDEX_FIELDS_ENABLED",
         default = true,
-        help = "When false, the built-in default fields for full text search, secondary index and distinct values are disabled; only the fields from the *_EXTRA_FIELDS ENVs and per-stream settings are used"
+        help = "When false, the built-in default fields for full text search and distinct values are disabled; only the fields from the *_EXTRA_FIELDS ENVs and per-stream settings are used"
     )]
     pub feature_default_index_fields_enabled: bool,
     #[env_config(name = "ZO_FEATURE_FULLTEXT_EXTRA_FIELDS", default = "")]
     pub feature_fulltext_extra_fields: String,
-    #[env_config(name = "ZO_FEATURE_INDEX_EXTRA_FIELDS", default = "")]
-    pub feature_secondary_index_extra_fields: String,
     #[env_config(
         name = "ZO_FEATURE_BLOOM_FILTER_EXTRA_FIELDS",
         default = "",
-        help = "Comma-separated fields to build bloom filter on for all streams, replaces the deprecated ZO_BLOOM_FILTER_DEFAULT_FIELDS"
+        help = "Comma-separated fields to build bloom filter on for all streams (unioned with each stream's bloom_filter_fields setting). Core .vix files carry per-file value blooms assembled into group .bf files by the compactor; parquet-era paths keep their column blooms. Replaces the deprecated ZO_BLOOM_FILTER_DEFAULT_FIELDS"
     )]
     pub feature_bloom_filter_extra_fields: String,
     #[env_config(name = "ZO_FEATURE_DISTINCT_EXTRA_FIELDS", default = "")]
     pub feature_distinct_extra_fields: String,
     #[env_config(name = "ZO_FEATURE_QUICK_MODE_FIELDS", default = "")]
     pub feature_quick_mode_fields: String,
+    // DEPRECATED since .80: the global query queue was removed in favor of
+    // node-local admission (ZO_QUERY_MAX_CONCURRENCY, HTTP 429 past the
+    // limit). No longer read by the OSS search path.
     #[env_config(name = "ZO_FEATURE_QUERY_QUEUE_ENABLED", default = true)]
     pub feature_query_queue_enabled: bool,
     #[env_config(
@@ -1050,6 +1360,8 @@ pub struct Common {
     pub feature_query_remove_filter_with_index: bool,
     #[env_config(name = "ZO_FEATURE_QUERY_STREAMING_AGGS", default = true)]
     pub feature_query_streaming_aggs: bool,
+    #[env_config(name = "ZO_FEATURE_QUERY_SHARED_PERCENTILES", default = false)]
+    pub feature_query_shared_percentiles: bool,
     #[env_config(name = "ZO_FEATURE_JOIN_MATCH_ONE_ENABLED", default = false)]
     pub feature_join_match_one_enabled: bool,
     #[env_config(
@@ -1136,12 +1448,16 @@ pub struct Common {
     pub default_theme_dark_mode_color: String,
     #[env_config(name = "ZO_METRICS_DEDUP_ENABLED", default = true)]
     pub metrics_dedup_enabled: bool,
-    #[env_config(name = "ZO_BLOOM_FILTER_ENABLED", default = true)]
+    #[env_config(
+        name = "ZO_BLOOM_FILTER_ENABLED",
+        default = true,
+        help = "Use bloom filters when searching parquet files (legacy data and WAL). Core .vix files carry their own term index and are unaffected"
+    )]
     pub bloom_filter_enabled: bool,
     #[env_config(
         name = "ZO_BLOOM_FILTER_PARQUET_ENABLED",
         default = false,
-        help = "Enable bloom filter for parquet files"
+        help = "Write per-column bloom filters into parquet files (WAL and non-core streams such as metrics). Not applicable to core .vix files"
     )]
     pub bloom_filter_parquet_enabled: bool,
     #[deprecated(
@@ -1151,29 +1467,270 @@ pub struct Common {
     #[env_config(name = "ZO_BLOOM_FILTER_DEFAULT_FIELDS", default = "")]
     pub bloom_filter_default_fields: String,
     #[env_config(
-        name = "ZO_BLOOM_FILTER_FPP",
-        default = 0.01,
-        help = "Target false-positive probability for the bloom filter layer. Smaller = fewer false survivors but larger `.bf` files (sizes the SBBF block count). Must be in (0, 1); out-of-range falls back to 0.01."
-    )]
-    pub bloom_filter_fpp: f64,
-    #[env_config(
-        name = "ZO_BLOOM_FILTER_MAX_FILES_PER_BF",
-        default = 256,
-        help = "Max number of files packed into one `.bf` (transposed bloom layout). A bigger value means fewer `.bf` reads per query but more compactor memory at build time (≈ files × per-file-SBBF). One hour bucket is split into ceil(files / this) `.bf` files."
-    )]
-    pub bloom_filter_max_files_per_bf: usize,
-    #[env_config(
         name = "ZO_SEARCH_AROUND_DEFAULT_FIELDS",
         default = "",
         help = "Comma separated list of fields to use for search around"
     )]
     pub search_around_default_fields: String,
-    #[env_config(name = "ZO_WAL_FSYNC_DISABLED", default = true)]
+    #[env_config(
+        name = "ZO_WAL_FSYNC_DISABLED",
+        default = true,
+        help = "Skip fsync on WAL appends. Kept on by default because the logs and traces ingest paths pass it straight through as the per-request fsync flag, so turning fsync on costs one fsync per ingest request, taken while holding the per-writer WAL lock. Exposure while on: acked rows that only exist in the WAL survive a process crash (the bytes are in the page cache) but not a power loss or kernel panic, until the memtable behind them is persisted -- worst case ZO_MAX_FILE_RETENTION_TIME (rotation) plus ZO_MEM_PERSIST_INTERVAL. This knob does NOT weaken the persist chain: wal rotation, shutdown, the .par files, the .lock file and their directories are fsynced unconditionally, so a parquet file that exists is always durable and a deleted wal file was always replaced by one."
+    )]
     pub wal_fsync_disabled: bool,
+    #[env_config(
+        name = "ZO_INGEST_SEGMENT_MODE",
+        default = false,
+        help = "S3-first ingest: buffer rows in memory and ship one multi-stream segment object per node per flush interval instead of the local memtable/WAL/mover pipeline (DESIGN-SEGMENT-WAL.md). Ack-on-append: a node crash may lose up to one flush interval of acked data. Enable only after every node in the fleet runs a segment-aware build — older followers silently ignore leader-assigned segments."
+    )]
+    pub ingest_segment_mode: bool,
+    #[env_config(
+        name = "ZO_SEARCH_PARALLEL_SEGMENT_SETUP",
+        default = false,
+        help = "Run persisted-file setup and assigned segment loading concurrently. Both branches use the ticket's fixed file IDs and retain their existing memory and concurrency limits. Errors or cancellation drop both branches. Set false to restore persisted-first serial setup. Disabled by default pending combined CPU, memory, and I/O validation."
+    )]
+    pub search_parallel_segment_setup: bool,
+    #[env_config(
+        name = "ZO_SEGMENT_FLUSH_INTERVAL_MS",
+        default = 1000,
+        help = "Segment WAL: max time rows wait in the node buffer before the segment object is shipped"
+    )]
+    pub segment_flush_interval_ms: u64,
+    #[env_config(
+        name = "ZO_SEGMENT_FLUSH_SIZE_MB",
+        default = 64,
+        help = "Segment WAL: buffered arrow bytes that trigger an early segment flush"
+    )]
+    pub segment_flush_size_mb: usize,
+    #[env_config(
+        name = "ZO_SEGMENT_BUFFER_MAX_MB",
+        default = 512,
+        help = "Segment WAL: hard cap on buffered bytes; appends beyond it are rejected with 503 (honest backpressure while object storage is slow or down). Sized to absorb object-store hiccups at full inbound — the 128MB initial default browned out prod ingest (2026-07-31)."
+    )]
+    pub segment_buffer_max_mb: usize,
+    #[env_config(
+        name = "ZO_SEGMENT_RETAIN_SECS",
+        default = 3600,
+        help = "Segment WAL: how long built segments stay queryable/deletable-after before the sweeper removes them"
+    )]
+    pub segment_retain_secs: u64,
+    #[env_config(
+        name = "ZO_SEGMENT_BUILD_BATCH",
+        default = 32,
+        help = "Segment WAL: max segments one builder claim processes into L0 files. Bigger \
+                claims mean fewer, larger per-(stream, hour) L0 files (capped independently \
+                by ZO_SEGMENT_BUILD_CHUNK_MB), at the cost of the whole claim's decoded \
+                Arrow held in RAM through the build: budget ~ batch x ZO_SEGMENT_FLUSH_SIZE_MB"
+    )]
+    pub segment_build_batch: usize,
+    #[env_config(
+        name = "ZO_SEGMENT_BUILD_CLAIM_MB",
+        default = 0,
+        help = "Segment WAL (#47): size builder claims by BYTES instead of a fixed segment \
+                count — the effective batch becomes clamp(budget / live-average segment size, \
+                4, 256), adapting to segment-size variance (fat vpc-flow segments claim fewer, \
+                thin metrics segments claim more) while the decode-memory bound stays this \
+                budget. 0 = disabled, ZO_SEGMENT_BUILD_BATCH's fixed count applies. The \
+                all-or-nothing floor (#44) and the ZO_SEGMENT_BUILD_MAX_WAIT_SECS age escape \
+                apply identically in both modes."
+    )]
+    pub segment_build_claim_mb: usize,
+    #[env_config(
+        name = "ZO_SEGMENT_BUILD_CHUNK_MB",
+        default = 128,
+        help = "Segment WAL: maximum Arrow MiB accumulated into one direct L0 build for a \
+                single (stream, actual timestamp hour) inside one contiguous segment-ID run, \
+                measured after padding the rows to the union schema of the build (decoded \
+                bytes plus the fixed slots of the fields each batch lacks). The cap is applied \
+                only between whole per-segment/hour contributions, so an oversized \
+                contribution still builds alone. Floor 1 MiB."
+    )]
+    pub segment_build_chunk_mb: usize,
+    #[env_config(
+        name = "ZO_SEGMENT_BUILD_CONCURRENCY",
+        default = 16,
+        help = "M12/M17: concurrent small stream-chunk L0 builds per claim. Since M17 this \
+                is the SECONDARY (count) cap — ZO_SEGMENT_BUILD_MEMORY_BUDGET_MB is the \
+                binding control (each build reserves its decoded input bytes before \
+                starting), which is why the default rose 3 -> 16: builds only run wide \
+                when the byte budget proves they fit. Floor 1."
+    )]
+    pub segment_build_concurrency: usize,
+    #[env_config(
+        name = "ZO_SEGMENT_BUILD_UPLOAD_CONCURRENCY",
+        default = 8,
+        help = "Segment WAL: maximum L0 files uploaded concurrently after their planned keys \
+                are durable. Each file preserves DATA-before-INDEX ordering; the count is a \
+                secondary cap under ZO_SEGMENT_BUILD_UPLOAD_MAX_INFLIGHT_MB. Floor 1."
+    )]
+    pub segment_build_upload_concurrency: usize,
+    #[env_config(
+        name = "ZO_SEGMENT_BUILD_UPLOAD_MAX_INFLIGHT_MB",
+        default = 256,
+        help = "Segment WAL: process-local MiB budget for L0 payloads in concurrent object-store \
+                PUTs. Admission counts DATA plus the optional INDEX sidecar; one oversized file \
+                takes the whole budget and still runs, preventing deadlock. Floor 1 MiB."
+    )]
+    pub segment_build_upload_max_inflight_mb: usize,
+    #[env_config(
+        name = "ZO_SEGMENT_BUILD_MEMORY_BUDGET_MB",
+        default = 0,
+        help = "M17: process-wide DECODED-byte budget for L0 build admission — replaces the \
+                count-knob treadmill (batch/superbatch/concurrency retunes per traffic \
+                shape). A claimed batch reserves its estimated decoded bytes before \
+                fetch+decode (segment meta size x an inflation EMA seeded at 5.0, corrected \
+                to post-decode actuals), and each stream-chunk build reserves its actual \
+                decoded input bytes before running; a reservation that cannot fit waits, \
+                but ONE claim and ONE build always admit (nothing deadlocks on an \
+                oversized unit). 0 = auto: 40% of the detected container/cgroup memory."
+    )]
+    pub segment_build_memory_budget_mb: usize,
+    #[env_config(
+        name = "ZO_SEGMENT_FETCH_DECODE_CONCURRENCY",
+        default = 2,
+        help = "M13 (1c): segment objects fetched+decoded concurrently per claimed batch \
+                (was a hardcoded 2). Memory scales with in-flight DECODED objects (each \
+                payload decompresses to ~ZO_SEGMENT_FLUSH_SIZE_MB of arrow) — pair with the \
+                decoded-bytes build caps; a ~512MB super-batch fetching its ~130 objects \
+                two at a time made this THE drain-rate limiter once claim-side waits were \
+                removed. Dedicated builder/compactor pods can run 8; ingesters stay low. \
+                Floor 1."
+    )]
+    pub segment_fetch_decode_concurrency: usize,
+    #[env_config(
+        name = "ZO_SEGMENT_BUILD_MAX_WAIT_SECS",
+        default = 15,
+        help = "Segment WAL: builders wait for a full ZO_SEGMENT_BUILD_BATCH before claiming, up to this many seconds past the oldest claimable segment's registration. Turns the per-claim L0 output into full batches instead of 1-2-segment slivers (10k tiny files/hour/stream in prod, 2026-08-07). Data stays queryable through the segment tail while it waits. 0 = claim immediately (legacy behavior)"
+    )]
+    pub segment_build_max_wait_secs: u64,
+    #[env_config(
+        name = "ZO_SEGMENT_BUILD_AGE_LANE_SECS",
+        default = 21600,
+        help = "Segment WAL aging lane (M13): once the OLDEST claimable segment is older than \
+                this many seconds, builders reserve a fraction of claim passes \
+                (ZO_SEGMENT_BUILD_AGE_LANE_RATIO) that scan OLDEST-first, so a standing \
+                backlog at balanced capacity can never starve the oldest cohort into the \
+                raw-object S3 lifecycle expiry (prod 2026-08-18: oldest pending stuck 15+ \
+                hours under a 74.5k backlog of newest-first claims). Modeled on \
+                ZO_COMPACT_LIVE_JOB_NUM's reserved-lane design; steady-state claiming is \
+                untouched while the lane is disengaged. 0 disables the lane."
+    )]
+    pub segment_build_age_lane_secs: u64,
+    #[env_config(
+        name = "ZO_SEGMENT_BUILD_AGE_LANE_RATIO",
+        default = 0.25,
+        help = "Fraction of builder claim passes that claim OLDEST-first while the aging \
+                lane is engaged (0.25 = every 4th pass, 1.0 = every pass). Clamped to \
+                [0.0, 1.0] at load; 0 disables the lane."
+    )]
+    pub segment_build_age_lane_ratio: f64,
+    #[env_config(
+        name = "ZO_SEGMENT_LATE_LANE_HOURS",
+        default = 0,
+        help = "M31a: the LATE LANE master switch. Rows whose hour partition is at \
+                least this many hours behind the current hour are LATE (late-arriving \
+                spans/logs): at ingest they buffer separately and ship as ALL-LATE \
+                segments (classifier: created_at - max_ts, no schema change). The builder \
+                assigns registrations to fixed ZO_SEGMENT_LATE_CLAIM_HOLD_SECS wall-clock \
+                cohorts and releases each cohort only when its boundary closes, so one \
+                fleet-wide build wave coalesces late rows into one L0 file per (stream, \
+                hour) unless decoded-size or exact-provenance limits require a split. Rows \
+                stay queryable through the segment tail while their cohort remains open. \
+                0 = OFF \
+                (exact pre-M31a behavior). Sane value: 2 (the previous hour is NOT \
+                late — hour-boundary rows keep today's path)."
+    )]
+    pub segment_late_lane_hours: usize,
+    #[env_config(
+        name = "ZO_SEGMENT_LATE_FLUSH_SIZE_MB",
+        default = 8,
+        help = "M31a: byte trigger of the LATE sub-buffer (late frames accumulate \
+                across flush ticks and ship as their own segment when this fills or \
+                the age trigger below fires). Counts toward ZO_SEGMENT_BUFFER_MAX_MB."
+    )]
+    pub segment_late_flush_size_mb: usize,
+    #[env_config(
+        name = "ZO_SEGMENT_LATE_FLUSH_MAX_SECS",
+        default = 30,
+        help = "M31a: age trigger of the LATE sub-buffer. NOTE the deliberate \
+                durability trade, called out per the owner's crash-window contract: \
+                LATE rows (already ≥ ZO_SEGMENT_LATE_LANE_HOURS old) may sit in \
+                memory up to this long before shipping, vs ~ZO_SEGMENT_FLUSH_INTERVAL_MS \
+                for fresh rows — a node crash loses up to this window of LATE rows \
+                only. Fresh-row durability is unchanged."
+    )]
+    pub segment_late_flush_max_secs: u64,
+    #[env_config(
+        name = "ZO_SEGMENT_LATE_CLAIM_HOLD_SECS",
+        default = 900,
+        help = "M31a: width in seconds of fixed wall-clock cohorts for all-late segments. \
+                A segment becomes buildable at the next cohort boundary, so the wait is \
+                in [0, width) rather than a rolling per-segment delay; a single cohort \
+                owner batches the fleet's late rows. Must stay far under the raw-object \
+                S3 lifecycle (1d prod). Late segments remain query-visible through the \
+                segment tail while their cohort is open. 0 closes immediately."
+    )]
+    pub segment_late_claim_hold_secs: u64,
+    #[env_config(
+        name = "ZO_SEGMENT_BUILD_LEASE_SECS",
+        default = 120,
+        help = "Segment WAL: builder lease; a claim whose heartbeat is older than this is re-claimable"
+    )]
+    pub segment_build_lease_secs: u64,
+    #[env_config(
+        name = "ZO_SEGMENT_BUILD_404_TOMBSTONE",
+        default = true,
+        help = "M29: a claimed wal_segment whose object GET returns NotFound (the S3 \
+                lifecycle expired it — S3 reads are strongly consistent, so the data is \
+                gone for good) is terminally resolved: the row flips Built with no files \
+                and the sweeper retires it, instead of retrying the 404 on every lease \
+                expiry forever. Kill-era zombie rows otherwise recycle through EVERY \
+                claim batch and dilute real segments into per-stream sliver L0 files \
+                (prod 2026-08-24: 189.7k zombie rows, 722k 404-skips/30m, claim batches \
+                of 64 with 1 real segment emitting 7 sliver files). false = legacy \
+                skip-and-retry."
+    )]
+    pub segment_build_404_tombstone: bool,
+    #[env_config(
+        name = "ZO_SEGMENT_SCAN_FETCH_CONCURRENCY",
+        default = 32,
+        help = "Segment WAL: concurrent cache/object-store reads per live-tail query. Fetching is pipelined separately from decode so small-object latency does not serialize behind zstd work."
+    )]
+    pub segment_scan_fetch_concurrency: usize,
+    #[env_config(
+        name = "ZO_SEGMENT_SCAN_DECODE_CONCURRENCY",
+        default = 8,
+        help = "Segment WAL: concurrent blocking zstd/CRC decodes per live-tail query. The regular ordered top-n path also uses this as its bounded decode wave size."
+    )]
+    pub segment_scan_decode_concurrency: usize,
+    #[env_config(
+        name = "ZO_SEGMENT_PREFETCH_ENABLED",
+        default = false,
+        help = "Segment WAL: queriers download newly registered, not yet built segments that the file_hash ring assigns to them into the query cache before a query asks for them. Requires restart."
+    )]
+    pub segment_prefetch_enabled: bool,
+    #[env_config(
+        name = "ZO_SEGMENT_PREFETCH_INTERVAL_MS",
+        default = 500,
+        help = "Segment WAL prefetch: milliseconds between polls of wal_segments for new unbuilt segments (minimum 50)."
+    )]
+    pub segment_prefetch_interval_ms: u64,
+    #[env_config(
+        name = "ZO_SEGMENT_PREFETCH_CONCURRENCY",
+        default = 4,
+        help = "Segment WAL prefetch: concurrent segment downloads per querier. Each holds one segment object in memory until it is written to the cache."
+    )]
+    pub segment_prefetch_concurrency: usize,
+    #[env_config(
+        name = "ZO_SEGMENT_FORMAT_VERSION",
+        default = 1,
+        help = "Segment WAL: object format the flusher writes. 1 = one zstd stream over every frame, so a reader decompresses all streams to reach one. 2 = per-stream regions behind a raw directory with per-buffer zstd IPC, so a reader skips other streams and decompresses only the columns it reads. Every reader (queriers, and the ingester and compactor builders) must run a build that reads version 2 before any writer switches to it."
+    )]
+    pub segment_format_version: u16,
     #[env_config(
         name = "ZO_WAL_WRITE_QUEUE_ENABLED",
         default = false,
-        help = "Enable write queue for WAL"
+        help = "Route WAL writes through a per-writer queue. The ingest request still waits for its own write to complete -- the consumer reports the write's outcome back before the request is acked -- so this smooths bursts across requests without weakening ack truth: an enqueue is never acked as a durable write, and a consumer failure surfaces as the request's error instead of a log line."
     )]
     pub wal_write_queue_enabled: bool,
     #[env_config(
@@ -1306,6 +1863,12 @@ pub struct Common {
     pub memory_circuit_breaker_enabled: bool,
     #[env_config(name = "ZO_MEMORY_CIRCUIT_BREAKER_RATIO", default = 90)]
     pub memory_circuit_breaker_ratio: usize,
+    #[env_config(
+        name = "ZO_ALLOCATOR_PURGE_INTERVAL_SECS",
+        default = 1,
+        help = "mimalloc builds: a dedicated thread forces an arena purge (mi_collect) every N seconds so memory freed on any thread is returned to the OS on a fixed cadence instead of waiting for allocator-internal triggers (a whole page freed, a heap collect every 10,000 slow-path allocations, a thread exit). 0 disables."
+    )]
+    pub allocator_purge_interval_secs: u64,
     #[env_config(name = "ZO_DISK_CIRCUIT_BREAKER_ENABLED", default = false)]
     pub disk_circuit_breaker_enabled: bool,
     #[env_config(
@@ -1314,6 +1877,24 @@ pub struct Common {
         help = "Disk space threshold. Values < 100 are treated as percentage of total disk space used (e.g., 90 = trigger at 90% usage), values >= 100 are treated as absolute MB of required free space"
     )]
     pub disk_circuit_breaker_threshold: usize,
+    #[env_config(
+        name = "ZO_INGEST_ADMISSION_ENABLED",
+        default = true,
+        help = "Gate ingest HTTP requests on the memory envelope BEFORE the request body is buffered/decoded. Uses Content-Length to project the in-process transient and meters it against the memory circuit breaker envelope. Envelope gating requires the memory circuit breaker to be enabled; early 413 for oversized Content-Length works regardless."
+    )]
+    pub ingest_admission_enabled: bool,
+    #[env_config(
+        name = "ZO_INGEST_ADMISSION_EXPANSION_FACTOR",
+        default = 6,
+        help = "Projected in-process expansion multiple for an uncompressed ingest body (body buffer + decode + json + arrow transient). projected = content_length * factor."
+    )]
+    pub ingest_admission_expansion_factor: usize,
+    #[env_config(
+        name = "ZO_INGEST_ADMISSION_COMPRESSED_FACTOR",
+        default = 30,
+        help = "Projected in-process expansion multiple for a compressed (gzip/deflate/br/snappy) ingest body, covering decompression plus decode expansion. projected = content_length * factor."
+    )]
+    pub ingest_admission_compressed_factor: usize,
     #[env_config(
         name = "ZO_RESTRICTED_ROUTES_ON_EMPTY_DATA",
         default = false,
@@ -1327,17 +1908,533 @@ pub struct Common {
     )]
     pub inverted_index_enabled: bool,
     #[env_config(
-        name = "ZO_INVERTED_INDEX_RESULT_CACHE_ENABLED",
+        name = "ZO_WAL_NARROW_SCHEMA",
+        default = true,
+        help = "Ingest batches carry only the fields present in the data (plus _timestamp) \
+                instead of the full stream schema: WAL arrow-IPC bytes, memtable footprint \
+                and persist width all scale with the data, not the stream-schema union. The \
+                memtable/persist/search/replay paths adapt heterogeneous batch schemas \
+                natively. Default TRUE since 2026-08-12 (owner call; both fleet envs had \
+                pinned it true since .26/.28 with no regressions) — false remains as the \
+                rollback lever."
+    )]
+    pub wal_narrow_schema: bool,
+    #[env_config(
+        name = "ZO_INGEST_CANONICAL_SCHEMA",
         default = false,
-        help = "Toggle tantivy result cache."
+        help = "Pin each stream field to the first non-null type successfully registered in the schema store and cast later scalar values to that type before alerts, partitioning, distinct extraction, and WAL writes. Existing stream field types are the rollout baseline. Failed scalar casts become null. Keep false until every writer in a mixed-version deployment understands the pinned-type policy."
+    )]
+    pub ingest_canonical_schema: bool,
+    #[env_config(
+        name = "ZO_SCHEMA_FIELD_REGISTRY",
+        default = false,
+        help = "Register the new fields and the type widenings of an existing stream as rows of the schema_fields table instead of rewriting the stream's whole schema value in meta under a stream-wide lock. Every node reads the rows whatever this value is. Enable it only once every node of the cluster runs a version that reads them: an older node does not see a field registered this way. Rows written while it was on stay in effect after it is turned off, and a type widening no longer starts a schema version in meta."
+    )]
+    pub schema_field_registry: bool,
+    #[env_config(
+        name = "ZO_VIX_EQUAL_OR_PRUNING_ENABLED",
+        default = true,
+        help = "Normalize bounded same-column string equality OR chains to IN for index/FTS candidates and extract core scan range bounds. NULL, casts, mixed types and oversized chains fail open. False restores legacy OR extraction."
+    )]
+    pub vix_equal_or_pruning_enabled: bool,
+    #[env_config(
+        name = "ZO_VIX_LIKE_PREFIX_PRUNING_ENABLED",
+        default = true,
+        help = "Use case-sensitive, non-negated string LIKE prefixes for raw-term index candidates and core scan ranges. Preserve the scan filter. Unsupported escapes, casts and ILIKE fail open. False restores legacy LIKE extraction."
+    )]
+    pub vix_like_prefix_pruning_enabled: bool,
+    #[env_config(
+        name = "ZO_VIX_FULL_SCAN_RANGED_MIN_BYTES",
+        default = 268435456,
+        help = "Wide core-file full scans that request _source switch to chunk-granular ranged \
+                reads when the object is at least this many bytes, instead of buffering the \
+                whole compressed blob in RAM. Row selections and projections without _source \
+                always use ranged reads. 0 keeps whole-object gets only for small wide scans."
+    )]
+    pub vix_full_scan_ranged_min_bytes: usize,
+    #[env_config(
+        name = "ZO_VIX_SELECTIVE_SOURCE_RANGE_PREPASS",
+        default = true,
+        help = "Use ranged reads for _source scans with a bounded string-equality prepass, \
+                including bloom-only fallbacks, regardless of object size. Broad matches \
+                retain the existing streaming fallback. Requires ZO_VIX_READ_MODE=ranged. \
+                Set false to restore the size-based whole-object read policy."
+    )]
+    pub vix_selective_source_range_prepass: bool,
+    #[env_config(
+        name = "ZO_SEARCH_LATE_SOURCE_MATERIALIZE",
+        default = false,
+        help = "For core-file _source scans, evaluate supported deterministic predicates \
+                on native columns before reading matching source rows. Includes IN and \
+                full-text LIKE fallbacks. Retains at most 2 percent of rows, capped at \
+                65536 row ids; broad matches and source-dependent predicates use the \
+                existing scan. The pass reserves its match vector, one decoded window of \
+                the predicate columns and the selection in the query memory pool; a refused \
+                reservation uses the existing scan. \
+                Set false to disable this predicate-first pass."
+    )]
+    pub search_late_source_materialize: bool,
+    #[env_config(
+        name = "ZO_VIX_EVAL_BAIL_BYTES",
+        default = 536870912,
+        help = "Give up an index-optimizer evaluation when its PROJECTED total fetch volume \
+                (bytes fetched so far / files evaluated × files total, sampled after 32 files) \
+                exceeds this many bytes, handing the remaining files to the columnar scan with \
+                the filter added back. Low-selectivity conditions cost more through the index \
+                than through the scan. 0 disables the bail-out."
+    )]
+    pub vix_eval_bail_bytes: usize,
+    /// Move-job builds whose input WAL original bytes meet this spool the
+    /// finished .vix container to `<wal>/vix_spool` and upload from the
+    /// path instead of holding the whole container (plus its upload clone)
+    /// in memory. 0 disables spooling.
+    #[env_config(name = "ZO_VIX_MOVE_SPOOL_MIN_BYTES", default = 268435456)]
+    pub vix_move_spool_min_bytes: usize,
+    /// Threads decoding ONE file's chunks during a full (non-selected)
+    /// vix scan; 0 = single-threaded (the default — cross-file concurrency
+    /// usually saturates cores first, raise for few-big-files scans).
+    #[env_config(name = "ZO_VIX_SCAN_DECODE_THREADS", default = 0)]
+    pub vix_scan_decode_threads: usize,
+    #[env_config(
+        name = "ZO_VIX_SELECTION_DECODE_CHUNKS",
+        default = 4,
+        help = "Touched chunks of ONE .vix file decoded at once when a scan fetches the rows \
+                an index selected (one selected row costs the decode of its whole chunk). \
+                The chunks decode on the shared CPU pool and their batches are delivered in \
+                scan order. Each chunk in flight is admitted in the query memory pool for \
+                its encoded and decoded bytes, at most 32 MiB per chunk on average over a \
+                scan, and over the process at most one chunk per CPU pool thread; a chunk \
+                that is refused, or that no pool thread has started when its turn comes, \
+                decodes on the scan thread. 0 or 1 decodes one chunk at a time on the scan \
+                thread."
+    )]
+    pub vix_selection_decode_chunks: usize,
+    #[env_config(
+        name = "ZO_VIX_ORDER_MERGE_MAX_REGIONS",
+        default = 64,
+        help = "Concat-order .vix files with at most this many proven desc regions serve \
+                ORDER BY _timestamp DESC through the k-way region merge (declared sort, \
+                no SortExec); wider files fall back to the real sort. Each OPEN region \
+                costs one decoded chunk window; lazy opening keeps the usual count near 1. \
+                0 disables merged ordered reads (every concat file sorts)."
+    )]
+    pub vix_order_merge_max_regions: usize,
+    #[env_config(
+        name = "ZO_VIX_POSTINGS_CHUNK_BYTES",
+        default = 131072,
+        help = "Target chunk size for the postings column in .vix index files."
+    )]
+    pub vix_postings_chunk_bytes: usize,
+    #[env_config(
+        name = "ZO_VIX_BLOOM_FPP",
+        default = 0.001,
+        help = "False-positive probability of per-file value blooms in .vix files (needle \
+                queries probe hundreds of files; each false positive costs a dictionary walk)."
+    )]
+    pub vix_bloom_fpp: f64,
+    #[env_config(
+        name = "ZO_VIX_FETCH_CONCURRENCY",
+        default = 16,
+        help = "Global cap on in-flight .vix range fetches per process. Queue wait does NOT \
+                count toward the active fetch's ZO_VIX_FETCH_TIMEOUT, so wide eval fan-out \
+                cannot manufacture spurious timeouts (whose fallback converts \
+                index-answerable queries into full scans); the wait has that same bound of \
+                its own. 0 = uncapped."
+    )]
+    pub vix_fetch_concurrency: usize,
+    #[env_config(
+        name = "ZO_VIX_FETCH_MAX_BYTES",
+        default = 0,
+        help = "Raw-byte ceiling for active VIX reads, complete batch accumulation and \
+                undelivered results - held once by index evaluation point reads and once by \
+                the DataFusion docs scan, so KiB-sized index reads never queue behind \
+                multi-MiB scan batches. Delivered reader/scan buffers are governed by the \
+                evaluation memory pool and reader-cache accounting, not this fetch lease. \
+                0 = min(memory/16, 256MiB), with a 16MiB floor capped at actual memory. \
+                Positive values are exact bytes, not MiB. Oversized requests fail safely."
+    )]
+    pub vix_fetch_max_bytes: usize,
+    #[env_config(
+        name = "ZO_VIX_EVAL_MAX_BYTES",
+        default = 0,
+        help = "Node-wide pool for the measured memory (retained metadata plus pending \
+                allocations) of VIX index evaluations in flight; the vix_eval_memory_bytes \
+                gauge shows its occupancy. Evaluations are admitted by count \
+                (ZO_VIX_SEARCH_CONCURRENCY) and charge the pool as they grow, so size it at \
+                concurrency x the per-evaluation peak (~16MiB per slot); a pool that stays \
+                full for 500ms hands the file to the scan branch (pool_exhausted). \
+                0 = min(memory/8, 1GiB), with a 64MiB floor capped at actual memory. \
+                Positive values are exact bytes, not MiB."
+    )]
+    pub vix_eval_max_bytes: usize,
+    #[env_config(
+        name = "ZO_CACHE_LATEST_FILES_DOWNLOAD_MAX_BYTES",
+        default = 0,
+        help = "Raw-byte ceiling for ACTIVE background file downloads (objects a worker \
+                currently owns; queued fills hold no object bytes and are bounded by \
+                count). 0 = min(memory/8, 1GiB), with a 64MiB floor capped at actual \
+                memory. Positive values are exact bytes, not MiB; a single object larger \
+                than the ceiling is not queued."
+    )]
+    pub cache_latest_files_download_max_bytes: usize,
+    #[env_config(
+        name = "ZO_VIX_PLIST_MIN_DOCS",
+        default = 0,
+        help = "Terms with at least this many matching docs store postings out-of-row with a \
+                skip table (rank-based eval skips decoding dense lists). 0 = off. Enable ONLY \
+                after every reader in the fleet ships pointer-cell support (#15 rollout)."
+    )]
+    pub vix_plist_min_docs: usize,
+    #[env_config(
+        name = "ZO_VIX_INDEX_DISABLED_STREAM_TYPES",
+        default = "metrics",
+        help = "Comma-separated stream types whose core .vix files are COLUMN-STORE ONLY (#40): \
+                no term index built or merged; every schema field materializes as a docs \
+                column; queriers route those streams straight to the columnar scan."
+    )]
+    pub vix_index_disabled_stream_types: String,
+    #[env_config(
+        name = "ZO_VIX_VALUE_INDEX_EXCLUDED_FIELDS",
+        default = "",
+        help = "Comma-separated fields retained in every native docs column and in the \
+                key-presence index, but excluded from exact value terms. Equality/IN \
+                predicates on these fields fall back to the column scan. Use for \
+                near-row-cardinality values such as trace start_time/end_time where a \
+                term dictionary adds build cost without useful pruning."
+    )]
+    pub vix_value_index_excluded_fields: String,
+    #[env_config(
+        name = "ZO_VIX_L0_INDEX_OFF_STREAM_TYPES",
+        default = "",
+        help = "Comma-separated stream types whose ingest-side builds (the WAL move job and \
+                the segment L0 builder) write COLUMN-STORE-ONLY core files (#42 hot-data \
+                mode): no term index is built at L0 — every present field materializes as a \
+                docs column and recent-window filters run columnar — and the index appears \
+                when compaction merges/heals the files (merge plans ignore this list and \
+                keep indexing per ZO_VIX_INDEX_DISABLED_STREAM_TYPES). DEFAULT EMPTY (off). \
+                Enable only when EVERY querier runs the index-off read guards (.88+): a \
+                pre-guard reader treats an index-off file's empty dictionary as proof of \
+                field absence and silently drops rows."
+    )]
+    pub vix_l0_index_off_stream_types: String,
+    #[env_config(
+        name = "ZO_VIX_LOGS_L0_INDEX_ENABLED",
+        default = false,
+        help = "Build term indexes for logs L0 files even when logs is listed in \
+                ZO_VIX_L0_INDEX_OFF_STREAM_TYPES. False preserves the existing L0 policy. \
+                ZO_VIX_INDEX_DISABLED_STREAM_TYPES always takes precedence. Enable on a \
+                canary only after measuring builder CPU, latency and segment backlog."
+    )]
+    pub vix_logs_l0_index_enabled: bool,
+    #[env_config(
+        name = "ZO_VIX_LOGS_INDEX_COVERAGE_MINUTES",
+        default = 0,
+        help = "Target minutes from immutable logs data-object creation to index coverage. \
+                0 preserves legacy heal scheduling. Positive values probe unmerged L0 \
+                remainders during compaction, using object last_modified, not event time. \
+                Overdue files use the existing sidecar-only heal and CAS publication. \
+                This is a best-effort target, not a deadline guarantee under backlog; \
+                merge-debt scheduling must be enabled. Start a canary with 5 minutes."
+    )]
+    pub vix_logs_index_coverage_minutes: u64,
+    #[env_config(
+        name = "ZO_VIX_LOGS_INDEX_COVERAGE_PROBES_PER_MINUTE",
+        default = 12,
+        help = "Per-process admission rate for additional logs index-coverage probes. \
+                Probes are serialized and spaced evenly; 0 is treated as 1. Each probe \
+                reads primary file-list metadata and at most two object HEADs. Repairs \
+                share the existing bounded merge worker queue and rebuild memory budget."
+    )]
+    pub vix_logs_index_coverage_probes_per_minute: u32,
+    #[env_config(
+        name = "ZO_VIX_METRICS_CORE_FILE_ENABLED",
+        default = false,
+        help = "Activation switch for metrics streams writing core .vix files at all \
+                (column-store-only per ZO_VIX_INDEX_DISABLED_STREAM_TYPES). DEFAULT OFF: flip \
+                only after EVERY querier in the fleet runs the index-off read guards (#15 \
+                rollout discipline) — a pre-guard reader treats an index-off file's empty \
+                dictionary as proof of field absence and silently drops rows."
+    )]
+    pub vix_metrics_core_file_enabled: bool,
+    #[env_config(
+        name = "ZO_VIX_BLOOM_COMPOSITE",
+        default = true,
+        help = "#48: per-file COMPOSITE value bloom — one reserved section keyed by \
+                {field name}\\0{value}. When true, it covers all eligible terms, making \
+                equality on any field bloom-decidable (file-skip pruning over multi-day \
+                windows with ~8KiB reads per 256-file .bf group). When false, broad \
+                any-field coverage is disabled, but fields explicitly listed in \
+                ZO_VIX_BLOOM_ONLY_FIELDS still use their selective composite unless excluded \
+                by ZO_VIX_BLOOM_ONLY_NEVER. Adds one hash per distinct included term at \
+                build/merge time and ~2 bytes per distinct term of blob size at the default \
+                FPP. Readers that predate the section ignore it; the pruner keeps files whose \
+                .bf lacks it (fail-open) — safe to enable per-side in any order."
+    )]
+    pub vix_bloom_composite: bool,
+    #[env_config(
+        name = "ZO_VIX_BLOOM_ONLY_FIELDS",
+        default = "",
+        help = "Comma list of STRING fields demoted from the term index to bloom-only \
+                (#52): no dictionary/postings; values land in the composite bloom and \
+                equality queries take file-level bloom pruning + in-file column scan. \
+                For high-cardinality IDs (trace_id/span_id) this removes the most \
+                expensive part of the index build."
+    )]
+    pub vix_bloom_only_fields: String,
+    #[env_config(
+        name = "ZO_VIX_BLOOM_ONLY_NEVER",
+        default = "",
+        help = "Comma list of fields NEVER auto-demoted to bloom-only (keeps prefix \
+                search / index serving for fields the auto ratio would otherwise demote)."
+    )]
+    pub vix_bloom_only_never: String,
+    #[env_config(
+        name = "ZO_VIX_BLOOM_ONLY_AUTO_RATIO",
+        default = 0.5,
+        help = "AUTO bloom-only demotion threshold (#52): a string term field whose \
+                distinct-value/row ratio is >= this (and clears \
+                ZO_VIX_BLOOM_ONLY_MIN_DISTINCT) is written bloom-only. ONE rule, applied \
+                at BOTH write sites since v2 M7: merge plans count the input dictionaries, \
+                and first-encode builds (the move job) count the writer's own term map — \
+                ID-shaped fields (trace_id/span_id) are demoted from birth. The marker is \
+                sticky across merges; ZO_VIX_BLOOM_ONLY_NEVER + a heal un-demotes. \
+                DEFAULT 0.5 (the dev-proven value); 0 disables auto entirely."
+    )]
+    pub vix_bloom_only_auto_ratio: f64,
+    #[env_config(
+        name = "ZO_VIX_BLOOM_ONLY_AUTO_ID_ONLY",
+        default = false,
+        help = "Restrict AUTO bloom-only demotion to semantic identifier field names. \
+                Explicit ZO_VIX_BLOOM_ONLY_FIELDS entries remain authoritative and are not \
+                gated. False preserves the legacy ratio-only AUTO behavior."
+    )]
+    pub vix_bloom_only_auto_id_only: bool,
+    #[env_config(
+        name = "ZO_VIX_BLOOM_ONLY_MIN_DISTINCT",
+        default = 65536,
+        help = "Absolute distinct-term floor for the auto bloom-only demotion — small \
+                files' noisy ratios must not demote real fields."
+    )]
+    pub vix_bloom_only_min_distinct: u64,
+    #[env_config(
+        name = "ZO_VIX_BLOOM_AUTO_MIN_DISTINCT",
+        default = 1024,
+        help = "AUTO ADDITIVE per-field value blooms (DESIGN-COLD-MISS §3): every \
+                string term field (not fts / bloom-only / demoted / excluded / partial, \
+                not already a bloom_filter_fields entry) whose EXACT distinct-value count \
+                at finish is >= this AND whose distinct/rows ratio is <= \
+                ZO_VIX_BLOOM_AUTO_MAX_RATIO (or whose name is ID-like) gets its own SBBF \
+                section, admitted smallest-first within ZO_VIX_BLOOM_AUTO_MAX_DATA_PCT. \
+                Applied identically on first encode, merge, spilled rebuild and heal; \
+                selected fields are flagged `bf` in the sidecar fields table. 0 disables."
+    )]
+    pub vix_bloom_auto_min_distinct: u64,
+    #[env_config(
+        name = "ZO_VIX_BLOOM_AUTO_MAX_RATIO",
+        default = 0.25,
+        help = "AUTO additive per-field blooms: a NON-ID-like candidate qualifies only \
+                while distinct/rows <= this (a near-unique free-text field is not a needle \
+                field and its section would be rows-sized); ID-like names are exempt."
+    )]
+    pub vix_bloom_auto_max_ratio: f64,
+    #[env_config(
+        name = "ZO_VIX_BLOOM_AUTO_MAX_DATA_PCT",
+        default = 2.0,
+        help = "AUTO additive per-field blooms: the qualified candidates are admitted \
+                smallest-distinct first while the SUM of their section bytes stays within \
+                this percent of the data object's bytes."
+    )]
+    pub vix_bloom_auto_max_data_pct: f64,
+    #[env_config(
+        name = "ZO_L0_SUPERBATCH_MB",
+        default = 512,
+        help = "#54: builders CONCATENATE consecutive full segment claims until this \
+                many megabytes (or the age cap) and build them as ONE batch — each \
+                touched (stream, hour) becomes one L0 file instead of one per claim. \
+                0 restores per-claim builds. Bounds the builder's decoded-frame memory."
+    )]
+    pub segment_build_superbatch_mb: usize,
+    #[env_config(
+        name = "ZO_L0_SUPERBATCH_MAX_SECS",
+        default = 120,
+        help = "#54: age cap on super-batch accumulation — also the crash-replay bound \
+                (an unfinished super-batch re-pends whole via lease expiry)."
+    )]
+    pub segment_build_superbatch_max_secs: u64,
+    #[env_config(
+        name = "ZO_VIX_MAX_RAW_TERM_LENGTH",
+        default = 65532,
+        help = "Raw (non-full-text) values longer than this are skipped from the term index \
+                WITHOUT degrading the field (owner call 2026-08-12, performance-first — \
+                previously one oversize value made the field partial for the whole file, \
+                sending every query on it to the scan branch): the index stays authoritative, \
+                so an equality search for a skipped oversize literal itself silently misses \
+                those rows. Key terms still index the rows (IS [NOT] NULL exact); skips are \
+                counted in writer stats. Full-text fields tokenize regardless of value length. \
+                The 64KiB ceiling is a format bound (composite term key must fit the \
+                dictionary key space) — do not raise it."
+    )]
+    pub vix_max_raw_term_len: usize,
+    #[env_config(
+        name = "ZO_VIX_DOCS_CHUNK_BYTES",
+        default = 16777216,
+        help = "Uncompressed-byte budget of one docs-blob chunk in core .vix files — the \
+                decompression unit of a matched-row point read. Rows per chunk are \
+                clamp(budget / avg_present_row_bytes, 64, ZO_VIX_DOCS_CHUNK_MAX_ROWS), so \
+                the effective chunk can exceed the budget for very wide rows. Default \
+                16 MiB (owner call 2026-08-18 on the M8 chunk-size sweep, S2: merge wall \
+                −25% / merge VmHWM −17%, storage-neutral, cost ~2x _source point-read \
+                decode; 4 MiB remains the point-read-optimal knob value). 0 = the \
+                16 MiB default."
+    )]
+    pub vix_docs_chunk_bytes: usize,
+    #[env_config(
+        name = "ZO_VIX_DOCS_CHUNK_MAX_ROWS",
+        default = 65536,
+        help = "Rows-per-chunk ceiling of the ZO_VIX_DOCS_CHUNK_BYTES clamp (the historical \
+                hard cap, unchanged by the M9 budget default flip). The cap is \
+                what bounds a huge byte budget: at ~1 KiB average rows a 64 MiB budget \
+                already saturates it. Raising it toward the file's row count makes the whole \
+                file one chunk = one zone-map/stats entry (no intra-file pruning), one \
+                RowSelection granule and one DECOMPRESSION unit per matched-row point read \
+                (M8 sweep knob). Values below the 64-row floor are raised to the floor; \
+                0 = the 65,536 default."
+    )]
+    pub vix_docs_chunk_max_rows: usize,
+    #[env_config(
+        name = "ZO_VIX_DOCS_RESIDENT_BUDGET_MB",
+        default = 1024,
+        help = "Compaction merge docs writer: RESIDENT decoded bytes (MiB) the passthrough \
+                layout writer may hold across ALL columns' open coalescing runs before it \
+                closes the runs holding at least a 1/(4n) share of it; closed runs are \
+                admitted to the CPU pool under a further budget of half this value, so \
+                one merge's docs writer holds about 1.5x this. Lower = less memory per \
+                merge, finer leaves (more per-column chunks) on wide schemas; higher = \
+                longer runs up to the per-column caps. 0 = the built-in 1024."
+    )]
+    pub vix_docs_resident_budget_mb: usize,
+    #[env_config(
+        name = "ZO_VIX_L0_ALIGNED_CHUNKS",
+        default = false,
+        help = "L0 segment builds write the docs blob with the layout strategy compaction \
+                merges use, with the chunk boundaries of all columns on one row grid. Columns \
+                that are null on nearly every row are stored as one constant or sparse run \
+                instead of being expanded per row block, which is most of the writer's memory \
+                on streams with thousands of fields. The files carry no vortex chunk \
+                statistics (like merged files); readers of any version read them. Applies to \
+                the direct L0 build of logs and traces."
+    )]
+    pub vix_l0_aligned_chunks: bool,
+    #[env_config(
+        name = "ZO_VIX_STATS_MIN_DENSITY",
+        default = 0.1,
+        help = "H2 pay-as-you-go per-column chunk stats: presence-density threshold (present \
+                rows / total rows) below which a docs column gets NO per-chunk min/max rows in \
+                the data object's stats blob — it keeps its file-level presence count. Sparse \
+                columns cost a presence entry, never a stats table. 0 = the built-in 0.1."
+    )]
+    pub vix_stats_min_density: f64,
+    #[env_config(
+        name = "ZO_VIX_STATS_MAX_BYTES",
+        default = 1048576,
+        help = "Byte cap of one data object's per-column chunk-stats blob (densest columns are \
+                kept first; the rest keep file-level presence only). Bounds footer-region size \
+                on wide corpora (H2: footer grows sub-linearly with column count). 0 = the \
+                built-in 1 MiB."
+    )]
+    pub vix_stats_max_bytes: usize,
+    #[env_config(
+        name = "ZO_VIX_READ_MODE",
+        default = "ranged",
+        help = "How queries read .vix containers from object storage: 'ranged' (default) \
+                fetches only the puffin footer, the term dictionary and the postings/docs \
+                chunks a query touches via range GETs — cold index evaluation stops \
+                downloading whole objects (whole-file background caching for the scan path \
+                still applies); 'cached' downloads the whole object through the file cache \
+                ladder before evaluating, as before."
+    )]
+    pub vix_read_mode: String,
+    #[env_config(
+        name = "ZO_VIX_MERGE_THREAD_NUM",
+        default = 0,
+        help = "Threads used by one core-file compaction merge (input decode + the \
+                range-partitioned term-dictionary merge). 0 = the machine's available \
+                parallelism. Each compact worker merge spawns its own set, so lower this \
+                when many ZO_FILE_MERGE_THREAD_NUM workers merge concurrently."
+    )]
+    pub vix_merge_thread_num: usize,
+    #[env_config(
+        name = "ZO_VIX_IO_THREAD_NUM",
+        default = 0,
+        help = "Worker threads of the process-wide VIX orchestration/I-O runtime. Every open \
+                docs writer stream runs one task on it, so concurrent compaction merges \
+                queue behind each other when it is too small. 0 = auto: 4 on a node whose \
+                only CPU-heavy role is compaction, 2 otherwise. Read once, before the first \
+                writer starts."
+    )]
+    pub vix_io_thread_num: usize,
+    #[env_config(
+        name = "ZO_VIX_MERGE_KWAY_THREADS",
+        default = 0,
+        help = "#51b: range parallelism of the compaction term-dictionary k-way merge — \
+                the output key space splits into real-key ranges merged concurrently. \
+                0 = min(available parallelism, 8); 1 = exactly one range (the sequential \
+                path). Always additionally capped by the per-merge thread budget \
+                (ZO_VIX_MERGE_THREAD_NUM), so it stacks with it rather than widening it."
+    )]
+    pub vix_merge_kway_threads: usize,
+    #[env_config(
+        name = "ZO_VIX_REBUILD_CONCURRENCY",
+        default = 0,
+        help = "M12: process-wide admission for REBUILD-path compaction merges (decode + \
+                re-derive terms from _source — the memory-heavy shape; the dev launch's \
+                first-hour OOM wave was 8 concurrent first-gen rebuilds over multi-GB \
+                groups). At most this many rebuilds run at once; extra rebuild-path \
+                merges WAIT (their worker blocks) while passthrough/k-way fast-path \
+                merges stay unthrottled. 0 = auto: max(1, ZO_FILE_MERGE_THREAD_NUM / 2). \
+                Always admits at least one."
+    )]
+    pub vix_rebuild_concurrency: usize,
+    #[env_config(
+        name = "ZO_VIX_REBUILD_HEADROOM_MB",
+        default = 5120,
+        help = "M30: live-memory admission for rebuild slots BEYOND the guaranteed \
+                first one. An extra rebuild is admitted only while sampled process RSS \
+                plus this many MB charged for every extra rebuild in flight (the \
+                candidate included) stays under 90% of the memory limit — \
+                ZO_VIX_REBUILD_CONCURRENCY becomes the hard CAP and live RSS decides \
+                how much of it is usable moment to moment. This replaces the blind \
+                count raise the M12 gate contract owed: per-rebuild transit varies \
+                5-10x per stream, so it is bounded at runtime instead of estimated. \
+                Waiters re-check every 500ms as RSS moves. 0 = no memory check (the \
+                count is the only gate, exact M12 behavior). The first rebuild always \
+                admits regardless, so progress is guaranteed."
+    )]
+    pub vix_rebuild_headroom_mb: usize,
+    #[env_config(
+        name = "ZO_VIX_BUILD_THREAD_NUM",
+        default = 0,
+        help = "Threads used to ENCODE one single-file core build on the WAL→storage \
+                move job (the `docs` + index blob compression pipeline). 0 = auto: the \
+                machine's available parallelism on a DEDICATED ingester (spare cores, no \
+                query/compaction competition), else 1 (a combined ingester+querier/compactor \
+                node keeps the build single-threaded so it never competes with the query \
+                fan-out or compaction merge — the freed cores serve query tail latency). \
+                The move job already builds separate files in parallel across \
+                ZO_FILE_MOVE_THREAD_NUM workers; raise this only when files are few and \
+                large so the across-file pool is underused. Term accumulation stays \
+                single-core per file (measured non-dominant vs the across-file pool; see \
+                WORKLOG PHASE C2)."
+    )]
+    pub vix_build_thread_num: usize,
+    #[env_config(
+        name = "ZO_INVERTED_INDEX_RESULT_CACHE_ENABLED",
+        default = true,
+        help = "Toggle the vix per-file index result cache. Safe by construction: keys are \
+                structural (condition hash + optimize-rule params + file key), files are \
+                immutable, and only files fully inside the query range are served."
     )]
     pub inverted_index_result_cache_enabled: bool,
-    #[env_config(
-        name = "ZO_INVERTED_INDEX_OLD_FORMAT",
-        default = false,
-        help = "Use old format for inverted index, it will generate same stream name for index."
-    )]
-    pub inverted_index_old_format: bool,
     #[env_config(
         name = "ZO_INVERTED_INDEX_COUNT_OPTIMIZER_ENABLED",
         default = true,
@@ -1358,6 +2455,15 @@ pub struct Common {
     pub show_stream_dates_doc_num: bool,
     #[env_config(name = "ZO_INGEST_BLOCKED_STREAMS", default = "")] // use comma to split
     pub blocked_streams: String,
+    #[env_config(
+        name = "ZO_INGEST_METRICS_DROP",
+        default = false,
+        help = "Emergency valve: every metrics ingest request (OTLP gRPC/HTTP, Prometheus \
+                remote-write, /ingest/metrics/_json) is acknowledged with its normal success \
+                response and the payload is discarded before parsing or writing. Senders see \
+                200 and do not retry; nothing reaches the WAL, schema, or file_list."
+    )]
+    pub ingest_metrics_drop: bool,
     #[env_config(name = "ZO_REPORT_USER_NAME", default = "")]
     pub report_user_name: String,
     #[env_config(name = "ZO_REPORT_USER_PASSWORD", default = "")]
@@ -1372,8 +2478,6 @@ pub struct Common {
     pub format_stream_name_to_lower: bool,
     #[env_config(name = "ZO_BULK_RESPONSE_INCLUDE_ERRORS_ONLY", default = false)]
     pub bulk_api_response_errors_only: bool,
-    #[env_config(name = "ZO_ALLOW_USER_DEFINED_SCHEMAS", default = false)]
-    pub allow_user_defined_schemas: bool,
     #[env_config(
         name = "ZO_MEM_TABLE_STREAMS",
         default = "",
@@ -1508,16 +2612,10 @@ pub struct Common {
     pub env_watcher_interval: u64,
     #[env_config(
         name = "ZO_LOG_PAGE_DEFAULT_FIELD_LIST",
-        default = "uds",
-        help = "Which fields to show by default in logs search page. Valid values - all,uds,interesting"
+        default = "all",
+        help = "Which fields to show by default in logs search page. Valid values - all,interesting"
     )]
     pub log_page_default_field_list: String,
-    #[env_config(
-        name = "ZO_TRACES_LIST_INDEX_ENABLED",
-        default = true,
-        help = "enable trace list index for traces"
-    )]
-    pub traces_list_index_enabled: bool,
     #[env_config(
         name = "ZO_INGESTION_LOG_ENABLED",
         default = true,
@@ -1542,6 +2640,18 @@ impl Common {
     pub fn should_create_span(&self) -> bool {
         self.tracing_enabled || self.tracing_search_enabled || self.search_inspector_enabled
     }
+
+    /// Decoded-byte cap for one segment-builder `(stream, hour)` chunk.
+    ///
+    /// Compute this directly from the normalized config on every use: config
+    /// is already process-global, so a second cache would make tests and
+    /// runtime overrides observe different values. Saturation keeps an
+    /// extreme environment override from wrapping to a tiny admission cap.
+    pub fn segment_build_chunk_bytes(&self) -> usize {
+        self.segment_build_chunk_mb
+            .max(1)
+            .saturating_mul(1024 * 1024)
+    }
 }
 
 #[derive(Serialize, EnvConfig, Default)]
@@ -1562,28 +2672,6 @@ pub struct Limit {
     // MB, per data file size limit in memory
     #[env_config(name = "ZO_MAX_FILE_SIZE_IN_MEMORY", default = 512)]
     pub max_file_size_in_memory: usize,
-    #[deprecated(
-        since = "0.14.1",
-        note = "Please use `ZO_SCHEMA_MAX_FIELDS_TO_ENABLE_UDS` instead. This ENV is subject to be removed soon"
-    )]
-    #[env_config(
-        name = "ZO_UDSCHEMA_MAX_FIELDS",
-        default = 0,
-        help = "Exceeding this limit will auto enable user-defined schema"
-    )]
-    pub udschema_max_fields: usize,
-    #[env_config(
-        name = "ZO_SCHEMA_MAX_FIELDS_TO_ENABLE_UDS",
-        default = 1000,
-        help = "Exceeding this limit will auto enable user-defined schema"
-    )]
-    pub schema_max_fields_to_enable_uds: usize,
-    #[env_config(
-        name = "ZO_USER_DEFINED_SCHEMA_MAX_FIELDS",
-        default = 1000,
-        help = "Maximum number of fields allowed in user-defined schema"
-    )]
-    pub user_defined_schema_max_fields: usize,
     // MB, total data size of memtable in memory
     #[env_config(name = "ZO_MEM_TABLE_MAX_SIZE", default = 0)]
     pub mem_table_max_size: usize,
@@ -1593,6 +2681,24 @@ pub struct Limit {
         help = "MemTable bucket num, default is 1"
     )] // default is 1
     pub mem_table_bucket_num: usize,
+    #[env_config(
+        name = "ZO_SEGMENT_SCAN_MAX_BYTES",
+        default = 536870912,
+        help = "Soft per-query budget (bytes) on not-yet-sealed live data one segment scan may keep; crossing it logs a warning and the query CONTINUES (0 disables the warning). The hard stop is half the pod's cgroup memory limit."
+    )]
+    pub segment_scan_max_bytes: usize,
+    #[env_config(
+        name = "ZO_SEGMENT_SCAN_POOL_BYTES",
+        default = 0,
+        help = "Process-wide cap (bytes) on not-yet-sealed live data ALL concurrent segment scans on this node may hold at once. A scan whose next batch does not fit waits FIFO for running scans to release their rows (up to 60 s, then fails with a clear error); the per-query hard stop is min(half the pod's cgroup memory limit, this pool). 0 = auto: 1/8 of the memory limit, clamped to [1 GiB, 8 GiB]. Occupancy: zo_segment_scan_retained_bytes. Without it 29 concurrent needle lookups retaining 335 MB each OOM-killed 7 of 10 prod queriers (2026-10-16 03:19Z)."
+    )]
+    pub segment_scan_pool_bytes: usize,
+    #[env_config(
+        name = "ZO_STORAGE_SCAN_MAX_BYTES",
+        default = 0,
+        help = "Per follower query, the most compressed bytes the storage scan branch (files the index could not answer or prune) may open, for ORDER BY _timestamp LIMIT selects only. Past it the files at the ORDER BY end that fit (newest for DESC, oldest for ASC) are scanned and the response is marked partial with a message naming the skipped files and bytes — instead of reserving the whole shared DataFusion pool for one needle lookup. 0 disables the cap."
+    )]
+    pub storage_scan_max_bytes: usize,
     #[env_config(name = "ZO_MEM_PERSIST_INTERVAL", default = 2)] // seconds
     pub mem_persist_interval: u64,
     #[env_config(name = "ZO_WAL_WRITE_BUFFER_SIZE", default = 16384)] // 16 KB
@@ -1604,10 +2710,16 @@ pub struct Limit {
     #[env_config(name = "ZO_FILE_PUSH_LIMIT", default = 0)] // files
     pub file_push_limit: usize,
     // over this limit will skip merging on ingester
-    #[env_config(name = "ZO_FILE_MOVE_FIELDS_LIMIT", default = 2000)]
-    pub file_move_fields_limit: usize,
     #[env_config(name = "ZO_FILE_MOVE_THREAD_NUM", default = 0)]
     pub file_move_thread_num: usize,
+    #[env_config(
+        name = "ZO_SHUTDOWN_MOVE_DEADLINE",
+        default = 480,
+        help = "Ingester shutdown: after the memtable flush, keep moving WAL parquet to \
+                object storage for up to this many seconds so scale-in never strands data \
+                on the released volume (OSS twin of the enterprise drain). 0 disables."
+    )]
+    pub shutdown_move_deadline: u64,
     #[env_config(name = "ZO_FILE_MERGE_THREAD_NUM", default = 0)]
     pub file_merge_thread_num: usize,
     #[env_config(name = "ZO_MEM_DUMP_THREAD_NUM", default = 0)]
@@ -1618,7 +2730,286 @@ pub struct Limit {
     pub usage_reporting_thread_num: usize,
     #[env_config(name = "ZO_QUERY_THREAD_NUM", default = 0)]
     pub query_thread_num: usize,
-    #[env_config(name = "ZO_FILE_DOWNLOAD_THREAD_NUM", default = 0)]
+    #[env_config(
+        name = "ZO_QUERY_MAX_CONCURRENCY",
+        default = 30,
+        help = "Max concurrent queries this node LEADS (SQL + promql). Requests past the limit get HTTP 429 immediately — no queueing (0 = unlimited). Since .80: replaces the global cluster query queue."
+    )]
+    pub query_max_concurrency: usize,
+    #[env_config(
+        name = "ZO_VIX_EAGER_TAIL_BYTES",
+        default = 262144,
+        help = "Eager tail fetch size for ranged .vix sidecar opens (bytes; 0 = built-in 128 KiB, the data object's fixed probe). Index blobs cluster at the file's end, so a tail covering them turns a cold open + term eval into one ranged GET on small files."
+    )]
+    pub vix_eager_tail_bytes: u64,
+    #[env_config(
+        name = "ZO_VIX_SIDECAR_TAIL_ZSTD",
+        default = false,
+        help = "Write .vxi sidecars with a zstd-compressed puffin footer payload and a zstd-stored dict block index (layout_gen=2): a cold open's one eager-tail read then covers footer + dict on far more files. READERS PREDATING THE COMPRESSED FOOTER REJECT SUCH SIDECARS AT OPEN — enable only after every querier, compactor and ingester runs a build that parses it."
+    )]
+    pub vix_sidecar_tail_zstd: bool,
+    #[env_config(
+        name = "ZO_VIX_SIDECAR_META_FB",
+        default = false,
+        help = "Also write the open-time tables of .vxi sidecars (fields, dict field pages, data columns) as the binary o2-vix-meta-v1 FlatBuffers blob. Additive: the JSON properties stay, so older readers are unaffected; readers that know the blob skip the JSON parse of those tables. Enable on the writers (ingester, compactor) once the queriers run a build that reads it."
+    )]
+    pub vix_sidecar_meta_fb: bool,
+    #[env_config(
+        name = "ZO_VIX_SIDECAR_META_ONLY",
+        default = false,
+        help = "With ZO_VIX_SIDECAR_META_FB: leave the JSON tables the blob carries (fields, dict_field_pages_v1, the columns list of the embedded data footer) out of the .vxi footer, which removes their decompress-and-parse cost from every open. ONE-WAY FOR THE FILES WRITTEN: BUILDS THAT DO NOT READ METADATA BLOB VERSION 2 CANNOT OPEN THEM — enable only after every querier and compactor runs a build that does, and do not roll those back afterwards."
+    )]
+    pub vix_sidecar_meta_only: bool,
+    #[env_config(
+        name = "ZO_VIX_SIDECAR_FIRST_OPEN",
+        default = false,
+        help = "Ranged .vix opens with a sidecar fetch the sidecar tail ONLY and synthesize the data object's container from the sidecar's embedded data footer (data_footer_v1): a cold index miss costs one GET instead of two. Sidecars written before the property existed fall back to the data-tail fetch (a second round trip)."
+    )]
+    pub vix_sidecar_first_open: bool,
+    #[env_config(
+        name = "ZO_VIX_WALK_VERIFY_MIN_BYTES",
+        default = 16777216,
+        help = "A str_match / regex conjunct on a term-indexed field normally walks the field's whole dictionary per file. When that dictionary is at least this many bytes (16 MiB) and the query's other conjuncts leave few candidate rows, the reader verifies the candidates' column values instead (docs footer + their chunks, one batched read). 0 = always walk."
+    )]
+    pub vix_walk_verify_min_bytes: u64,
+    #[env_config(
+        name = "ZO_VIX_SOURCE_PREFIX_DECODE",
+        default = true,
+        help = "A scan that needs only the leading rows of a string chunk (the newest rows of a file, an index selection early in a chunk) decodes the chunk's zstd frame up to the last requested row instead of the whole frame. Results are identical; false restores whole-frame decoding."
+    )]
+    pub vix_source_prefix_decode: bool,
+    #[env_config(
+        name = "ZO_WARMUP_CACHE_HOURS",
+        default = 0,
+        help = "Queriers prefetch the .vix index metadata (footer + directory tail) for THEIR consistent-hash share of the last N hours' files right after coming online, so post-roll cold starts serve index queries warm (0 = off). Best-effort background task; never blocks readiness."
+    )]
+    pub warmup_cache_hours: usize,
+    #[env_config(
+        name = "ZO_WARMUP_CACHE_MAX_FILES",
+        default = 50000,
+        help = "Upper bound on files one warmup pass opens (newest first)."
+    )]
+    pub warmup_cache_max_files: usize,
+    #[env_config(
+        name = "ZO_WARMUP_CACHE_CONCURRENCY",
+        default = 4,
+        help = "Concurrent index-metadata prefetches during warmup."
+    )]
+    pub warmup_cache_concurrency: usize,
+    #[env_config(
+        name = "ZO_WARMUP_SUPERVISOR_ENABLED",
+        default = false,
+        help = "Opt-in index warmup supervisor: wait for stable local ring membership, retry Busy files, yield to foreground index evaluations, and warm only newly owned ring shares. Requires ZO_WARMUP_CACHE_HOURS > 0. False restores the one-shot startup path. Readiness never waits. Default off because file_list enumeration still materializes one stream without a byte bound. Supervised passes cap selected files at 50000 and concurrency at 32."
+    )]
+    pub warmup_supervisor_enabled: bool,
+    #[env_config(
+        name = "ZO_WARMUP_RING_WAIT_SECS",
+        default = 60,
+        help = "Maximum seconds per warmup ring-convergence wait (minimum 1). A timeout is reported; the supervisor keeps watching and tries again instead of permanently skipping startup."
+    )]
+    pub warmup_ring_wait_secs: u64,
+    #[env_config(
+        name = "ZO_WARMUP_RING_SETTLE_SECS",
+        default = 2,
+        help = "Require unchanged online membership and ring ownership for this many seconds before warmup (minimum 1, capped at half the ring wait timeout). This is local convergence, not a cluster-wide barrier."
+    )]
+    pub warmup_ring_settle_secs: u64,
+    #[env_config(
+        name = "ZO_WARMUP_RING_POLL_SECS",
+        default = 5,
+        help = "Seconds between warmup ring checks (minimum 1). Epoch changes trigger only newly owned shares within ZO_WARMUP_CACHE_HOURS, not a full cache refresh."
+    )]
+    pub warmup_ring_poll_secs: u64,
+    #[env_config(
+        name = "ZO_WARMUP_BUSY_RETRIES",
+        default = 5,
+        help = "Maximum retries after a Busy warmup result per file per ownership change (capped at 16). Zero disables retries. Errors and invalid inputs are not retried."
+    )]
+    pub warmup_busy_retries: usize,
+    #[env_config(
+        name = "ZO_WARMUP_BUSY_BACKOFF_MS",
+        default = 250,
+        help = "Initial Busy retry delay in milliseconds (minimum 1). Exponential backoff is capped at 5 seconds. Sleeping retries retain no evaluation permit."
+    )]
+    pub warmup_busy_backoff_ms: u64,
+    #[env_config(
+        name = "ZO_WARMUP_PASS_TIMEOUT_SECS",
+        default = 900,
+        help = "Maximum seconds for a supervised warmup pass including enumeration and Busy retries (minimum 1). Timeout cancels unfinished reads and reports an incomplete pass; unchanged ownership is not retried indefinitely."
+    )]
+    pub warmup_pass_timeout_secs: u64,
+    #[env_config(
+        name = "ZO_QUERY_HTTP_HEARTBEAT_SECS",
+        default = 5,
+        help = "Oneshot /_search responses still running after this many seconds switch to a streamed body emitting a whitespace heartbeat every 2s, so a vanished HTTP/1.1 client fails the write and the query cancels server-side. Within the grace period status codes stay exact; after it, errors arrive in-body on a 200 (the code field). 0 disables."
+    )]
+    pub query_http_heartbeat_secs: u64,
+    #[env_config(
+        name = "ZO_VIX_SEARCH_CONCURRENCY",
+        default = 0,
+        help = "Node-wide number of .vix index files evaluated in parallel (shared fairly \
+                across concurrent queries, at least 8 per query). Per-file work is dominated \
+                by small IO waits, so this may exceed the core count. The only admission \
+                limit: memory is charged to ZO_VIX_EVAL_MAX_BYTES as evaluations run. 0 = 4x \
+                CPU cores, capped at 64."
+    )]
+    pub vix_search_concurrency: usize,
+    #[env_config(
+        name = "ZO_VIX_FETCH_TIMEOUT",
+        default = 30, // seconds
+        help = "Timeout in seconds for one .vix range fetch (footer/dictionary/postings/docs \
+                chunk). A hung object-store connection becomes an error the per-file \
+                retry/degradation path handles instead of stalling the query. A fetch that \
+                waits this long for admission (ZO_VIX_FETCH_MAX_BYTES, \
+                ZO_VIX_FETCH_CONCURRENCY) fails the same way; the wait and the active fetch \
+                are bounded separately. 0 disables both."
+    )]
+    pub vix_fetch_timeout: u64,
+    #[env_config(
+        name = "ZO_FILE_DOWNLOAD_PIPELINED_WRITE",
+        default = true,
+        help = "Overlap network reads with bounded double-buffered disk writes. False restores per-chunk blocking writes."
+    )]
+    pub file_download_pipelined_write: bool,
+    #[env_config(
+        name = "ZO_FILE_DOWNLOAD_WRITE_BUFFER_BYTES",
+        default = 8388608,
+        help = "Bytes per pipelined write buffer. Clamped to 64 KiB..64 MiB; at most two buffers per download."
+    )]
+    pub file_download_write_buffer_bytes: usize,
+    #[env_config(
+        name = "ZO_FILE_DOWNLOAD_RANGE_ENABLED",
+        default = true,
+        help = "Download large exact-size objects with ETag-pinned parallel ranges on Unix. False restores a single GET."
+    )]
+    pub file_download_range_enabled: bool,
+    #[env_config(
+        name = "ZO_FILE_DOWNLOAD_RANGE_MIN_OBJECT_BYTES",
+        default = 67108864,
+        help = "Minimum known object size for parallel ranges, in bytes. Values below one are treated as one."
+    )]
+    pub file_download_range_min_object_bytes: u64,
+    #[env_config(
+        name = "ZO_FILE_DOWNLOAD_RANGE_SEGMENT_BYTES",
+        default = 8388608,
+        help = "Bytes per range GET. Clamped to 64 KiB..64 MiB."
+    )]
+    pub file_download_range_segment_bytes: usize,
+    #[env_config(
+        name = "ZO_FILE_DOWNLOAD_RANGE_CONCURRENCY",
+        default = 4,
+        help = "Maximum active ranges per object, including writes. Clamped to 1..8."
+    )]
+    pub file_download_range_concurrency: usize,
+    #[env_config(
+        name = "ZO_FILE_DOWNLOAD_RANGE_SEGMENT_TIMEOUT_SECS",
+        default = 30,
+        help = "Deadline for each range request and body, and the initial HEAD. Minimum one second. Retry each failed range once; never retry a physical write."
+    )]
+    pub file_download_range_segment_timeout_secs: u64,
+    #[env_config(
+        name = "ZO_FILE_DOWNLOAD_IO_METRICS_ENABLED",
+        default = true,
+        help = "Export bounded-label download chunk, body-wait, sink-wait, write, publish and range-retry metrics. Exclude HEAD metadata from storage body-byte counters."
+    )]
+    pub file_download_io_metrics_enabled: bool,
+    #[env_config(
+        name = "ZO_FILE_DOWNLOAD_DEVICE_CHECK_ENABLED",
+        default = true,
+        help = "Check tmp and cache device IDs at initialization. False restores initialization without the check. Failures log an error and increment a counter."
+    )]
+    pub file_download_device_check_enabled: bool,
+    #[env_config(
+        name = "ZO_FILE_DOWNLOAD_SAME_DEVICE_REQUIRED",
+        default = false,
+        help = "Fail disk-cache initialization when tmp and cache directories have different device IDs. False only logs the error and preserves legacy rename behavior."
+    )]
+    pub file_download_same_device_required: bool,
+    #[env_config(
+        name = "ZO_FILE_DOWNLOAD_IN_FLIGHT_BUDGET",
+        default = true,
+        help = "Charge disk payload buffers and use FIFO byte admission. False restores object-byte admission."
+    )]
+    pub file_download_in_flight_budget: bool,
+    #[env_config(
+        name = "ZO_FILE_DOWNLOAD_MAX_OBJECT_BYTES",
+        default = 0,
+        help = "Separate object size ceiling with in-flight admission. Zero is unlimited; memory and peer buffers still fit the byte budget."
+    )]
+    pub file_download_max_object_bytes: usize,
+    #[env_config(
+        name = "ZO_FILE_DOWNLOAD_SCHEDULER_ENABLED",
+        default = false,
+        help = "Enable four bounded FIFO classes with dedicated worker shares. False restores normal FIFO and recent LIFO."
+    )]
+    pub file_download_scheduler_enabled: bool,
+    #[env_config(
+        name = "ZO_FILE_DOWNLOAD_CLASS_QUEUE_CAPACITY",
+        default = 2500,
+        help = "Queue capacity per download class, clamped to 1..10000."
+    )]
+    pub file_download_class_queue_capacity: usize,
+    #[env_config(
+        name = "ZO_FILE_DOWNLOAD_DEMAND_WORKERS",
+        default = 4,
+        help = "Dedicated demand-small workers with the class scheduler, clamped to 1..32."
+    )]
+    pub file_download_demand_workers: usize,
+    #[env_config(
+        name = "ZO_FILE_DOWNLOAD_SIDECAR_WORKERS",
+        default = 4,
+        help = "Dedicated used-sidecar workers with the class scheduler, clamped to 1..32."
+    )]
+    pub file_download_sidecar_workers: usize,
+    #[env_config(
+        name = "ZO_FILE_DOWNLOAD_BROADCAST_WORKERS",
+        default = 8,
+        help = "Dedicated latest-broadcast workers with the class scheduler, clamped to 1..32."
+    )]
+    pub file_download_broadcast_workers: usize,
+    #[env_config(
+        name = "ZO_FILE_DOWNLOAD_SMALL_OBJECT_BYTES",
+        default = 8388608,
+        help = "Maximum query object size for the demand-small class."
+    )]
+    pub file_download_small_object_bytes: usize,
+    #[env_config(
+        name = "ZO_FILE_DOWNLOAD_QUERY_MAX_FILES",
+        default = 0,
+        help = "Maximum newly accepted whole files per cache_files call. Zero (default) disables the file limit so repeated large scans still warm the whole window; the byte limit bounds a single query."
+    )]
+    pub file_download_query_max_files: usize,
+    #[env_config(
+        name = "ZO_FILE_DOWNLOAD_QUERY_MAX_BYTES",
+        default = 2147483648,
+        help = "Maximum newly accepted whole-file bytes per cache_files call. Zero disables the byte limit."
+    )]
+    pub file_download_query_max_bytes: usize,
+    #[env_config(
+        name = "ZO_FILE_DOWNLOAD_LEDGER_ENABLED",
+        default = true,
+        help = "Export fixed-class admission and completion counters, bytes, wait time, and queued/active gauges."
+    )]
+    pub file_download_ledger_enabled: bool,
+    #[env_config(
+        name = "ZO_FILE_DOWNLOAD_RATE_ENABLED",
+        default = false,
+        help = "Enable the background body-byte governor. Keep disabled until foreground signal coverage is validated."
+    )]
+    pub file_download_rate_enabled: bool,
+    #[env_config(
+        name = "ZO_FILE_DOWNLOAD_RATE_BYTES_PER_SEC",
+        default = 734003200,
+        help = "Background payload byte rate; minimum one byte per second."
+    )]
+    pub file_download_rate_bytes_per_sec: u64,
+    #[env_config(
+        name = "ZO_FILE_DOWNLOAD_QUERY_RATE_BYTES_PER_SEC",
+        default = 209715200,
+        help = "Background payload byte rate during recent foreground query admission; never exceeds the idle rate."
+    )]
+    pub file_download_query_rate_bytes_per_sec: u64,
+    #[env_config(name = "ZO_FILE_DOWNLOAD_THREAD_NUM", default = 32)]
     pub file_download_thread_num: usize,
     #[env_config(name = "ZO_FILE_DOWNLOAD_MIN_RECORDS", default = 100)]
     pub file_download_min_records: i64,
@@ -1644,6 +3035,78 @@ pub struct Limit {
         help = "Timeout for querier query, default equal to query_timeout"
     )]
     pub query_querier_timeout: u64,
+    #[env_config(
+        name = "ZO_QUERY_STAR_DIRECT_HITS",
+        default = true,
+        help = "Read row-store star hits directly from supported Arrow batches; false restores the JSON writer path."
+    )]
+    pub query_star_direct_hits: bool,
+    #[env_config(
+        name = "ZO_QUERY_SKIP_IDLE_ENRICH_NODE",
+        default = false,
+        help = "Skip the otherwise mandatory empty querier for ordinary scans and non-grouping-set partial aggregates. Enrichment, final aggregates, grouping sets, multi-input plans, ingesters and super-cluster dispatch retain their existing behavior."
+    )]
+    pub query_skip_idle_enrich_node: bool,
+    #[env_config(
+        name = "ZO_QUERY_SKIP_REDUNDANT_REPARTITION",
+        default = false,
+        help = "Skip the extra round-robin above remote scans feeding unordered hash repartition or coalesce. LIMIT, ordering-sensitive consumers, unsupported aggregates and grouping-set partial reduce retain the existing plan."
+    )]
+    pub query_skip_redundant_repartition: bool,
+    #[env_config(
+        name = "ZO_QUERY_REDISPATCH_ENABLED",
+        default = true,
+        help = "Let the leader send a querier partition ONE more time to another querier when \
+                the first node fails at the transport level before returning data, or is a \
+                straggler (see ZO_QUERY_REDISPATCH_MIN_DELAY_MS). The first response wins and \
+                the other attempt is cancelled. Ingester and super-cluster partitions are \
+                never re-dispatched."
+    )]
+    pub query_redispatch_enabled: bool,
+    #[env_config(
+        name = "ZO_QUERY_REDISPATCH_MIN_DELAY_MS",
+        default = 2000,
+        help = "A querier partition is a straggler when at least half of the query's querier \
+                partitions have answered and it has run longer than max(this value, \
+                ZO_QUERY_REDISPATCH_STRAGGLER_FACTOR x their median answer time)."
+    )]
+    pub query_redispatch_min_delay_ms: u64,
+    #[env_config(
+        name = "ZO_QUERY_REDISPATCH_STRAGGLER_FACTOR",
+        default = 2.0,
+        help = "Multiple of the median answer time of the finished querier partitions after \
+                which a still-running partition is re-dispatched (values below 1 count as 1)."
+    )]
+    pub query_redispatch_straggler_factor: f64,
+    #[env_config(
+        name = "ZO_QUERY_TIME_BOUND_ENABLED",
+        default = false,
+        help = "For a search that returns the first or last N rows by _timestamp and whose \
+                whole condition is answered by the index, let the leader first ask the \
+                queriers for the timestamps of their candidates only, and then run the search \
+                with its time range cut at the N-th timestamp (rows at that timestamp \
+                included), so that a querier does not fetch rows that cannot be returned. \
+                Read by the leader only; queriers of any version serve both requests. It \
+                applies when at least two queriers hold files of the stream and N is at \
+                least ZO_QUERY_TIME_BOUND_MIN_LIMIT; every other search is unchanged. Set \
+                false to switch it off."
+    )]
+    pub query_time_bound_enabled: bool,
+    #[env_config(
+        name = "ZO_QUERY_TIME_BOUND_MIN_LIMIT",
+        default = 100,
+        help = "Smallest N (LIMIT plus offset) for which ZO_QUERY_TIME_BOUND_ENABLED applies. \
+                Below it a querier fetches too few rows for the additional request to pay."
+    )]
+    pub query_time_bound_min_limit: usize,
+    #[env_config(
+        name = "ZO_QUERY_TIME_BOUND_PROBE_TIMEOUT_MS",
+        default = 2000,
+        help = "Longest the leader waits for the candidate timestamps of \
+                ZO_QUERY_TIME_BOUND_ENABLED. After it that request is dropped and the search \
+                runs unchanged."
+    )]
+    pub query_time_bound_probe_timeout_ms: u64,
     #[env_config(name = "ZO_QUERY_DEFAULT_LIMIT", default = 1000)]
     pub query_default_limit: i64,
     #[env_config(name = "ZO_QUERY_VALUES_DEFAULT_NUM", default = 10)]
@@ -1698,7 +3161,12 @@ pub struct Limit {
     pub metrics_cache_max_entries: usize,
     #[env_config(name = "ZO_METRICS_INLIST_FILTER_ENABLED", default = false)]
     pub metrics_inlist_filter_enabled: bool,
-    #[env_config(name = "ZO_COLS_PER_RECORD_LIMIT", default = 1000)]
+    // Default raised 1000 -> 65536 (owner call 2026-08-12): the old limit
+    // silently discarded k8s audit records with >1000 flattened keys
+    // (thousands/burst on eks_audit_log). Kept as a backstop against truly
+    // pathological million-key records; per-record cost scales only with
+    // PRESENT fields under narrow-schema WAL batches.
+    #[env_config(name = "ZO_COLS_PER_RECORD_LIMIT", default = 65536)]
     pub req_cols_per_record_limit: usize,
     #[env_config(name = "ZO_NODE_HEARTBEAT_TTL", default = 30)] // seconds
     pub node_heartbeat_ttl: i64,
@@ -1710,7 +3178,13 @@ pub struct Limit {
     pub grpc_runtime_worker_num: usize, // equals to cpu_num if 0
     #[env_config(name = "ZO_GRPC_RUNTIME_BLOCKING_WORKER_NUM", default = 0)]
     pub grpc_runtime_blocking_worker_num: usize, // equals to 512 if 0
-    #[env_config(name = "ZO_GRPC_RUNTIME_SHUTDOWN_TIMEOUT", default = 10)] // seconds
+    #[env_config(
+        name = "ZO_GRPC_RUNTIME_SHUTDOWN_TIMEOUT",
+        default = 10,
+        help = "Seconds the gRPC server waits at shutdown for its connections to finish \
+                gracefully, and then for the gRPC runtime's blocking tasks. Connections still \
+                open after it are dropped."
+    )]
     pub grpc_runtime_shutdown_timeout: u64,
     #[env_config(name = "ZO_JOB_RUNTIME_WORKER_NUM", default = 0)]
     pub job_runtime_worker_num: usize, // equals to cpu_num if 0
@@ -1878,6 +3352,15 @@ pub struct Limit {
     )]
     pub sql_db_connections_acquire_timeout: u64,
     #[env_config(
+        name = "ZO_META_IDLE_IN_TXN_TIMEOUT_SECS",
+        default = 120,
+        help = "Seconds before postgres kills a session idling INSIDE a transaction \
+                (app-owned guard set per connection; 0 disables). Sessions of killed \
+                pods otherwise hold their locks until TCP timeout (~30 min) and wedge \
+                every claimer fleet-wide."
+    )]
+    pub sql_db_idle_in_txn_timeout_secs: u64,
+    #[env_config(
         name = "ZO_META_CONNECTION_POOL_IDLE_TIMEOUT",
         default = 0,
         help = "Seconds, Maximum idle timeout of individual connections."
@@ -1914,6 +3397,18 @@ pub struct Limit {
     )]
     pub datafusion_file_stat_cache_max_size: usize,
     #[env_config(
+        name = "ZO_DATAFUSION_SPILL_DIR",
+        default = "",
+        help = "Dedicated directory for DataFusion spill files, shared by every query of this process under one size limit (ZO_DATAFUSION_SPILL_MAX_SIZE). Must be an absolute path used by this process only; leftover DataFusion spill directories in it are removed at first use. Empty keeps the DataFusion default: a private directory under the OS temp dir per query context, each limited to 100 GiB."
+    )]
+    pub datafusion_spill_dir: String,
+    #[env_config(
+        name = "ZO_DATAFUSION_SPILL_MAX_SIZE",
+        default = 0, // MB, 0 means 102400 (100 GiB)
+        help = "Maximum total size in MB of the DataFusion spill files in ZO_DATAFUSION_SPILL_DIR. 0 means 102400 (100 GiB). Clamped at first use to the free space of the filesystem minus a reserve."
+    )]
+    pub datafusion_spill_max_size: usize,
+    #[env_config(
         name = "ZO_DATAFUSION_STREAMING_AGGS_CACHE_MAX_ENTRIES",
         default = 10000,
         help = "Maximum number of entries in the streaming aggs cache. Higher values increase memory usage but may improve query performance."
@@ -1931,16 +3426,24 @@ pub struct Limit {
     pub short_url_retention_days: i64,
     #[env_config(
         name = "ZO_INVERTED_INDEX_RESULT_CACHE_MAX_ENTRIES",
-        default = 10000,
+        default = 1000000, // roaring entries are ~70B-500B; the byte budget (MAX_SIZE) is the real bound
         help = "Maximum number of entries in the inverted index result cache. Higher values increase memory usage but may improve query performance."
     )]
     pub inverted_index_result_cache_max_entries: usize,
     #[env_config(
         name = "ZO_INVERTED_INDEX_RESULT_CACHE_MAX_ENTRY_SIZE",
-        default = 20480, // bytes, default is 20KB
+        default = 524288, // bytes, 512KB: a RowIds bitmap for a 4M-row file fits
         help = "Maximum size of a single entry in the inverted index result cache. Higher values increase memory usage but may improve query performance."
     )]
     pub inverted_index_result_cache_max_entry_size: usize,
+    #[env_config(
+        name = "ZO_INVERTED_INDEX_RESULT_CACHE_MAX_SIZE",
+        default = 0, // MB; 0 = 256MB. Hard byte budget across all entries.
+        help = "Maximum total memory in MB for the vix per-file result cache. Entries are \
+                evicted oldest-first once the budget is exceeded, so the entry-count and \
+                per-entry limits can be generous without risking unbounded memory."
+    )]
+    pub inverted_index_result_cache_max_size: usize,
     #[env_config(
         name = "ZO_INVERTED_INDEX_FOOTER_CACHE_MAX_SIZE",
         default = 0, // MB, default is 5% of total memory
@@ -1948,11 +3451,34 @@ pub struct Limit {
     )]
     pub inverted_index_footer_cache_max_size: usize,
     #[env_config(
+        name = "ZO_VIX_READER_CACHE_MAX_SIZE",
+        default = 0, // MB, default is 10% of total memory (no upper clamp)
+        help = "Maximum accounted memory in MB for cached parsed .vix readers: properties, \
+                block dictionaries and retained encoded metadata, including growth after \
+                admission. Unset (0) defaults to 10% of total memory with no upper clamp. \
+                This is not a bound on active borrowed readers or process RSS. Falls back \
+                to ZO_INVERTED_INDEX_FOOTER_CACHE_MAX_SIZE when that legacy knob is set \
+                explicitly and this one is not."
+    )]
+    pub vix_reader_cache_max_size: usize,
+    #[env_config(
         name = "ZO_BLOOM_FOOTER_CACHE_MAX_SIZE",
         default = 0, // MB, default is 1% of total memory, clamped to [32, 256] MB
-        help = "Maximum memory size in MB for the bloom-filter footer cache. The cache holds the suffix bytes of each `.bf` (footer + tail of body) so subsequent prune calls skip the suffix-range GET. `.bf` body bytes are not cached here — they go through the regular file_data cache."
+        help = "Maximum memory size in MB for the bloom-filter footer cache. The cache holds the PARSED footer of each `.bf` (section tables, and for v2 the group file table + presence bits, accounted by decoded size) so subsequent prune calls skip both the suffix-range GET and the footer decode. `.bf` body bytes are not cached here — they go through the regular file_data cache."
     )]
     pub bloom_footer_cache_max_size: usize,
+    #[env_config(
+        name = "ZO_VIX_FILE_BLOOM_CACHE_MAX_SIZE",
+        default = 256, // MB
+        help = "Maximum memory size in MB for per-file bloom filter sections kept in memory. Files that no group `.bf` covers yet are probed in their own sidecar; the first probe of a section reads it whole (one range) and later probes of that file read nothing. A section is not kept, and is read per block, when it is larger than 1/8 of this size or 1/8 of ZO_VIX_FETCH_MAX_BYTES, or when keeping it would release the section of a file probed within the last 60 seconds; otherwise the least recently probed files are released first. 0 keeps nothing: every probe reads the blocks it addresses."
+    )]
+    pub vix_file_bloom_cache_max_size: usize,
+    #[env_config(
+        name = "ZO_BLOOM_STRUCTURAL_MIN_GROUP_FILES",
+        default = 2,
+        help = "Bloom pruning admits every `=` / `IN` predicate structurally (DESIGN-COLD-MISS §4 B3). A query that ONLY that rule admits (no stream bloom_filter_fields entry, no composite coverage) runs its `.bf` stage only when the set is small (<= 64 groups) or the stamped files average at least this many files per `.bf` group. The threshold tells the assemblers apart, not big streams from small: the pre-B4 assembler left about one file per group (prod `default` 2026-10-13: ~9,000 groups for ~9,000 files), the B4 assembler builds a whole hour per group, so any stream with two or more files an hour averages >= 2 once its window is rebuilt. On a fragmented set every group is one footer GET that cannot answer a field without a section, so such queries keep those files unprobed instead. Per-file sidecar probes are unaffected. 0 = always run the `.bf` stage."
+    )]
+    pub bloom_structural_min_group_files: usize,
     #[env_config(
         name = "ZO_INVERTED_INDEX_SKIP_THRESHOLD",
         default = 35,
@@ -1962,9 +3488,57 @@ pub struct Limit {
     #[env_config(
         name = "ZO_INVERTED_INDEX_TOPN_MAX_GROUP_NUM",
         default = 1000,
-        help = "For top-n group by queries, a file with up to N distinct groups returns all of them, making its contribution to the merged result exact. Files with more groups keep only the limit-derived top-k and the merged top-n becomes approximate; raise to trade speed for accuracy."
+        help = "Maximum complete groups per file for exact TopN aggregation, including the NULL group. Clamped to 1..262144, with a separate 8 MiB key-byte budget. Exhausted budgets fall back to exact DataFusion scans; results are never approximate. Raising this limit increases concurrent and retained partial-result memory."
     )]
     pub inverted_index_topn_max_group_num: usize,
+    #[env_config(
+        name = "ZO_VIX_GROUP_READ_MEMO_ENABLED",
+        default = true,
+        help = "Reuse already-read docs ranges within one dictionary group evaluation. Retention is limited to 8 MiB including metadata and charged to the read memory budget; refused retention rereads normally. False restores independent reads for each logical segment."
+    )]
+    pub vix_group_read_memo_enabled: bool,
+    #[env_config(
+        name = "ZO_VIX_TOPN_NULL_GROUP_ENABLED",
+        default = true,
+        help = "Preserve a separate SQL NULL group in exact TopN partial results. NULL counts require complete raw-string index coverage or selected stored values. False restores NULL-triggered scan fallback. Empty strings remain distinct from NULL; missing stored columns still require a scan."
+    )]
+    pub vix_topn_null_group_enabled: bool,
+    #[env_config(
+        name = "ZO_VIX_TOPN_EMPTY_FILTER_FIRST_ENABLED",
+        default = true,
+        help = "Evaluate exact indexed TopN filters before checking grouping columns. Proven empty files contribute no groups without opening data metadata. False restores the schema-first path. Partial, skipped and full-text filters retain the schema-first path."
+    )]
+    pub vix_topn_empty_filter_first_enabled: bool,
+    #[env_config(
+        name = "ZO_VIX_ABSENT_OR_PRUNING_ENABLED",
+        default = false,
+        help = "Simplify positive equality/IN ORs per indexed file when its complete column list proves some fields absent and all remaining arms have raw-value term capability. No NOT, NULL tests, partial, token-only or bloom-only fields are rewritten. False preserves the original mixed-OR fallback; no writer or format change is required."
+    )]
+    pub vix_absent_or_pruning_enabled: bool,
+    #[env_config(
+        name = "ZO_VIX_AGG_SELECTED_DICTIONARY_BUDGET_ENABLED",
+        default = true,
+        help = "Apply aggregate dictionary group and owned-key byte budgets after bitmap selection, not to unused dictionary entries. Decoded chunk bytes remain bounded by the existing read budget. False restores the pre-selection dictionary check."
+    )]
+    pub vix_agg_selected_dictionary_budget_enabled: bool,
+    #[env_config(
+        name = "ZO_VIX_AGG_EARLY_CARDINALITY_CHECK_ENABLED",
+        default = true,
+        help = "Refuse over-budget complete dictionary aggregation using ordinal cardinality before scanning counts or resolving keys. This never returns approximate groups. False restores count enumeration before refusal."
+    )]
+    pub vix_agg_early_cardinality_check_enabled: bool,
+    #[env_config(
+        name = "ZO_VIX_AGG_REJECT_CACHE_ENTRIES",
+        default = 4096,
+        help = "Maximum process-wide LRU entries for deterministic TopN refusals, clamped to 65536. Keys include file generation, field, condition, time clamp, budgets and semantic version. Keys over 4096 bytes are not cached. Zero disables rejection caching; transient errors and cancellation are never cached."
+    )]
+    pub vix_agg_reject_cache_entries: usize,
+    #[env_config(
+        name = "ZO_VIX_AGG_STAGED_PROBE_ENABLED",
+        default = true,
+        help = "Start TopN evaluation with 32 files and double after each completed stage up to the configured evaluation concurrency. This limits speculative opens before skip-rate bailout. False restores full concurrency from the first file."
+    )]
+    pub vix_agg_staged_probe_enabled: bool,
     #[env_config(
         name = "ZO_INVERTED_INDEX_MIN_TOKEN_LENGTH",
         default = 2,
@@ -1977,12 +3551,6 @@ pub struct Limit {
         help = "Maximum length of a token in the inverted index."
     )]
     pub inverted_index_max_token_length: usize,
-    #[env_config(
-        name = "ZO_INDEX_ALL_MAX_VALUE_LENGTH",
-        default = 0,
-        help = "Maximum length of a value in the index all feature."
-    )]
-    pub index_all_max_value_length: usize,
     #[env_config(
         name = "ZO_DEFAULT_MAX_QUERY_RANGE_DAYS",
         default = 0,
@@ -2051,16 +3619,180 @@ pub struct Limit {
 pub struct Compact {
     #[env_config(name = "ZO_COMPACT_ENABLED", default = true)]
     pub enabled: bool,
+    #[env_config(
+        name = "ZO_COMPACT_AUTO_MERGE_CONCURRENCY",
+        default = false,
+        help = "Opt in to resolving one deterministic process-wide merge concurrency at compactor startup from the cgroup CPU and memory limits, configured maximum merge size, Segment-WAL memory budget, and compaction download budget. Sizing uses configured maxima only; it does not react to runtime CPU/RSS feedback or per-batch byte estimates."
+    )]
+    pub auto_merge_concurrency: bool,
+    #[env_config(
+        name = "ZO_COMPACT_LEASE_GENERATION_ENABLED",
+        default = false,
+        help = "Enable generation-fenced compactor merge and dump job claims after every node in the fleet has been upgraded."
+    )]
+    pub lease_generation_enabled: bool,
     #[env_config(name = "ZO_COMPACT_INTERVAL", default = 10)] // seconds
     pub interval: u64,
     #[env_config(
+        name = "ZO_COMPACT_JOB_NUM",
+        default = 0,
+        help = "Concurrent merge jobs per compactor node (scheduler slots). 0 = ZO_FILE_MERGE_THREAD_NUM."
+    )]
+    pub job_num: usize,
+    #[env_config(
+        name = "ZO_COMPACT_LIVE_JOB_NUM",
+        default = 2,
+        help = "Total reserved scheduler slots outside the FIFO backlog lane. Without ZO_COMPACT_RECENT_LOOKBACK_HOURS all slots claim hot jobs at offsets >= now - ZO_COMPACT_LIVE_LOOKBACK_HOURS. When the recent lane is enabled, capacity is split approximately in half and the hot lane keeps the extra odd slot. 0 disables both lanes."
+    )]
+    pub live_job_num: usize,
+    #[env_config(
+        name = "ZO_COMPACT_LIVE_WORKER_NUM",
+        default = 2,
+        help = "Dedicated merge workers shared by the hot and optional recent-history schedulers."
+    )]
+    pub live_worker_num: usize,
+    #[env_config(
+        name = "ZO_COMPACT_LIVE_LOOKBACK_HOURS",
+        default = 2,
+        help = "The live lane claims jobs with offsets within this many hours of now."
+    )]
+    pub live_lookback_hours: i64,
+    #[env_config(
+        name = "ZO_COMPACT_RECENT_LOOKBACK_HOURS",
+        default = 0,
+        help = "Split the existing live lane between hot jobs and FIFO recent-history jobs in [now - this value, now - ZO_COMPACT_LIVE_LOOKBACK_HOURS). Requires ZO_COMPACT_LIVE_JOB_NUM >= 2; shares ZO_COMPACT_LIVE_WORKER_NUM workers, so enabling it does not add worker or scheduler capacity. 0 disables the split."
+    )]
+    pub recent_lookback_hours: i64,
+    #[env_config(
         name = "ZO_COMPACT_DATA_RETENTION_INTERVAL",
         default = 3600,
-        help = "Interval in seconds for the data retention job, default is 3600. Retention works at day granularity, so it doesn't need to run at ZO_COMPACT_INTERVAL"
+        help = "Interval in seconds for generating data retention jobs, default is 3600. Retention works at day granularity, so it doesn't need to run at ZO_COMPACT_INTERVAL; pending delete jobs are executed every ZO_COMPACT_INTERVAL"
     )] // seconds
     pub data_retention_interval: u64,
     #[env_config(name = "ZO_COMPACT_OLD_DATA_INTERVAL", default = 3600)] // seconds
     pub old_data_interval: u64,
+    #[env_config(
+        name = "ZO_COMPACT_MERGE_DEBT_INTERVAL",
+        default = 60,
+        help = "M29: seconds between merge-debt sweeps. Each sweep re-enqueues a merge job \
+                for EVERY closed hour in the retention window that still holds >= \
+                ZO_COMPACT_OLD_DATA_MIN_FILES small files (oldest hours first), so a \
+                partially merged or late-filled hour is revisited within this interval \
+                instead of waiting for the hourly old-data pass (and instead of the \
+                ZO_COMPACT_OLD_DATA_MIN_HOURS dead zone stranding the newest closed \
+                hours — the hot query window — entirely). Jobs dedup on (stream, hour): \
+                a pending or running hour is never double-enqueued. 0 disables the lane."
+    )]
+    pub merge_debt_interval: u64,
+    #[env_config(
+        name = "ZO_COMPACT_BLOOM_BUILD_INTERVAL",
+        default = 600,
+        help = "Seconds between group .bf bloom-builder passes on the compactor (0 disables)."
+    )]
+    pub bloom_build_interval: u64,
+    #[env_config(
+        name = "ZO_COMPACT_BLOOM_BUILD_BATCH",
+        default = 300,
+        help = "Max pending (stream, hour) buckets one bloom-builder pass drains."
+    )]
+    pub bloom_build_batch: i64,
+    #[env_config(
+        name = "ZO_COMPACT_BLOOM_SWEEP_HOURS",
+        default = 4,
+        help = "After the pending buckets, how many settled hours fragmented into more than ZO_COMPACT_BLOOM_MAX_CHUNKS `.bf` versions (at least two of them small) one builder pass revisits to consolidate, newest first, one chunk of members per visit (0 disables). Hours nothing re-pends — the whole pre-B4 window of one `.bf` per file — never reach the pending queue, so without the sweep an id-like needle query over a day pays one footer read per file whenever the footers aged out of the cache."
+    )]
+    pub bloom_sweep_hours: usize,
+    #[env_config(
+        name = "ZO_COMPACT_BLOOM_BUILD_FALLBACK_BUDGET",
+        default = 128,
+        help = "Max dictionary-stream backfills (blob-less old files) per builder pass; \
+                leftovers stay queued and form later .bf chunks."
+    )]
+    pub bloom_build_fallback_budget: i64,
+    #[env_config(
+        name = "ZO_COMPACT_BLOOM_CHUNK_FILES",
+        default = 256,
+        help = "Max member files per `.bf` chunk (DESIGN-COLD-MISS §4 B4). Within a chunk \
+                every field section is expanded (exact block repetition) to the chunk's \
+                largest block count so one block-row answers every member and each member \
+                keeps its own false-positive rate."
+    )]
+    pub bloom_chunk_files: usize,
+    #[env_config(
+        name = "ZO_COMPACT_BLOOM_REGROUP_MIN_FILES",
+        default = 16,
+        help = "A settled hour with at least this many pending (bloom_ver = 0) indexed files \
+                is (re)built this pass; smaller pending sets wait (the query side probes \
+                their sidecars meanwhile) unless the ratio or age trigger fires, or the hour \
+                has no stamped file yet."
+    )]
+    pub bloom_regroup_min_files: i64,
+    #[env_config(
+        name = "ZO_COMPACT_BLOOM_REGROUP_MIN_RATIO",
+        default = 0.25,
+        help = "Pending/total ratio of an hour's indexed files at which a (re)build runs \
+                regardless of the pending count."
+    )]
+    pub bloom_regroup_min_ratio: f64,
+    #[env_config(
+        name = "ZO_COMPACT_BLOOM_REGROUP_MAX_AGE_HOURS",
+        default = 24,
+        help = "Oldest-pending age (hours since the file pended) at which a (re)build runs \
+                regardless of count and ratio."
+    )]
+    pub bloom_regroup_max_age_hours: i64,
+    #[env_config(
+        name = "ZO_COMPACT_BLOOM_MAX_CHUNKS",
+        default = 8,
+        help = "When an hour carries more than this many stamped `.bf` versions, the build \
+                also folds the SMALL chunks (members <= ZO_COMPACT_BLOOM_CHUNK_FILES / 4, and \
+                every v1 chunk) into the new chunks and CAS-restamps their files; the \
+                superseded objects are deleted through the deferred batch."
+    )]
+    pub bloom_max_chunks: usize,
+    #[env_config(
+        name = "ZO_COMPACT_BLOOM_GC_MIN_AGE_SECS",
+        default = 3600,
+        help = "Per built hour, `.bf` objects no live file_list row references and older \
+                than this many seconds are queued for deferred deletion."
+    )]
+    pub bloom_gc_min_age_secs: i64,
+    #[env_config(
+        name = "ZO_COMPACT_BLOOM_HEAL_BEFORE_VER",
+        default = 0,
+        help = "Heal lane for chunks the pre-expansion assembler folded down to their \
+                smallest member's block count: stamped `.bf` versions (bloom_ver, \
+                microseconds) below this value are footer-checked, and a chunk whose \
+                composite (Bloom-only fields) section expects at least one more \
+                false-positive file per lookup than its members' own sizing is rebuilt \
+                from the members' own sidecar blobs and CAS-restamped. Set it to the rollout time of the expanding assembler; 0 \
+                disables the lane."
+    )]
+    pub bloom_heal_before_ver: i64,
+    #[env_config(
+        name = "ZO_COMPACT_BLOOM_HEAL_HOURS",
+        default = 2,
+        help = "Heal lane: max hours one builder pass rebuilds (each visit rebuilds at most \
+                ZO_COMPACT_BLOOM_CHUNK_FILES members; 0 disables the lane)."
+    )]
+    pub bloom_heal_hours: usize,
+    #[env_config(
+        name = "ZO_COMPACT_BLOOM_HEAL_CHECKS",
+        default = 256,
+        help = "Heal lane: max `.bf` footers one builder pass reads to find saturated chunks \
+                (one or two suffix GETs each; healthy chunks are remembered per process)."
+    )]
+    pub bloom_heal_checks: usize,
+    #[env_config(
+        name = "ZO_COMPACT_SIDECAR_REPACK_BUDGET",
+        default = 0,
+        help = "DESIGN-COLD-MISS §5 old-file convergence: per `.bf` builder pass, how many \
+                sidecars of an older layout generation (`layout_gen` below the current \
+                writer's) are REPACKED — index blobs copied verbatim, the current tail \
+                format + AUTO per-field blooms added, published as a new index generation \
+                (one sidecar download + upload each; no term re-derivation). 0 = off."
+    )]
+    pub sidecar_repack_budget: i64,
     #[env_config(name = "ZO_COMPACT_STRATEGY", default = "file_time")]
     // file_size, file_time, time_range
     pub strategy: String,
@@ -2070,6 +3802,24 @@ pub struct Compact {
     pub sync_to_db_interval: u64,
     #[env_config(name = "ZO_COMPACT_MAX_FILE_SIZE", default = 2048)] // MB
     pub max_file_size: usize,
+    #[env_config(
+        name = "ZO_COMPACT_MAX_FILE_SIZE_COMPRESSED",
+        default = 0,
+        help = "Compaction input compressed-byte target in MiB. 0 preserves legacy behavior. \
+                When enabled, ZO_COMPACT_MAX_FILE_SIZE remains the uncompressed hard cap; \
+                either half-target makes an existing file final. Excludes index sidecars and downsampling."
+    )]
+    pub max_file_size_compressed: usize,
+    #[env_config(
+        name = "ZO_COMPACT_DOWNLOAD_BUDGET_MB",
+        default = 2048,
+        help = "Process-wide cap (MB) on in-flight compaction download bytes across ALL merge \
+                jobs: a download admits when its file's compressed_size fits the remaining \
+                budget (a worker holding nothing always admits one, so oversize files cannot \
+                starve). 0 = unlimited. The per-job concurrency semaphore still caps \
+                parallelism; this caps bytes (H3, 2026-08-17 compactor OOM)."
+    )]
+    pub download_budget_mb: usize,
     #[env_config(name = "ZO_COMPACT_EXTENDED_DATA_RETENTION_DAYS", default = 3650)] // days
     pub extended_data_retention_days: i64,
     #[env_config(name = "ZO_COMPACT_OLD_DATA_STREAMS", default = "")] // use comma to split
@@ -2082,6 +3832,23 @@ pub struct Compact {
     pub old_data_min_hours: i64,
     #[env_config(name = "ZO_COMPACT_OLD_DATA_MIN_FILES", default = 10)] // files
     pub old_data_min_files: i64,
+    #[env_config(
+        name = "ZO_COMPACT_OLD_DATA_SKIP_EXPIRING_DAYS",
+        default = 0,
+        help = "Closed hours whose data expires under the stream's retention within this many \
+                days are not merge debt: the sweeps skip them and an already-enqueued merge job \
+                for such an hour completes without work. Re-merging data that is about to be \
+                deleted only costs compactor capacity. 0 = merge everything inside the window."
+    )]
+    pub old_data_skip_expiring_days: i64,
+    #[env_config(
+        name = "ZO_COMPACT_BACKLOG_NEWEST_FIRST",
+        default = false,
+        help = "Claim backlog-lane merge jobs newest hour first instead of oldest enqueue \
+                first. Recent history is what queries touch; oldest-first spends the lane on \
+                hours closest to retention expiry."
+    )]
+    pub backlog_newest_first: bool,
     #[env_config(name = "ZO_COMPACT_DELETE_FILES_DELAY_HOURS", default = 2)] // hours
     pub delete_files_delay_hours: i64,
     #[env_config(name = "ZO_COMPACT_BLOCKED_ORGS", default = "")] // use comma to split
@@ -2109,11 +3876,30 @@ pub struct Compact {
     )]
     pub batch_size: i64,
     #[env_config(
+        name = "ZO_COMPACT_MAX_FILE_COUNT",
+        default = 128,
+        help = "Max INPUT FILES one merge batch takes (0 = bytes-only batching). The \
+                byte budget alone let sliver-debt hours pack 1,600+ small files into \
+                ONE k-way merge — memory scales with merge width (OOMKilled at 16Gi, \
+                dev 2026-08-13) and heap CPU superlinearly. Oversized groups split \
+                into multiple passes instead."
+    )]
+    pub max_file_count: i64,
+    #[env_config(
         name = "ZO_COMPACT_JOB_RUN_TIMEOUT",
         default = 600, // 10 minutes
         help = "If a compact job is not finished in this time, it will be marked as failed"
     )]
     pub job_run_timeout: i64,
+    #[env_config(
+        name = "ZO_COMPACT_REFUSAL_BACKOFF_SECS",
+        default = 1800, // 30 minutes
+        help = "A merge job whose required indexed fast path was refused for an input-bound reason \
+                (no readable sidecar, dictionaries the field plan cannot merge) returns to pending \
+                no earlier than this many seconds later instead of being re-claimed on the next \
+                cycle. 0 retries immediately."
+    )]
+    pub refusal_backoff_secs: u64,
     #[env_config(
         name = "ZO_COMPACT_JOB_CLEAN_WAIT_TIME",
         default = 7200, // 2 hours
@@ -2122,6 +3908,7 @@ pub struct Compact {
     pub job_clean_wait_time: i64,
     #[env_config(name = "ZO_COMPACT_PENDING_JOBS_METRIC_INTERVAL", default = 300)] // seconds
     pub pending_jobs_metric_interval: u64,
+
     #[env_config(name = "ZO_COMPACT_MAX_GROUP_FILES", default = 10000)]
     pub max_group_files: usize,
     #[env_config(
@@ -2130,27 +3917,37 @@ pub struct Compact {
         help = "Comma-separated list of hours (0-23) when retention can run. Empty means run at all hours. Example: 5,6,8"
     )]
     pub retention_allowed_hours: String,
-    #[env_config(
-        name = "ZO_COMPACT_TANTIVY_BUILDER_THREAD_NUM",
-        default = 2,
-        help = "Per-file concurrent row_group workers for tantivy index generation during compaction. less than or equal to 1 disables (single-threaded)"
-    )]
-    pub tantivy_builder_thread_num: usize,
 }
-
 #[derive(Serialize, EnvConfig, Default)]
 pub struct CacheLatestFiles {
-    #[env_config(name = "ZO_CACHE_LATEST_FILES_ENABLED", default = false)]
+    // M11 default-on, owner call 2026-08-18: "cache_latest_files default to
+    // true — we need cache latest files."
+    #[env_config(
+        name = "ZO_CACHE_LATEST_FILES_ENABLED",
+        default = true,
+        help = "Broadcast new file_list rows and cache the latest files on their consistent-hash querier; also forces the file_hash query partition strategy so queries land where the cache is. Default ON (owner call 2026-08-18)."
+    )]
     pub enabled: bool,
-    // cache parquet files
-    #[env_config(name = "ZO_CACHE_LATEST_FILES_PARQUET", default = true)]
+    // cache data files: the `.vix` data object (or legacy parquet) AND its
+    // `.vxi` index sidecar when the row's index_size > 0 (v2: index_size IS
+    // the sidecar object's exact size, 0 = no sidecar)
+    #[env_config(
+        name = "ZO_CACHE_LATEST_FILES_PARQUET",
+        default = true,
+        help = "Cache the data object (.vix / legacy parquet) and, when the row's index_size > 0, its .vxi index sidecar."
+    )]
     pub cache_parquet: bool,
-    // cache index(tantivy) files
-    #[env_config(name = "ZO_CACHE_LATEST_FILES_INDEX", default = true)]
-    pub cache_index: bool,
-    #[env_config(name = "ZO_CACHE_LATEST_FILES_DELETE_MERGE_FILES", default = false)]
+    #[env_config(
+        name = "ZO_CACHE_LATEST_FILES_DELETE_MERGE_FILES",
+        default = true,
+        help = "Evict merge inputs (data object + .vxi sidecar) from local caches when a merge broadcast replaces them. Default ON with the 2026-08-18 owner flip so caches drop inputs a merge superseded."
+    )]
     pub delete_merge_files: bool,
-    #[env_config(name = "ZO_CACHE_LATEST_FILES_DOWNLOAD_FROM_NODE", default = false)]
+    #[env_config(
+        name = "ZO_CACHE_LATEST_FILES_DOWNLOAD_FROM_NODE",
+        default = false,
+        help = "Peer-to-peer cache fill from the broadcasting node. HELD BACK by the owner at the 2026-08-18 default flip: stays OFF at launch, queriers fill straight from object storage."
+    )]
     pub download_from_node: bool,
     #[env_config(name = "ZO_CACHE_LATEST_FILES_DOWNLOAD_NODE_SIZE", default = 100)] // MB
     pub download_node_size: i64,
@@ -2191,6 +3988,17 @@ pub struct MemoryCache {
     pub datafusion_max_size: usize,
     #[env_config(name = "ZO_MEMORY_CACHE_DATAFUSION_MEMORY_POOL", default = "")]
     pub datafusion_memory_pool: String,
+    /// When true, all non-merge query contexts in this process share one DataFusion memory
+    /// pool instead of receiving a full pool each. Defaults to false. The enabled flag and
+    /// the shared pool's `datafusion_max_size` and `datafusion_memory_pool` are captured
+    /// together at startup; changing them for shared queries requires a process restart.
+    /// Merge contexts always use their separate shared merge pool.
+    #[env_config(
+        name = "ZO_MEMORY_CACHE_DATAFUSION_SHARED_QUERY_POOL",
+        default = false,
+        help = "Share one process-wide DataFusion pool across non-merge queries. The flag and shared pool size/type are captured at startup; changes require restart. Merge contexts use a separate pool."
+    )]
+    pub datafusion_shared_query_pool: bool,
 }
 
 #[derive(Serialize, EnvConfig, Default)]
@@ -2209,6 +4017,18 @@ pub struct DiskCache {
     // MB, default is 10% of local volume available space and maximum 20GB
     #[env_config(name = "ZO_DISK_RESULT_CACHE_MAX_SIZE", default = 0)]
     pub result_max_size: usize,
+    #[env_config(
+        name = "ZO_DISK_SEGMENT_CACHE_MAX_SIZE",
+        default = 0,
+        help = "MB reserved for WAL segments from the whole-file budget after block allocation. 0 keeps segments in the result pool. Requires restart."
+    )]
+    pub segment_max_size: usize,
+    #[env_config(
+        name = "ZO_DISK_SEGMENT_CACHE_KEEP_RECENT",
+        default = false,
+        help = "Keep recent WAL segment cache files at startup only after hole, framing and CRC checks. Requires restart."
+    )]
+    pub segment_keep_recent: bool,
     #[env_config(name = "ZO_DISK_AGGREGATION_CACHE_MAX_SIZE", default = 0)]
     pub aggregation_max_size: usize,
     // MB, will skip the cache when a query need cache great than this value, default is 50% of
@@ -2228,6 +4048,79 @@ pub struct DiskCache {
     pub max_age_days: i64,
     #[env_config(name = "ZO_DISK_CACHE_MULTI_DIR", default = "")] // dir1,dir2,dir3...
     pub multi_dir: String,
+    /// Block-granular tier behind the whole-file disk cache: range reads
+    /// that miss both whole-file tiers are served from / written through
+    /// to block-aligned sparse files, so a query caches only the bytes it
+    /// touched instead of the whole object (a `.vix` scan touches 2-3% of
+    /// a data file, an index evaluation ~2% of a sidecar).
+    #[env_config(name = "ZO_DISK_CACHE_BLOCK_ENABLED", default = false)]
+    pub block_enabled: bool,
+    /// Empty inherits the whole-file setting; an override affects only the
+    /// block tier. Valid overrides are lru, time_lru and fifo.
+    #[env_config(name = "ZO_DISK_CACHE_BLOCK_STRATEGY", default = "")]
+    pub block_strategy: String,
+    /// Bytes; power of two in 4 KiB..=64 MiB. Smaller blocks fetch less
+    /// around a read at the price of a larger per-entry bitmap. Replayed on
+    /// prod files (cold open + index eval + narrow projection), bytes moved
+    /// vs the uncached fetch: 16 KiB 1.01-1.03x, 64 KiB 1.07-1.22x,
+    /// 256 KiB 1.3-2.0x; the whole-file tier moves 30-55x.
+    #[env_config(name = "ZO_DISK_CACHE_BLOCK_SIZE", default = 65536)]
+    pub block_size: usize,
+    /// MB, carved out of ZO_DISK_CACHE_MAX_SIZE when the tier is enabled;
+    /// 0 = 25% of it.
+    #[env_config(name = "ZO_DISK_CACHE_BLOCK_MAX_SIZE", default = 0)]
+    pub block_max_size: usize,
+    /// Percentage of each bucket reclaimed by a capacity eviction, 1..=50.
+    #[env_config(name = "ZO_DISK_CACHE_BLOCK_RELEASE_PERCENT", default = 10)]
+    pub block_release_percent: usize,
+    /// MB of fetched blocks allowed to wait for the fill writers. Fills are
+    /// write-behind: a read returns once its bytes are in hand and a small
+    /// writer pool `pwrite`s the fetched runs later; a fill that would push
+    /// the queue past this budget is dropped (its blocks stay absent, a
+    /// later reader fetches them again) instead of stalling the read. On
+    /// prod (`.215`, 2026-10-12) write-through pinned the gp3 data volume
+    /// at its 4,096 IOPS (~800 MB/s of fills, util 86-90%) during a cold
+    /// 7-day point lookup, and the hit path's local preads behind those
+    /// fills took 105-120 ms.
+    #[env_config(name = "ZO_DISK_CACHE_BLOCK_FILL_QUEUE_SIZE", default = 256)]
+    pub block_fill_queue_size: usize,
+}
+
+impl DiskCache {
+    pub fn segment_skip_size(&self) -> usize {
+        if self.segment_max_size == 0 {
+            self.skip_size
+        } else {
+            self.segment_max_size.saturating_mul(self.bucket_num) / 2
+        }
+    }
+
+    pub fn effective_block_strategy(&self) -> &str {
+        if self.block_strategy.is_empty() {
+            &self.cache_strategy
+        } else {
+            &self.block_strategy
+        }
+    }
+
+    fn validate_block_release_percent(&self) -> Result<(), anyhow::Error> {
+        if !(1..=50).contains(&self.block_release_percent) {
+            return Err(anyhow::anyhow!(
+                "ZO_DISK_CACHE_BLOCK_RELEASE_PERCENT must be an integer between 1 and 50, got {}",
+                self.block_release_percent
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_block_strategy(&self) -> Result<(), anyhow::Error> {
+        match self.block_strategy.as_str() {
+            "" | "lru" | "time_lru" | "fifo" => Ok(()),
+            value => Err(anyhow::anyhow!(
+                "ZO_DISK_CACHE_BLOCK_STRATEGY must be empty, lru, time_lru or fifo, got {value:?}"
+            )),
+        }
+    }
 }
 
 #[derive(Serialize, EnvConfig, Default)]
@@ -2246,7 +4139,7 @@ pub struct Log {
     pub local_time_format: String,
 }
 
-#[derive(Serialize, Debug, EnvConfig, Default)]
+#[derive(Serialize, EnvConfig, Default)]
 pub struct Nats {
     #[env_config(name = "ZO_NATS_ADDR", default = "localhost:4222")]
     pub addr: String,
@@ -2255,7 +4148,15 @@ pub struct Nats {
     #[env_config(name = "ZO_NATS_USER", default = "")]
     pub user: String,
     #[env_config(name = "ZO_NATS_PASSWORD", default = "")]
+    #[serde(skip_serializing)]
     pub password: String,
+    #[env_config(
+        name = "ZO_NATS_NKEY_SEED",
+        default = "",
+        help = "NATS user NKey seed (starts with SU) for Ed25519 challenge-response auth. Takes precedence over ZO_NATS_USER/ZO_NATS_PASSWORD when set."
+    )]
+    #[serde(skip_serializing)]
+    pub nkey_seed: String,
     #[env_config(
         name = "ZO_NATS_REPLICAS",
         default = 3,
@@ -2318,6 +4219,33 @@ pub struct Nats {
     pub kv_watch_modules: String,
 }
 
+impl std::fmt::Debug for Nats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redact = |s: &str| if s.is_empty() { "" } else { "<redacted>" };
+        f.debug_struct("Nats")
+            .field("addr", &self.addr)
+            .field("prefix", &self.prefix)
+            .field("user", &self.user)
+            .field("password", &redact(&self.password))
+            .field("nkey_seed", &redact(&self.nkey_seed))
+            .field("replicas", &self.replicas)
+            .field("history", &self.history)
+            .field("deliver_policy", &self.deliver_policy)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("command_timeout", &self.command_timeout)
+            .field("lock_wait_timeout", &self.lock_wait_timeout)
+            .field("subscription_capacity", &self.subscription_capacity)
+            .field("queue_max_age", &self.queue_max_age)
+            .field("event_max_age", &self.event_max_age)
+            .field("lock_max_age", &self.lock_max_age)
+            .field("queue_max_size", &self.queue_max_size)
+            .field("event_storage", &self.event_storage)
+            .field("v211_support", &self.v211_support)
+            .field("kv_watch_modules", &self.kv_watch_modules)
+            .finish()
+    }
+}
+
 #[derive(Serialize, Debug, Default, EnvConfig)]
 pub struct S3 {
     #[env_config(
@@ -2348,7 +4276,14 @@ pub struct S3 {
     pub bucket_prefix: String,
     #[env_config(name = "ZO_S3_CONNECT_TIMEOUT", default = 10)] // seconds
     pub connect_timeout: u64,
-    #[env_config(name = "ZO_S3_REQUEST_TIMEOUT", default = 3600)] // seconds
+    #[env_config(
+        name = "ZO_S3_REQUEST_TIMEOUT",
+        default = 3600, // seconds
+        help = "Object-store request timeout in seconds. The 3600s default suits large \
+                uploads/downloads; on QUERIERS a stalled ranged read would otherwise pin a \
+                query for the full hour — 60-120s is recommended there (the .vix range \
+                fetches are additionally bounded by ZO_VIX_FETCH_TIMEOUT)."
+    )]
     pub request_timeout: u64,
     #[env_config(name = "ZO_S3_FEATURE_FORCE_HOSTED_STYLE", default = false)]
     pub feature_force_hosted_style: bool,
@@ -2593,6 +4528,15 @@ pub struct HealthCheck {
         help = "The node will be removed from consistent hash if health check failed exceed this times"
     )]
     pub failed_times: usize,
+    #[env_config(
+        name = "ZO_HEALTH_CHECK_RECHECK_INTERVAL",
+        default = 2,
+        help = "Seconds between quick re-checks of nodes whose last health check failed, until \
+                they answer again or are removed after ZO_HEALTH_CHECK_FAILED_TIMES failures. \
+                0 disables quick re-checks (failures are then counted once per heartbeat \
+                period only)."
+    )]
+    pub recheck_interval: u64,
 }
 
 #[derive(Serialize, EnvConfig, Default)]
@@ -2710,6 +4654,11 @@ pub fn init() -> Config {
         panic!("data path config error: {e}");
     }
 
+    // check datafusion spill config (needs the normalized data paths)
+    if let Err(e) = check_datafusion_spill_config(&mut cfg) {
+        panic!("datafusion spill config error: {e}");
+    }
+
     // check memory cache
     if let Err(e) = check_memory_config(&mut cfg) {
         panic!("memory cache config error: {e}");
@@ -2800,18 +4749,63 @@ fn check_limit_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
             cfg.limit.query_thread_num = cpu_num * 4;
         }
     }
+    // per-file vix index evaluation is a handful of small IO waits plus
+    // microseconds of CPU: overlap well beyond the core count by default
+    if cfg.limit.vix_search_concurrency == 0 {
+        cfg.limit.vix_search_concurrency = (cpu_num * 4).min(64);
+    }
+    cfg.limit.vix_search_concurrency = max(1, cfg.limit.vix_search_concurrency);
 
     if cfg.limit.file_download_thread_num == 0 {
         cfg.limit.file_download_thread_num = std::cmp::max(1, cpu_num / 2);
     }
 
+    cfg.limit.file_download_thread_num = cfg.limit.file_download_thread_num.clamp(1, 128);
     if cfg.limit.file_download_priority_queue_thread_num == 0 {
         cfg.limit.file_download_priority_queue_thread_num = std::cmp::max(1, cpu_num / 2);
     }
+    cfg.limit.file_download_priority_queue_thread_num = cfg
+        .limit
+        .file_download_priority_queue_thread_num
+        .clamp(1, 128);
 
-    // HACK for move_file_thread_num equal to CPU core
+    // Co-located CPU-heavy role count (ingester + querier + compactor) — the
+    // roles whose large default pools stack on a combined node. Parsed from
+    // the node-role STRING because cluster::LOCAL_NODE is not yet initialized
+    // while this Config is still being built (LOCAL_NODE depends on it); same
+    // parse the later checks use. 1 in local mode / for a dedicated node.
+    let cpu_role_div = if cfg.common.local_mode {
+        1
+    } else {
+        let roles: Vec<cluster::Role> = cfg
+            .common
+            .node_role
+            .split(',')
+            .filter_map(|s| s.trim().parse().ok())
+            .collect();
+        let all = roles.contains(&cluster::Role::All);
+        let mut n = 0;
+        if all || roles.contains(&cluster::Role::Ingester) {
+            n += 1;
+        }
+        if all || roles.contains(&cluster::Role::Querier) {
+            n += 1;
+        }
+        if all || roles.contains(&cluster::Role::Compactor) {
+            n += 1;
+        }
+        max(1, n)
+    };
+    // The WAL→storage move build pool. On a DEDICATED ingester keep it at the
+    // full core count; on a COMBINED node divide by the co-located heavy-role
+    // count so the move build, query fan-out and compaction merge pools sum to
+    // ~cores instead of stacking. Measured (C2): scaling this 8→2 on a combined
+    // node cut query p99 ~29% with unchanged ingest throughput (the move job is
+    // not the ingest bottleneck). The IO-bound ZO_VIX_SEARCH_CONCURRENCY is
+    // deliberately NOT scaled (measured: scaling it added no benefit and risks
+    // starving the per-query fan-out on slow object storage).
     if cfg.limit.file_move_thread_num == 0 {
-        cfg.limit.file_move_thread_num = cpu_num;
+        cfg.limit.file_move_thread_num = max(1, cpu_num / cpu_role_div);
     }
     // HACK for file_merge_thread_num equal to CPU core
     if cfg.limit.file_merge_thread_num == 0 {
@@ -2849,7 +4843,11 @@ fn check_limit_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
     }
 
     if cfg.limit.sql_db_connections_max == 0 {
-        cfg.limit.sql_db_connections_max = cpu_num as u32 * 4;
+        // auto = cpu*4 CAPPED at 32: uncapped, every 16-core pod could open
+        // 64 conns per pool (× two pools) and a 50-pod fleet parked ~750
+        // mostly-idle connections on the shared meta RDS (prod 2026-08-13).
+        // An explicit env value still wins uncapped.
+        cfg.limit.sql_db_connections_max = (cpu_num as u32 * 4).min(32);
     }
     cfg.limit.sql_db_connections_max =
         max(REQUIRED_DB_CONNECTIONS, cfg.limit.sql_db_connections_max);
@@ -2872,12 +4870,6 @@ fn check_limit_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
     }
     if cfg.limit.query_querier_timeout == 0 {
         cfg.limit.query_querier_timeout = cfg.limit.query_timeout;
-    }
-
-    // check for uds
-    #[allow(deprecated)]
-    if cfg.limit.udschema_max_fields > 0 {
-        cfg.limit.schema_max_fields_to_enable_uds = cfg.limit.udschema_max_fields;
     }
 
     // migrate deprecated *_file_retention ENVs to *_query_retention for backward compatibility
@@ -2928,11 +4920,20 @@ fn check_route_config(cfg: &Config) -> Result<(), anyhow::Error> {
 }
 
 fn check_common_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
+    // Validate process-wide VIX admission before any role starts serving work.
+    crate::vix_merge_budget::from_env()?;
     if cfg.limit.file_push_interval == 0 {
         cfg.limit.file_push_interval = 60;
     }
     if cfg.limit.req_cols_per_record_limit == 0 {
-        cfg.limit.req_cols_per_record_limit = 1000;
+        cfg.limit.req_cols_per_record_limit = 65536;
+    }
+    // ingest admission projection factors must be at least 1x
+    if cfg.common.ingest_admission_expansion_factor == 0 {
+        cfg.common.ingest_admission_expansion_factor = 1;
+    }
+    if cfg.common.ingest_admission_compressed_factor == 0 {
+        cfg.common.ingest_admission_compressed_factor = 1;
     }
 
     // check max_file_size_on_disk to MB
@@ -2959,6 +4960,85 @@ fn check_common_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
     // check search job retention
     if cfg.limit.search_job_retention == 0 {
         return Err(anyhow::anyhow!("search job retention is set to zero"));
+    }
+
+    // segment-WAL knobs (DESIGN-SEGMENT-WAL.md): the flusher, builder, and
+    // sweeper run whenever their node roles do, so these bounds must hold
+    // regardless of ZO_INGEST_SEGMENT_MODE
+    if cfg.common.segment_flush_interval_ms < 50 {
+        return Err(anyhow::anyhow!(
+            "ZO_SEGMENT_FLUSH_INTERVAL_MS must be at least 50, got {}",
+            cfg.common.segment_flush_interval_ms
+        ));
+    }
+    if cfg.common.segment_flush_size_mb < 1 {
+        return Err(anyhow::anyhow!(
+            "ZO_SEGMENT_FLUSH_SIZE_MB must be at least 1, got {}",
+            cfg.common.segment_flush_size_mb
+        ));
+    }
+    if cfg.common.segment_buffer_max_mb < 2 * cfg.common.segment_flush_size_mb {
+        return Err(anyhow::anyhow!(
+            "ZO_SEGMENT_BUFFER_MAX_MB must be at least 2x ZO_SEGMENT_FLUSH_SIZE_MB ({}), got {}",
+            2 * cfg.common.segment_flush_size_mb,
+            cfg.common.segment_buffer_max_mb
+        ));
+    }
+    if cfg.common.segment_build_batch < 1 {
+        return Err(anyhow::anyhow!(
+            "ZO_SEGMENT_BUILD_BATCH must be at least 1, got {}",
+            cfg.common.segment_build_batch
+        ));
+    }
+    if !matches!(cfg.common.segment_format_version, 1 | 2) {
+        return Err(anyhow::anyhow!(
+            "ZO_SEGMENT_FORMAT_VERSION must be 1 or 2, got {}",
+            cfg.common.segment_format_version
+        ));
+    }
+    // A zero-sized chunk would make every non-empty contribution look
+    // oversized. Keep the unit useful and let the byte conversion saturate.
+    cfg.common.segment_build_chunk_mb = cfg.common.segment_build_chunk_mb.max(1);
+    // M12 item 5: floor 1 — a zero would stall the small-build stream
+    cfg.common.segment_build_concurrency = cfg.common.segment_build_concurrency.max(1);
+    // Upload fan-out is bounded independently by count and payload bytes.
+    cfg.common.segment_build_upload_concurrency =
+        cfg.common.segment_build_upload_concurrency.max(1);
+    cfg.common.segment_build_upload_max_inflight_mb =
+        cfg.common.segment_build_upload_max_inflight_mb.max(1);
+    // M13 item 1c: floor 1 — a zero would stall fetch+decode entirely
+    cfg.common.segment_fetch_decode_concurrency =
+        cfg.common.segment_fetch_decode_concurrency.max(1);
+    if cfg.common.segment_build_lease_secs < 30 {
+        return Err(anyhow::anyhow!(
+            "ZO_SEGMENT_BUILD_LEASE_SECS must be at least 30, got {}",
+            cfg.common.segment_build_lease_secs
+        ));
+    }
+    // beyond ~5 minutes the gate stops buying larger files and only grows the
+    // per-query segment tail (and the sweeper's unbuilt-backlog warning fires
+    // at 10 minutes — a config must not look like an outage)
+    if cfg.common.segment_build_max_wait_secs > 300 {
+        return Err(anyhow::anyhow!(
+            "ZO_SEGMENT_BUILD_MAX_WAIT_SECS must be at most 300, got {}",
+            cfg.common.segment_build_max_wait_secs
+        ));
+    }
+    // M13 aging lane: the ratio is a fraction of claim passes — clamp
+    // silently (NaN and negatives disable the lane rather than erroring;
+    // >1.0 means every engaged pass)
+    if !cfg.common.segment_build_age_lane_ratio.is_finite()
+        || cfg.common.segment_build_age_lane_ratio < 0.0
+    {
+        cfg.common.segment_build_age_lane_ratio = 0.0;
+    } else if cfg.common.segment_build_age_lane_ratio > 1.0 {
+        cfg.common.segment_build_age_lane_ratio = 1.0;
+    }
+    if cfg.common.segment_retain_secs < 60 {
+        return Err(anyhow::anyhow!(
+            "ZO_SEGMENT_RETAIN_SECS must be at least 60, got {}",
+            cfg.common.segment_retain_secs
+        ));
     }
 
     if (cfg.common.tracing_enabled || cfg.common.tracing_search_enabled)
@@ -3099,15 +5179,6 @@ fn check_common_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
         }
     }
 
-    // check bloom filter fpp: must be a probability in (0, 1)
-    if cfg.common.bloom_filter_fpp <= 0.0 || cfg.common.bloom_filter_fpp >= 1.0 {
-        log::warn!(
-            "ZO_BLOOM_FILTER_FPP={} is out of range (0, 1); falling back to default 0.01",
-            cfg.common.bloom_filter_fpp
-        );
-        cfg.common.bloom_filter_fpp = 0.01;
-    }
-
     // check for join match one
     if cfg.common.feature_join_match_one_enabled && cfg.common.feature_join_right_side_max_rows == 0
     {
@@ -3138,24 +5209,28 @@ fn check_common_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
     cfg.common.log_page_default_field_list = cfg.common.log_page_default_field_list.to_lowercase();
     if !matches!(
         cfg.common.log_page_default_field_list.as_str(),
-        "uds" | "all" | "interesting"
+        "all" | "interesting"
     ) {
-        cfg.common.log_page_default_field_list = "uds".to_string();
+        // legacy value "uds" (and anything unknown) now maps to all fields
+        cfg.common.log_page_default_field_list = "all".to_string();
     }
 
     Ok(())
 }
 
-#[cfg(not(feature = "enterprise"))]
+// Vortex data files are supported in all builds; nothing to normalize.
+// `ZO_FILE_FORMAT` only selects the flat columnar data format
+// (parquet/vortex); logs/traces are always core `.vix` files, so `vix`
+// is normalized away here.
 fn check_file_format_config(cfg: &mut Config) {
-    if cfg.common.file_format != FileFormat::Parquet {
-        log::warn!("ZO_FILE_FORMAT is only supported in enterprise builds; using parquet");
+    if cfg.common.file_format == FileFormat::Vix {
+        log::warn!(
+            "ZO_FILE_FORMAT=vix is not a valid data-file format (logs/traces are always core \
+             .vix files); falling back to parquet"
+        );
         cfg.common.file_format = FileFormat::Parquet;
     }
 }
-
-#[cfg(feature = "enterprise")]
-fn check_file_format_config(_cfg: &mut Config) {}
 
 fn check_grpc_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
     if cfg.grpc.tls_enabled
@@ -3237,9 +5312,82 @@ fn check_path_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
     Ok(())
 }
 
+/// Validate `ZO_DATAFUSION_SPILL_DIR` and convert `ZO_DATAFUSION_SPILL_MAX_SIZE`
+/// from MB to bytes. The directory must be absolute and dedicated: leftover
+/// DataFusion spill directories in it are removed at first use, so it must not
+/// be the filesystem root or one of the data directories.
+fn check_datafusion_spill_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
+    let raw = cfg.limit.datafusion_spill_dir.trim();
+    let dir = raw.trim_end_matches('/').to_string();
+    if !raw.is_empty() {
+        let path = Path::new(&dir);
+        // "/" and "//" trim to "": reject them instead of treating them as unset.
+        if dir.is_empty() || !path.is_absolute() || path.parent().is_none() {
+            return Err(anyhow::anyhow!(
+                "ZO_DATAFUSION_SPILL_DIR must be an absolute, dedicated directory, got {:?}",
+                cfg.limit.datafusion_spill_dir
+            ));
+        }
+        let reserved = [
+            &cfg.common.data_dir,
+            &cfg.common.data_wal_dir,
+            &cfg.common.data_stream_dir,
+            &cfg.common.data_db_dir,
+            &cfg.common.data_cache_dir,
+            &cfg.common.data_tmp_dir,
+            &cfg.common.mmdb_data_dir,
+        ];
+        if let Some(clash) = reserved
+            .iter()
+            .find(|other| Path::new(other.trim_end_matches('/')) == path)
+        {
+            return Err(anyhow::anyhow!(
+                "ZO_DATAFUSION_SPILL_DIR must be a dedicated directory, not the data directory {clash:?}"
+            ));
+        }
+    }
+    cfg.limit.datafusion_spill_dir = dir;
+    if cfg.limit.datafusion_spill_max_size == 0 {
+        cfg.limit.datafusion_spill_max_size = 100 * 1024; // 100 GiB, DataFusion's default
+    }
+    cfg.limit.datafusion_spill_max_size *= SIZE_IN_MB as usize;
+    Ok(())
+}
+
+fn normalize_vix_byte_budgets(cfg: &mut Config, memory: usize) {
+    let automatic = |divisor: usize, floor: usize, ceiling: usize| {
+        (memory / divisor).clamp(floor, ceiling).min(memory).max(1)
+    };
+    if cfg.common.vix_fetch_max_bytes == 0 {
+        cfg.common.vix_fetch_max_bytes = automatic(16, 16 << 20, 256 << 20);
+    }
+    if cfg.common.vix_eval_max_bytes == 0 {
+        cfg.common.vix_eval_max_bytes = automatic(8, 64 << 20, 1 << 30);
+    }
+    if cfg.common.cache_latest_files_download_max_bytes == 0 {
+        cfg.common.cache_latest_files_download_max_bytes = automatic(8, 64 << 20, 1 << 30);
+    }
+}
+
 fn check_memory_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
-    let mem_total = sysinfo::get_memory_limit();
+    check_memory_config_with(cfg, sysinfo::get_memory_limit())
+}
+
+/// [`check_memory_config`] at an explicit memory limit, so tests can resolve
+/// the memory-derived defaults for a container size other than this host's.
+fn check_memory_config_with(cfg: &mut Config, mem_total: usize) -> Result<(), anyhow::Error> {
+    let datafusion_memory_pool = cfg.memory_cache.datafusion_memory_pool.to_ascii_lowercase();
+    if !matches!(
+        datafusion_memory_pool.as_str(),
+        "" | "greedy" | "fair" | "none" | "off"
+    ) {
+        return Err(anyhow::anyhow!(
+            "ZO_MEMORY_CACHE_DATAFUSION_MEMORY_POOL must be one of greedy, fair, none, or off; got {:?}",
+            cfg.memory_cache.datafusion_memory_pool
+        ));
+    }
     cfg.limit.mem_total = mem_total;
+    normalize_vix_byte_budgets(cfg, mem_total);
     if cfg.memory_cache.max_size == 0 {
         if cfg.common.local_mode {
             cfg.memory_cache.max_size = mem_total / 4; // 25%
@@ -3282,7 +5430,12 @@ fn check_memory_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
         .collect();
     if cfg.memory_cache.datafusion_max_size == 0 {
         if local_node_role == [cluster::Role::Compactor] {
-            cfg.memory_cache.datafusion_max_size = mem_total / cfg.limit.file_merge_thread_num;
+            // Merge contexts share one pool. Above DataFusion's 256 MiB
+            // runtime floor, retain at least two thirds of the cgroup for
+            // segment builds, VIX rebuilds, and native allocations; the old
+            // two-worker divisor gave this shared pool half the pod.
+            cfg.memory_cache.datafusion_max_size =
+                mem_total / cfg.limit.file_merge_thread_num.max(3);
         } else if cfg.common.local_mode {
             cfg.memory_cache.datafusion_max_size = (mem_total - cfg.memory_cache.max_size) / 2; // 25%
         } else {
@@ -3337,6 +5490,22 @@ fn check_memory_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
         cfg.limit.query_default_limit = 1000;
     }
 
+    // The vix reader cache defaults to 10% of RAM with NO upper clamp (parsed
+    // dictionaries are the working set of every hot query — an artificial cap
+    // silently degrades hosts serving many files). Resolve it BEFORE the
+    // legacy footer knob is defaulted so "legacy knob set, new knob unset"
+    // still honors the operator's explicit value.
+    if cfg.limit.vix_reader_cache_max_size == 0 {
+        if cfg.limit.inverted_index_footer_cache_max_size > 0 {
+            // compat: fall back to the explicitly-set legacy footer knob (MB)
+            cfg.limit.vix_reader_cache_max_size =
+                cfg.limit.inverted_index_footer_cache_max_size * (SIZE_IN_MB as usize);
+        } else {
+            cfg.limit.vix_reader_cache_max_size = (cfg.limit.mem_total as f64 * 0.10) as usize;
+        }
+    } else {
+        cfg.limit.vix_reader_cache_max_size *= SIZE_IN_MB as usize;
+    }
     if cfg.limit.inverted_index_footer_cache_max_size == 0 {
         cfg.limit.inverted_index_footer_cache_max_size =
             ((cfg.limit.mem_total as f64 / SIZE_IN_MB * 0.05) as usize).clamp(100, 1024)
@@ -3346,15 +5515,33 @@ fn check_memory_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
     }
     if cfg.limit.bloom_footer_cache_max_size == 0 {
         // 1% of total mem, clamped to [32, 256] MB. Bloom footers are an
-        // order of magnitude smaller than tantivy footers (footer payload
-        // ≈ 24 B per file × 3 fields + per-field header ≈ 7.5 KB per
-        // `.bf`), so the cache holds 4-32 K entries at this size.
+        // order of magnitude smaller than inverted-index footers (footer
+        // payload ≈ 24 B per file × 3 fields + per-field header ≈ 7.5 KB
+        // per `.bf`), so the cache holds 4-32 K entries at this size.
         cfg.limit.bloom_footer_cache_max_size =
             ((cfg.limit.mem_total as f64 / SIZE_IN_MB * 0.01) as usize).clamp(32, 256)
                 * (SIZE_IN_MB as usize);
     } else {
         cfg.limit.bloom_footer_cache_max_size *= SIZE_IN_MB as usize;
     }
+    // MB to bytes; 0 stays 0 (no per-file bloom section is kept in memory).
+    cfg.limit.vix_file_bloom_cache_max_size = cfg
+        .limit
+        .vix_file_bloom_cache_max_size
+        .saturating_mul(SIZE_IN_MB as usize);
+    if cfg.limit.segment_scan_pool_bytes == 0 {
+        // 1/8 of the memory limit, clamped to [1, 8] GiB: beside the shared
+        // DataFusion pool, the VIX evaluation pool and the reader cache this
+        // was the one per-query allocation that scaled with the number of
+        // concurrent queries instead of with a budget.
+        const GIB: usize = 1024 * 1024 * 1024;
+        cfg.limit.segment_scan_pool_bytes = (cfg.limit.mem_total / 8).clamp(GIB, 8 * GIB);
+    }
+    // a pool below one query's soft budget could never grant that query
+    cfg.limit.segment_scan_pool_bytes = cfg
+        .limit
+        .segment_scan_pool_bytes
+        .max(cfg.limit.segment_scan_max_bytes);
 
     if cfg.limit.datafusion_file_stat_cache_max_size == 0 {
         cfg.limit.datafusion_file_stat_cache_max_size =
@@ -3390,6 +5577,9 @@ pub fn deverbatim(path: &Path) -> std::borrow::Cow<'_, str> {
 }
 
 fn check_disk_cache_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
+    // Validate even when the block tier (or the entire disk cache) is off.
+    cfg.disk_cache.validate_block_strategy()?;
+    cfg.disk_cache.validate_block_release_percent()?;
     std::fs::create_dir_all(&cfg.common.data_cache_dir).expect("create cache dir success");
     let cache_dir_path = Path::new(&cfg.common.data_cache_dir)
         .canonicalize()
@@ -3432,6 +5622,56 @@ fn check_disk_cache_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
         }
     } else {
         cfg.disk_cache.max_size *= 1024 * 1024;
+    }
+
+    // The block tier shares the volume with the whole-file tier: carve its
+    // budget out of max_size BEFORE the derived whole-file sizes (release,
+    // skip, result, aggregation) are computed from it.
+    if cfg.disk_cache.block_enabled {
+        let block_size = cfg.disk_cache.block_size;
+        if !block_size.is_power_of_two() || !(4096..=64 * 1024 * 1024).contains(&block_size) {
+            return Err(anyhow::anyhow!(
+                "ZO_DISK_CACHE_BLOCK_SIZE must be a power of two between 4096 and 67108864, got {block_size}"
+            ));
+        }
+        if cfg.disk_cache.block_max_size == 0 {
+            cfg.disk_cache.block_max_size = cfg.disk_cache.max_size / 4; // 25%
+        } else {
+            cfg.disk_cache.block_max_size *= 1024 * 1024;
+        }
+        if cfg.disk_cache.block_max_size >= cfg.disk_cache.max_size {
+            return Err(anyhow::anyhow!(
+                "ZO_DISK_CACHE_BLOCK_MAX_SIZE ({} MB) must be smaller than the disk cache size ({} MB)",
+                cfg.disk_cache.block_max_size / 1024 / 1024,
+                cfg.disk_cache.max_size / 1024 / 1024
+            ));
+        }
+        cfg.disk_cache.max_size -= cfg.disk_cache.block_max_size;
+        if cfg.disk_cache.block_fill_queue_size == 0 {
+            return Err(anyhow::anyhow!(
+                "ZO_DISK_CACHE_BLOCK_FILL_QUEUE_SIZE (MB) must be greater than 0"
+            ));
+        }
+        cfg.disk_cache.block_fill_queue_size *= 1024 * 1024;
+    } else {
+        cfg.disk_cache.block_max_size = 0;
+        cfg.disk_cache.block_fill_queue_size = 0;
+    }
+
+    if cfg.disk_cache.segment_max_size > 0 {
+        cfg.disk_cache.segment_max_size = cfg
+            .disk_cache
+            .segment_max_size
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| anyhow::anyhow!("ZO_DISK_SEGMENT_CACHE_MAX_SIZE overflows bytes"))?;
+        if cfg.disk_cache.segment_max_size >= cfg.disk_cache.max_size {
+            return Err(anyhow::anyhow!(
+                "ZO_DISK_SEGMENT_CACHE_MAX_SIZE ({} bytes) must be smaller than the whole-file budget after block allocation ({} bytes)",
+                cfg.disk_cache.segment_max_size,
+                cfg.disk_cache.max_size
+            ));
+        }
+        cfg.disk_cache.max_size -= cfg.disk_cache.segment_max_size;
     }
 
     if cfg.disk_cache.result_max_size == 0 {
@@ -3515,25 +5755,40 @@ fn check_disk_cache_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
     cfg.disk_cache.aggregation_max_size /= cfg.disk_cache.bucket_num;
     cfg.disk_cache.release_size /= cfg.disk_cache.bucket_num;
     cfg.disk_cache.gc_size /= cfg.disk_cache.bucket_num;
+    cfg.disk_cache.block_max_size /= cfg.disk_cache.bucket_num;
+
+    if cfg.disk_cache.segment_max_size > 0 {
+        cfg.disk_cache.segment_max_size /= cfg.disk_cache.bucket_num;
+        if cfg.disk_cache.segment_max_size < 1024 {
+            return Err(anyhow::anyhow!(
+                "ZO_DISK_SEGMENT_CACHE_MAX_SIZE must allow at least 1 KiB per disk cache bucket"
+            ));
+        }
+    }
 
     Ok(())
 }
 
 fn check_compact_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
-    if cfg.compact.data_retention_days > 0 && cfg.compact.data_retention_days < 3 {
-        return Err(anyhow::anyhow!(
-            "Data retention is not allowed to be less than 3 days."
-        ));
-    }
+    // M19: any retention >= 1 day is valid (0/negative = disabled). The old
+    // 3-day floor predates the v2 era: the fleet runs engine-owned 1-day
+    // retention as the PRIMARY row+object lifecycle, with the S3 lifecycle
+    // rules kept at 2 days purely as the safety net — a 1-day setting must
+    // not be rejected at startup.
     if cfg.compact.interval < 1 {
         cfg.compact.interval = 10;
     }
 
-    // check compact_max_file_size to MB
+    // The original-byte target remains a hard cap in compressed-target mode.
     if cfg.compact.max_file_size < 1 {
         cfg.compact.max_file_size = 512;
     }
-    cfg.compact.max_file_size *= 1024 * 1024;
+    cfg.compact.max_file_size =
+        compact_size_bytes(cfg.compact.max_file_size, "ZO_COMPACT_MAX_FILE_SIZE")?;
+    cfg.compact.max_file_size_compressed = compact_size_bytes(
+        cfg.compact.max_file_size_compressed,
+        "ZO_COMPACT_MAX_FILE_SIZE_COMPRESSED",
+    )?;
     if cfg.compact.delete_files_delay_hours < 1 {
         cfg.compact.delete_files_delay_hours = 2;
     }
@@ -3567,6 +5822,21 @@ fn check_compact_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
     }
 
     Ok(())
+}
+
+fn compact_size_bytes(mib: usize, name: &str) -> Result<usize, anyhow::Error> {
+    mib.checked_mul(1024 * 1024)
+        .filter(|bytes| i64::try_from(*bytes).is_ok())
+        .ok_or_else(|| anyhow::anyhow!("{name} is too large to represent as signed byte metadata"))
+}
+
+impl Compact {
+    pub fn merge_size_limits(&self) -> crate::compact::MergeSizeLimits {
+        crate::compact::MergeSizeLimits::new(
+            self.max_file_size as i64,
+            self.max_file_size_compressed as i64,
+        )
+    }
 }
 
 fn check_sns_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
@@ -3724,15 +5994,34 @@ fn check_nats_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
         cfg.nats.queue_max_size = 2048; // 2GB
     }
     cfg.nats.queue_max_size *= 1024 * 1024; // convert to bytes
+    cfg.nats.nkey_seed = cfg.nats.nkey_seed.trim().to_string();
+    if !cfg.nats.nkey_seed.is_empty() && !cfg.nats.nkey_seed.starts_with("SU") {
+        return Err(anyhow::anyhow!(
+            "ZO_NATS_NKEY_SEED must be a NATS user NKey seed starting with 'SU'"
+        ));
+    }
     Ok(())
 }
 
 fn check_inverted_index_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
+    cfg.common.vix_read_mode = cfg.common.vix_read_mode.trim().to_lowercase();
+    if cfg.common.vix_read_mode.is_empty() {
+        cfg.common.vix_read_mode = "ranged".to_string();
+    }
+    if !matches!(cfg.common.vix_read_mode.as_str(), "cached" | "ranged") {
+        return Err(anyhow::anyhow!(
+            "ZO_VIX_READ_MODE must be 'cached' or 'ranged', got {:?}",
+            cfg.common.vix_read_mode
+        ));
+    }
     if cfg.limit.inverted_index_result_cache_max_entries == 0 {
-        cfg.limit.inverted_index_result_cache_max_entries = 10000;
+        cfg.limit.inverted_index_result_cache_max_entries = 100000;
     }
     if cfg.limit.inverted_index_result_cache_max_entry_size == 0 {
-        cfg.limit.inverted_index_result_cache_max_entry_size = 20480;
+        cfg.limit.inverted_index_result_cache_max_entry_size = 524288;
+    }
+    if cfg.limit.inverted_index_result_cache_max_size == 0 {
+        cfg.limit.inverted_index_result_cache_max_size = 256; // MB
     }
     if cfg.limit.inverted_index_skip_threshold == 0 {
         cfg.limit.inverted_index_skip_threshold = 35;
@@ -3756,6 +6045,884 @@ pub fn ensure_not_empty(s: &str, name: &str) -> Result<(), anyhow::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redundant_repartition_config_child() {
+        let Ok(expected) = std::env::var("OO_TEST_REDUNDANT_REPARTITION_EXPECTED") else {
+            return;
+        };
+        let cfg = Config::init().unwrap();
+        assert_eq!(
+            cfg.limit.query_skip_redundant_repartition,
+            expected == "true"
+        );
+    }
+
+    #[test]
+    fn redundant_repartition_config_default_valid_and_invalid_values() {
+        for value in [
+            None,
+            Some("false"),
+            Some("true"),
+            Some("TRUE"),
+            Some("1"),
+            Some(""),
+            Some("invalid"),
+        ] {
+            let valid = matches!(value, None | Some("false" | "true" | "TRUE"));
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "config::tests::redundant_repartition_config_child",
+                    "--nocapture",
+                ])
+                .env(
+                    "OO_TEST_REDUNDANT_REPARTITION_EXPECTED",
+                    if matches!(value, Some("true" | "TRUE")) {
+                        "true"
+                    } else {
+                        "false"
+                    },
+                )
+                .env_remove("ZO_QUERY_SKIP_REDUNDANT_REPARTITION");
+            if let Some(value) = value {
+                child.env("ZO_QUERY_SKIP_REDUNDANT_REPARTITION", value);
+            }
+            let output = child.output().unwrap();
+            assert_eq!(
+                output.status.success(),
+                valid,
+                "value={value:?}, stderr={}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if !valid {
+                assert!(
+                    String::from_utf8_lossy(&output.stderr)
+                        .contains("ZO_QUERY_SKIP_REDUNDANT_REPARTITION")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn time_bound_config_child() {
+        let Ok(expected) = std::env::var("OO_TEST_TIME_BOUND_EXPECTED") else {
+            return;
+        };
+        let cfg = Config::init().unwrap();
+        assert_eq!(
+            format!(
+                "{} {} {}",
+                cfg.limit.query_time_bound_enabled,
+                cfg.limit.query_time_bound_min_limit,
+                cfg.limit.query_time_bound_probe_timeout_ms
+            ),
+            expected
+        );
+    }
+
+    #[test]
+    fn time_bound_config_default_valid_and_invalid_values() {
+        const NAMES: [&str; 3] = [
+            "ZO_QUERY_TIME_BOUND_ENABLED",
+            "ZO_QUERY_TIME_BOUND_MIN_LIMIT",
+            "ZO_QUERY_TIME_BOUND_PROBE_TIMEOUT_MS",
+        ];
+        // values of the three settings, what the config holds, or the setting
+        // the error names
+        let cases = [
+            ([None, None, None], Ok("false 100 2000")),
+            ([Some("true"), None, None], Ok("true 100 2000")),
+            ([Some("false"), Some("1"), Some("0")], Ok("false 1 0")),
+            ([Some("true"), Some("500"), Some("250")], Ok("true 500 250")),
+            ([Some("yes"), None, None], Err(NAMES[0])),
+            ([Some("true"), Some("-1"), None], Err(NAMES[1])),
+        ];
+        for (values, expected) in cases {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "config::tests::time_bound_config_child",
+                    "--nocapture",
+                ])
+                .env("OO_TEST_TIME_BOUND_EXPECTED", expected.unwrap_or(""));
+            for (name, value) in NAMES.iter().zip(values) {
+                match value {
+                    Some(value) => child.env(name, value),
+                    None => child.env_remove(name),
+                };
+            }
+            let output = child.output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.success(),
+                expected.is_ok(),
+                "values={values:?}, stderr={stderr}"
+            );
+            if let Err(name) = expected {
+                assert!(stderr.contains(name), "values={values:?}, stderr={stderr}");
+            }
+        }
+    }
+
+    #[test]
+    fn star_direct_hits_config_child() {
+        let Ok(expected) = std::env::var("OO_TEST_STAR_DIRECT_HITS_EXPECTED") else {
+            return;
+        };
+        let cfg = Config::init().unwrap();
+        assert_eq!(cfg.limit.query_star_direct_hits, expected == "true");
+    }
+
+    #[test]
+    fn star_direct_hits_config_default_valid_and_invalid_values() {
+        for value in [
+            None,
+            Some("false"),
+            Some("true"),
+            Some("TRUE"),
+            Some("FALSE"),
+            Some("1"),
+            Some(""),
+            Some("invalid"),
+        ] {
+            let valid = matches!(value, None | Some("false" | "true" | "TRUE" | "FALSE"));
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "config::tests::star_direct_hits_config_child",
+                    "--nocapture",
+                ])
+                .env(
+                    "OO_TEST_STAR_DIRECT_HITS_EXPECTED",
+                    if matches!(value, Some("false" | "FALSE")) {
+                        "false"
+                    } else {
+                        "true"
+                    },
+                )
+                .env_remove("ZO_QUERY_STAR_DIRECT_HITS");
+            if let Some(value) = value {
+                child.env("ZO_QUERY_STAR_DIRECT_HITS", value);
+            }
+            let output = child.output().unwrap();
+            assert_eq!(
+                output.status.success(),
+                valid,
+                "value={value:?}, stderr={}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if !valid {
+                assert!(
+                    String::from_utf8_lossy(&output.stderr).contains("ZO_QUERY_STAR_DIRECT_HITS")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn idle_enrich_config_child() {
+        let Ok(expected) = std::env::var("OO_TEST_IDLE_ENRICH_EXPECTED") else {
+            return;
+        };
+        let cfg = Config::init().unwrap();
+        assert_eq!(cfg.limit.query_skip_idle_enrich_node, expected == "true");
+    }
+
+    #[test]
+    fn idle_enrich_config_default_valid_and_invalid_values() {
+        for value in [
+            None,
+            Some("false"),
+            Some("true"),
+            Some("TRUE"),
+            Some("1"),
+            Some(""),
+            Some("invalid"),
+        ] {
+            let valid = matches!(value, None | Some("false" | "true" | "TRUE"));
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "config::tests::idle_enrich_config_child",
+                    "--nocapture",
+                ])
+                .env(
+                    "OO_TEST_IDLE_ENRICH_EXPECTED",
+                    if matches!(value, Some("true" | "TRUE")) {
+                        "true"
+                    } else {
+                        "false"
+                    },
+                )
+                .env_remove("ZO_QUERY_SKIP_IDLE_ENRICH_NODE");
+            if let Some(value) = value {
+                child.env("ZO_QUERY_SKIP_IDLE_ENRICH_NODE", value);
+            }
+            let output = child.output().unwrap();
+            assert_eq!(
+                output.status.success(),
+                valid,
+                "value={value:?}, stderr={}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if !valid {
+                assert!(
+                    String::from_utf8_lossy(&output.stderr)
+                        .contains("ZO_QUERY_SKIP_IDLE_ENRICH_NODE")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn download_scheduler_defaults_and_rollback_limits() {
+        let limit = Config::init().unwrap().limit;
+        assert_eq!(limit.file_download_thread_num, 32);
+        assert!(limit.file_download_in_flight_budget);
+        assert_eq!(limit.file_download_max_object_bytes, 0);
+        assert!(!limit.file_download_scheduler_enabled);
+        assert!(!limit.file_download_rate_enabled);
+        assert_eq!(limit.file_download_class_queue_capacity, 2500);
+        assert_eq!(limit.file_download_query_max_files, 0);
+        assert_eq!(limit.file_download_query_max_bytes, 2 * 1024 * 1024 * 1024);
+        assert!(
+            limit.file_download_query_rate_bytes_per_sec < limit.file_download_rate_bytes_per_sec
+        );
+    }
+
+    #[test]
+    fn download_io_defaults_bound_resources_and_keep_device_failure_nonfatal() {
+        let cfg = Config::init().unwrap();
+        let limit = cfg.limit;
+        assert!(limit.file_download_pipelined_write);
+        assert!(limit.file_download_range_enabled);
+        assert_eq!(limit.file_download_write_buffer_bytes, 8 * 1024 * 1024);
+        assert_eq!(limit.file_download_range_segment_bytes, 8 * 1024 * 1024);
+        assert_eq!(limit.file_download_range_min_object_bytes, 64 * 1024 * 1024);
+        assert_eq!(limit.file_download_range_concurrency, 4);
+        assert_eq!(limit.file_download_range_segment_timeout_secs, 30);
+        assert!(limit.file_download_io_metrics_enabled);
+        assert!(limit.file_download_device_check_enabled);
+        assert!(!limit.file_download_same_device_required);
+    }
+
+    #[test]
+    fn rc3_selective_source_defaults() {
+        let cfg = Config::init().unwrap();
+        assert!(cfg.common.vix_selective_source_range_prepass);
+        assert!(!cfg.common.search_late_source_materialize);
+    }
+
+    #[test]
+    fn rc6_pruning_defaults() {
+        let cfg = Config::init().unwrap();
+        assert!(cfg.common.vix_equal_or_pruning_enabled);
+        assert!(cfg.common.vix_like_prefix_pruning_enabled);
+    }
+
+    #[test]
+    fn warmup_supervisor_defaults_are_opt_in_and_bounded() {
+        let cfg = Config::init().unwrap();
+        assert!(!cfg.limit.warmup_supervisor_enabled);
+        assert_eq!(cfg.limit.warmup_cache_hours, 0);
+        assert_eq!(cfg.limit.warmup_cache_max_files, 50_000);
+        assert_eq!(cfg.limit.warmup_cache_concurrency, 4);
+        assert_eq!(cfg.limit.warmup_ring_wait_secs, 60);
+        assert_eq!(cfg.limit.warmup_ring_settle_secs, 2);
+        assert_eq!(cfg.limit.warmup_ring_poll_secs, 5);
+        assert_eq!(cfg.limit.warmup_busy_retries, 5);
+        assert_eq!(cfg.limit.warmup_busy_backoff_ms, 250);
+        assert_eq!(cfg.limit.warmup_pass_timeout_secs, 900);
+    }
+
+    #[test]
+    fn invalid_datafusion_memory_pool_fails_config_check() {
+        let mut cfg = Config::init().unwrap();
+        cfg.memory_cache.datafusion_memory_pool = "invalid".to_string();
+        let err = check_memory_config(&mut cfg).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("ZO_MEMORY_CACHE_DATAFUSION_MEMORY_POOL")
+        );
+    }
+
+    #[test]
+    fn disk_cache_block_release_percent_validates_even_when_disabled() {
+        for enabled in [false, true] {
+            for value in [0, 51, usize::MAX] {
+                let mut cfg = Config::init().unwrap();
+                cfg.disk_cache.enabled = enabled;
+                cfg.disk_cache.block_enabled = enabled;
+                cfg.disk_cache.block_release_percent = value;
+                let error = check_disk_cache_config(&mut cfg).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("ZO_DISK_CACHE_BLOCK_RELEASE_PERCENT")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn disk_cache_block_release_env_probe() {
+        let Ok(expected) = std::env::var("OO_TEST_BLOCK_RELEASE_EXPECTED") else {
+            return;
+        };
+        let cache = DiskCache::init().expect("ZO_DISK_CACHE_BLOCK_RELEASE_PERCENT parse failed");
+        cache.validate_block_release_percent().unwrap();
+        assert_eq!(
+            cache.block_release_percent,
+            expected.parse::<usize>().unwrap()
+        );
+    }
+
+    #[test]
+    fn disk_cache_block_release_env_defaults_and_rejects_invalid_integers() {
+        for (value, expected) in [
+            (None, Some(10)),
+            (Some("1"), Some(1)),
+            (Some("5"), Some(5)),
+            (Some("10"), Some(10)),
+            (Some("50"), Some(50)),
+            (Some("0"), None),
+            (Some("51"), None),
+            (Some("-1"), None),
+            (Some("10.5"), None),
+            (Some("nope"), None),
+            (Some(""), None),
+            (Some(" 10"), None),
+            (Some("999999999999999999999999999999"), None),
+        ] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "config::tests::disk_cache_block_release_env_probe",
+                    "--nocapture",
+                ])
+                .env(
+                    "OO_TEST_BLOCK_RELEASE_EXPECTED",
+                    expected.unwrap_or(10).to_string(),
+                )
+                .env_remove("ZO_DISK_CACHE_BLOCK_RELEASE_PERCENT");
+            if let Some(value) = value {
+                child.env("ZO_DISK_CACHE_BLOCK_RELEASE_PERCENT", value);
+            }
+            let output = child.output().unwrap();
+            assert_eq!(
+                output.status.success(),
+                expected.is_some(),
+                "{value:?}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if expected.is_none() {
+                assert!(
+                    String::from_utf8_lossy(&output.stderr)
+                        .contains("ZO_DISK_CACHE_BLOCK_RELEASE_PERCENT")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn disk_cache_block_strategy_defaults_to_inheritance() {
+        let cfg = Config::init().unwrap();
+        assert!(cfg.disk_cache.block_strategy.is_empty());
+        cfg.disk_cache.validate_block_strategy().unwrap();
+        assert_eq!(
+            cfg.disk_cache.effective_block_strategy(),
+            cfg.disk_cache.cache_strategy
+        );
+    }
+
+    #[test]
+    fn disk_cache_block_strategy_validates_and_only_overrides_blocks() {
+        for inherited in ["lru", "time_lru", "fifo"] {
+            for value in ["", "lru", "time_lru", "fifo"] {
+                let cache = DiskCache {
+                    cache_strategy: inherited.to_string(),
+                    block_strategy: value.to_string(),
+                    ..Default::default()
+                };
+                cache.validate_block_strategy().unwrap();
+                assert_eq!(
+                    cache.effective_block_strategy(),
+                    if value.is_empty() { inherited } else { value }
+                );
+                assert_eq!(cache.cache_strategy, inherited);
+            }
+        }
+    }
+
+    #[test]
+    fn disk_cache_block_strategy_rejects_invalid_values_even_when_disabled() {
+        for enabled in [false, true] {
+            for value in ["invalid", "LRU", " lru", "fifo ", " "] {
+                let mut cfg = Config::init().unwrap();
+                cfg.disk_cache.enabled = enabled;
+                cfg.disk_cache.block_enabled = enabled;
+                cfg.disk_cache.block_strategy = value.to_string();
+                let err = check_disk_cache_config(&mut cfg).unwrap_err();
+                assert!(err.to_string().contains("ZO_DISK_CACHE_BLOCK_STRATEGY"));
+            }
+        }
+    }
+
+    /// The block tier's budget is carved out of the disk cache BEFORE the
+    /// whole-file sizes (skip, release) derive from it, so they follow the
+    /// budget the whole-file tier actually has; both budgets then split per
+    /// bucket. Off, the whole-file tier keeps everything.
+    #[test]
+    fn disk_cache_block_budget_is_carved_before_derived_sizes() {
+        let mib = 1024 * 1024;
+        let cache_dir = std::env::temp_dir().join("o2-config-block-budget-test");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let cache_dir = format!("{}/", cache_dir.display());
+        let base = || {
+            let mut cfg = Config::init().unwrap();
+            cfg.common.data_cache_dir = cache_dir.clone();
+            cfg.disk_cache.max_size = 1024; // MB
+            cfg.disk_cache.bucket_num = 4;
+            cfg.disk_cache.skip_size = 0;
+            cfg.disk_cache.release_size = 0;
+            cfg.disk_cache.block_enabled = true;
+            cfg.disk_cache.block_size = 65536;
+            cfg.disk_cache.block_max_size = 0;
+            cfg
+        };
+
+        let mut cfg = base();
+        check_disk_cache_config(&mut cfg).unwrap();
+        assert_eq!(cfg.disk_cache.block_max_size, 256 * mib / 4, "25 % default");
+        assert_eq!(cfg.disk_cache.max_size, 768 * mib / 4);
+        assert_eq!(
+            cfg.disk_cache.skip_size,
+            768 * mib / 2,
+            "derived from the remainder"
+        );
+        assert_eq!(cfg.disk_cache.release_size, 768 * mib / 10 / 4);
+        assert_eq!(
+            cfg.disk_cache.block_fill_queue_size,
+            256 * mib,
+            "fill queue budget in bytes, not split per bucket"
+        );
+
+        let mut cfg = base();
+        cfg.disk_cache.block_max_size = 100; // MB, explicit
+        check_disk_cache_config(&mut cfg).unwrap();
+        assert_eq!(cfg.disk_cache.block_max_size, 100 * mib / 4);
+        assert_eq!(cfg.disk_cache.max_size, 924 * mib / 4);
+
+        let mut cfg = base();
+        cfg.disk_cache.block_enabled = false;
+        cfg.disk_cache.block_max_size = 100;
+        check_disk_cache_config(&mut cfg).unwrap();
+        assert_eq!(cfg.disk_cache.block_max_size, 0, "off: no budget");
+        assert_eq!(cfg.disk_cache.max_size, 1024 * mib / 4);
+        assert_eq!(cfg.disk_cache.block_fill_queue_size, 0, "off: no queue");
+
+        let mut cfg = base();
+        cfg.disk_cache.block_size = 3 * 4096;
+        let err = check_disk_cache_config(&mut cfg).unwrap_err();
+        assert!(err.to_string().contains("ZO_DISK_CACHE_BLOCK_SIZE"));
+
+        let mut cfg = base();
+        cfg.disk_cache.block_max_size = 1024; // the whole cache
+        let err = check_disk_cache_config(&mut cfg).unwrap_err();
+        assert!(err.to_string().contains("ZO_DISK_CACHE_BLOCK_MAX_SIZE"));
+
+        let mut cfg = base();
+        cfg.disk_cache.block_fill_queue_size = 0;
+        let err = check_disk_cache_config(&mut cfg).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("ZO_DISK_CACHE_BLOCK_FILL_QUEUE_SIZE")
+        );
+    }
+    #[test]
+    fn disk_cache_segment_budget_is_carved_after_blocks_before_derived_sizes() {
+        let mib = 1024 * 1024;
+        let cache_dir = std::env::temp_dir().join("o2-config-segment-budget-test");
+        let base = || {
+            let mut cfg = Config::init().unwrap();
+            cfg.common.data_cache_dir = format!("{}/", cache_dir.display());
+            cfg.disk_cache.max_size = 1024;
+            cfg.disk_cache.bucket_num = 4;
+            cfg.disk_cache.skip_size = 0;
+            cfg.disk_cache.release_size = 0;
+            cfg.disk_cache.result_max_size = 0;
+            cfg.disk_cache.aggregation_max_size = 0;
+            cfg.disk_cache.block_enabled = true;
+            cfg.disk_cache.block_max_size = 256;
+            cfg
+        };
+        for segment_mb in [0, 128, 512] {
+            let mut cfg = base();
+            cfg.disk_cache.segment_max_size = segment_mb;
+            check_disk_cache_config(&mut cfg).unwrap();
+            let remaining = (768 - segment_mb) * mib;
+            assert_eq!(cfg.disk_cache.block_max_size, 256 * mib / 4);
+            assert_eq!(cfg.disk_cache.segment_max_size, segment_mb * mib / 4);
+            assert_eq!(cfg.disk_cache.max_size, remaining / 4);
+            assert_eq!(cfg.disk_cache.skip_size, remaining / 2);
+            assert_eq!(cfg.disk_cache.release_size, remaining / 10 / 4);
+            assert_eq!(cfg.disk_cache.result_max_size, remaining / 10 / 4);
+            assert_eq!(cfg.disk_cache.aggregation_max_size, remaining / 10 / 4);
+            assert_eq!(
+                cfg.disk_cache.segment_skip_size(),
+                if segment_mb == 0 {
+                    remaining / 2
+                } else {
+                    segment_mb * mib / 2
+                }
+            );
+        }
+        for segment_mb in [768, 769, usize::MAX] {
+            let mut cfg = base();
+            cfg.disk_cache.segment_max_size = segment_mb;
+            assert!(
+                check_disk_cache_config(&mut cfg)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("ZO_DISK_SEGMENT_CACHE_MAX_SIZE")
+            );
+        }
+        let mut cfg = base();
+        cfg.disk_cache.block_enabled = false;
+        cfg.disk_cache.segment_max_size = 512;
+        check_disk_cache_config(&mut cfg).unwrap();
+        assert_eq!(cfg.disk_cache.max_size, 512 * mib / 4);
+        assert_eq!(cfg.disk_cache.block_max_size, 0);
+        let mut cfg = base();
+        cfg.disk_cache.segment_max_size = 1;
+        cfg.disk_cache.bucket_num = mib;
+        assert!(check_disk_cache_config(&mut cfg).is_err());
+    }
+
+    #[test]
+    fn disk_cache_segment_env_probe() {
+        let Ok(expected) = std::env::var("OO_TEST_SEGMENT_SIZE_EXPECTED") else {
+            return;
+        };
+        let cache = DiskCache::init().expect("ZO_DISK_SEGMENT_CACHE_MAX_SIZE parse failed");
+        assert_eq!(cache.segment_max_size, expected.parse::<usize>().unwrap());
+    }
+
+    #[test]
+    fn disk_cache_segment_env_defaults_and_rejects_invalid_integers() {
+        for (value, expected) in [
+            (None, Some(0)),
+            (Some("0"), Some(0)),
+            (Some("65536"), Some(65536)),
+            (Some("-1"), None),
+            (Some("1.5"), None),
+            (Some("nope"), None),
+            (Some(""), None),
+            (Some("999999999999999999999999999999"), None),
+        ] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", "config::tests::disk_cache_segment_env_probe"])
+                .env(
+                    "OO_TEST_SEGMENT_SIZE_EXPECTED",
+                    expected.unwrap_or(0).to_string(),
+                )
+                .env_remove("ZO_DISK_SEGMENT_CACHE_MAX_SIZE");
+            if let Some(value) = value {
+                child.env("ZO_DISK_SEGMENT_CACHE_MAX_SIZE", value);
+            }
+            let output = child.output().unwrap();
+            assert_eq!(
+                output.status.success(),
+                expected.is_some(),
+                "{value:?}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn disk_cache_segment_keep_recent_env_probe() {
+        let Ok(expected) = std::env::var("OO_TEST_SEGMENT_RECENT_EXPECTED") else {
+            return;
+        };
+        let cache = DiskCache::init().expect("ZO_DISK_SEGMENT_CACHE_KEEP_RECENT parse failed");
+        assert_eq!(cache.segment_keep_recent, expected.parse::<bool>().unwrap());
+    }
+
+    #[test]
+    fn disk_cache_segment_keep_recent_env_defaults_and_rejects_invalid_booleans() {
+        for (value, expected) in [
+            (None, Some(false)),
+            (Some("false"), Some(false)),
+            (Some("true"), Some(true)),
+            (Some("1"), None),
+            (Some("yes"), None),
+            (Some(""), None),
+        ] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "config::tests::disk_cache_segment_keep_recent_env_probe",
+                ])
+                .env(
+                    "OO_TEST_SEGMENT_RECENT_EXPECTED",
+                    expected.unwrap_or(false).to_string(),
+                )
+                .env_remove("ZO_DISK_SEGMENT_CACHE_KEEP_RECENT");
+            if let Some(value) = value {
+                child.env("ZO_DISK_SEGMENT_CACHE_KEEP_RECENT", value);
+            }
+            let output = child.output().unwrap();
+            assert_eq!(
+                output.status.success(),
+                expected.is_some(),
+                "{value:?}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    /// Empty keeps the DataFusion default; a set directory must be absolute
+    /// and must not be the root or a data directory; the size defaults to
+    /// 100 GiB and is converted from MB to bytes.
+    #[test]
+    fn datafusion_spill_config_validates_directory_and_size() {
+        let mib = 1024 * 1024;
+        let base = |dir: &str, size: usize| {
+            let mut cfg = Config::init().unwrap();
+            check_path_config(&mut cfg).unwrap();
+            cfg.limit.datafusion_spill_dir = dir.to_string();
+            cfg.limit.datafusion_spill_max_size = size;
+            cfg
+        };
+        let mut cfg = base("", 0);
+        check_datafusion_spill_config(&mut cfg).unwrap();
+        assert_eq!(cfg.limit.datafusion_spill_dir, "");
+        assert_eq!(cfg.limit.datafusion_spill_max_size, 100 * 1024 * mib);
+
+        let mut cfg = base(" /data/df-spill/ ", 196608);
+        check_datafusion_spill_config(&mut cfg).unwrap();
+        assert_eq!(cfg.limit.datafusion_spill_dir, "/data/df-spill");
+        assert_eq!(cfg.limit.datafusion_spill_max_size, 196608 * mib);
+
+        for bad in ["relative/spill", "/", "//"] {
+            let mut cfg = base(bad, 0);
+            let err = check_datafusion_spill_config(&mut cfg).unwrap_err();
+            assert!(err.to_string().contains("absolute"), "{bad}: {err}");
+        }
+        let defaults = base("", 0);
+        for clash in [&defaults.common.data_dir, &defaults.common.data_cache_dir] {
+            let mut cfg = base(clash, 0);
+            let err = check_datafusion_spill_config(&mut cfg).unwrap_err();
+            assert!(err.to_string().contains("dedicated"), "{clash}: {err}");
+        }
+    }
+
+    /// M11 launch defaults (OWNER 2026-08-18: "cache_latest_files default
+    /// to true — we need cache latest files"): caching + merge-input
+    /// eviction ON, peer-to-peer fill explicitly HELD BACK.
+    #[test]
+    fn logs_index_coverage_defaults_are_opt_in() {
+        let cfg = Config::init().unwrap();
+        assert!(!cfg.common.vix_logs_l0_index_enabled);
+        assert_eq!(cfg.common.vix_logs_index_coverage_minutes, 0);
+        assert_eq!(cfg.common.vix_logs_index_coverage_probes_per_minute, 12);
+    }
+
+    #[test]
+    fn cache_latest_files_defaults_m11() {
+        let cfg = Config::init().unwrap();
+        assert!(cfg.cache_latest_files.enabled, "M11: caching defaults ON");
+        assert!(
+            cfg.cache_latest_files.cache_parquet,
+            "M11: data-file sub-flag ON (.vix data + .vxi sidecar)"
+        );
+        assert!(
+            cfg.cache_latest_files.delete_merge_files,
+            "M11: merge inputs evicted when replaced"
+        );
+        assert!(
+            !cfg.cache_latest_files.download_from_node,
+            "owner holds peer-to-peer fill back — must stay OFF"
+        );
+    }
+
+    /// M12 item 5 / M17: the per-pod L0 build concurrency is env-tunable
+    /// (`ZO_SEGMENT_BUILD_CONCURRENCY`) — default 16 since M17 (it became
+    /// the SECONDARY count cap under the byte-budget admission), floor 1
+    /// (a zero would stall the small-build stream). One test covers
+    /// default + override + floor sequentially: env vars are
+    /// process-global, so splitting these into parallel tests would race.
+    #[test]
+    fn segment_build_concurrency_default_and_override_m12() {
+        let key = "ZO_SEGMENT_BUILD_CONCURRENCY";
+        // default: 16 (M17 — the byte budget binds, the count cap is wide)
+        unsafe { std::env::remove_var(key) };
+        let cfg = Config::init().unwrap();
+        assert_eq!(cfg.common.segment_build_concurrency, 16);
+
+        // override wins
+        unsafe { std::env::set_var(key, "8") };
+        let cfg = Config::init().unwrap();
+        assert_eq!(cfg.common.segment_build_concurrency, 8);
+
+        // floor: 0 clamps to 1 (mirrors check_common_config)
+        unsafe { std::env::set_var(key, "0") };
+        let mut cfg = Config::init().unwrap();
+        check_common_config(&mut cfg).unwrap();
+        assert_eq!(cfg.common.segment_build_concurrency, 1);
+
+        unsafe { std::env::remove_var(key) };
+    }
+
+    /// L0 uploads are independently bounded by file count and admitted
+    /// payload MiB. Defaults, overrides and zero floors are covered in one
+    /// process-global environment test.
+    #[test]
+    fn segment_build_upload_limits_default_override_and_floor() {
+        let concurrency_key = "ZO_SEGMENT_BUILD_UPLOAD_CONCURRENCY";
+        let bytes_key = "ZO_SEGMENT_BUILD_UPLOAD_MAX_INFLIGHT_MB";
+        unsafe {
+            std::env::remove_var(concurrency_key);
+            std::env::remove_var(bytes_key);
+        }
+        let cfg = Config::init().unwrap();
+        assert_eq!(cfg.common.segment_build_upload_concurrency, 8);
+        assert_eq!(cfg.common.segment_build_upload_max_inflight_mb, 256);
+
+        unsafe {
+            std::env::set_var(concurrency_key, "3");
+            std::env::set_var(bytes_key, "96");
+        }
+        let cfg = Config::init().unwrap();
+        assert_eq!(cfg.common.segment_build_upload_concurrency, 3);
+        assert_eq!(cfg.common.segment_build_upload_max_inflight_mb, 96);
+
+        unsafe {
+            std::env::set_var(concurrency_key, "0");
+            std::env::set_var(bytes_key, "0");
+        }
+        let mut cfg = Config::init().unwrap();
+        check_common_config(&mut cfg).unwrap();
+        assert_eq!(cfg.common.segment_build_upload_concurrency, 1);
+        assert_eq!(cfg.common.segment_build_upload_max_inflight_mb, 1);
+
+        unsafe {
+            std::env::remove_var(concurrency_key);
+            std::env::remove_var(bytes_key);
+        }
+    }
+
+    /// M17 item 3: the byte-budget knob — default 0 = auto (40% of
+    /// detected memory, resolved at the consumer), override in MB wins.
+    #[test]
+    fn segment_build_memory_budget_env_m17() {
+        let key = "ZO_SEGMENT_BUILD_MEMORY_BUDGET_MB";
+        unsafe { std::env::remove_var(key) };
+        let cfg = Config::init().unwrap();
+        assert_eq!(cfg.common.segment_build_memory_budget_mb, 0, "0 = auto");
+
+        unsafe { std::env::set_var(key, "6144") };
+        let cfg = Config::init().unwrap();
+        assert_eq!(cfg.common.segment_build_memory_budget_mb, 6144);
+
+        unsafe { std::env::remove_var(key) };
+    }
+
+    /// Direct L0 chunk sizing is 128 MiB by default, accepts an environment
+    /// override, floors zero, and converts without overflow.
+    #[test]
+    fn segment_build_chunk_default_override_and_safe_bytes() {
+        let key = "ZO_SEGMENT_BUILD_CHUNK_MB";
+        unsafe { std::env::remove_var(key) };
+        let cfg = Config::init().unwrap();
+        assert_eq!(cfg.common.segment_build_chunk_mb, 128);
+        assert_eq!(cfg.common.segment_build_chunk_bytes(), 128 * 1024 * 1024);
+
+        unsafe { std::env::set_var(key, "512") };
+        let cfg = Config::init().unwrap();
+        assert_eq!(cfg.common.segment_build_chunk_mb, 512);
+        assert_eq!(cfg.common.segment_build_chunk_bytes(), 512 * 1024 * 1024);
+
+        unsafe { std::env::set_var(key, "0") };
+        let mut cfg = Config::init().unwrap();
+        check_common_config(&mut cfg).unwrap();
+        assert_eq!(cfg.common.segment_build_chunk_mb, 1);
+        assert_eq!(cfg.common.segment_build_chunk_bytes(), 1024 * 1024);
+
+        cfg.common.segment_build_chunk_mb = usize::MAX;
+        assert_eq!(cfg.common.segment_build_chunk_bytes(), usize::MAX);
+        unsafe { std::env::remove_var(key) };
+    }
+
+    /// M13 (1c): fetch+decode concurrency env — default 2 (the pre-M13
+    /// hardcoded constant, byte-for-byte behavior), override wins, floor 1
+    /// clamped at load. One test because env is process-global.
+    #[test]
+    fn segment_fetch_decode_concurrency_default_override_floor_m13() {
+        let key = "ZO_SEGMENT_FETCH_DECODE_CONCURRENCY";
+        unsafe { std::env::remove_var(key) };
+        let cfg = Config::init().unwrap();
+        assert_eq!(cfg.common.segment_fetch_decode_concurrency, 2);
+
+        unsafe { std::env::set_var(key, "8") };
+        let cfg = Config::init().unwrap();
+        assert_eq!(cfg.common.segment_fetch_decode_concurrency, 8);
+
+        unsafe { std::env::set_var(key, "0") };
+        let mut cfg = Config::init().unwrap();
+        check_common_config(&mut cfg).unwrap();
+        assert_eq!(
+            cfg.common.segment_fetch_decode_concurrency, 1,
+            "zero would stall fetch+decode; the floor clamps to 1"
+        );
+
+        unsafe { std::env::remove_var(key) };
+    }
+
+    /// M13 aging lane envs: safe defaults (6h / every 4th pass), override,
+    /// and the [0,1] ratio clamp — one test because env is process-global.
+    #[test]
+    fn segment_build_age_lane_defaults_and_clamp_m13() {
+        let secs_key = "ZO_SEGMENT_BUILD_AGE_LANE_SECS";
+        let ratio_key = "ZO_SEGMENT_BUILD_AGE_LANE_RATIO";
+        unsafe { std::env::remove_var(secs_key) };
+        unsafe { std::env::remove_var(ratio_key) };
+        let cfg = Config::init().unwrap();
+        assert_eq!(cfg.common.segment_build_age_lane_secs, 21600);
+        assert!((cfg.common.segment_build_age_lane_ratio - 0.25).abs() < f64::EPSILON);
+
+        // overrides win
+        unsafe { std::env::set_var(secs_key, "3600") };
+        unsafe { std::env::set_var(ratio_key, "0.5") };
+        let cfg = Config::init().unwrap();
+        assert_eq!(cfg.common.segment_build_age_lane_secs, 3600);
+        assert!((cfg.common.segment_build_age_lane_ratio - 0.5).abs() < f64::EPSILON);
+
+        // ratio clamps into [0, 1] (mirrors check_common_config)
+        unsafe { std::env::set_var(ratio_key, "3.0") };
+        let mut cfg = Config::init().unwrap();
+        check_common_config(&mut cfg).unwrap();
+        assert!((cfg.common.segment_build_age_lane_ratio - 1.0).abs() < f64::EPSILON);
+        unsafe { std::env::set_var(ratio_key, "-0.5") };
+        let mut cfg = Config::init().unwrap();
+        check_common_config(&mut cfg).unwrap();
+        assert_eq!(cfg.common.segment_build_age_lane_ratio, 0.0);
+
+        unsafe { std::env::remove_var(secs_key) };
+        unsafe { std::env::remove_var(ratio_key) };
+    }
 
     #[test]
     fn test_config_static_uses_std_lazylock_api() {
@@ -3822,6 +6989,17 @@ mod tests {
         assert_eq!(cfg.memory_cache.max_size, 1024 * 1024 * 1024);
         assert_eq!(cfg.memory_cache.release_size, 1024 * 1024 * 1024);
 
+        let mut compactor_cfg = Config::init().unwrap();
+        compactor_cfg.common.node_role = cluster::Role::Compactor.to_string();
+        compactor_cfg.memory_cache.datafusion_max_size = 0;
+        compactor_cfg.memory_cache.bucket_num = 1;
+        compactor_cfg.limit.file_merge_thread_num = 2;
+        check_memory_config(&mut compactor_cfg).unwrap();
+        assert_eq!(
+            compactor_cfg.memory_cache.datafusion_max_size,
+            compactor_cfg.limit.mem_total / 3
+        );
+
         cfg.limit.file_push_interval = 0;
         cfg.limit.req_cols_per_record_limit = 0;
         cfg.compact.interval = 0;
@@ -3829,11 +7007,13 @@ mod tests {
         let ret = check_common_config(&mut cfg);
         assert!(ret.is_ok());
         assert_eq!(cfg.compact.data_retention_days, 10);
-        assert_eq!(cfg.limit.req_cols_per_record_limit, 1000);
+        assert_eq!(cfg.limit.req_cols_per_record_limit, 65536);
 
+        // M19: short engine retention is valid (1-day is the v2 ops plan)
         cfg.compact.data_retention_days = 2;
         let ret = check_compact_config(&mut cfg);
-        assert!(ret.is_err());
+        assert!(ret.is_ok());
+        assert_eq!(cfg.compact.data_retention_days, 2);
 
         cfg.common.data_dir = "".to_string();
         let ret = check_path_config(&mut cfg);
@@ -3915,6 +7095,7 @@ mod tests {
     fn test_file_format_display() {
         assert_eq!(FileFormat::Parquet.to_string(), "parquet");
         assert_eq!(FileFormat::Vortex.to_string(), "vortex");
+        assert_eq!(FileFormat::Vix.to_string(), "vix");
     }
 
     #[test]
@@ -3929,6 +7110,7 @@ mod tests {
         );
         assert_eq!("vortex".parse::<FileFormat>().unwrap(), FileFormat::Vortex);
         assert_eq!("VORTEX".parse::<FileFormat>().unwrap(), FileFormat::Vortex);
+        assert_eq!("vix".parse::<FileFormat>().unwrap(), FileFormat::Vix);
         assert!("unknown".parse::<FileFormat>().is_err());
     }
 
@@ -3936,6 +7118,22 @@ mod tests {
     fn test_file_format_extension() {
         assert_eq!(FileFormat::Parquet.extension(), ".parquet");
         assert_eq!(FileFormat::Vortex.extension(), ".vortex");
+        assert_eq!(FileFormat::Vix.extension(), ".vix");
+    }
+
+    #[test]
+    fn test_vix_sidecar_key_is_generation_stable() {
+        let data = "files/default/traces/default/2026/09/03/09/file.vix";
+        assert_eq!(
+            vix_sidecar_key(data, 0).as_deref(),
+            Some("files/default/traces/default/2026/09/03/09/file.vxi")
+        );
+        assert_eq!(
+            vix_sidecar_key(data, 42).as_deref(),
+            Some("files/default/traces/default/2026/09/03/09/file.42.vxi")
+        );
+        assert_eq!(vix_sidecar_key(data, -1), None);
+        assert_eq!(vix_sidecar_key("file.parquet", 42), None);
     }
 
     #[test]
@@ -3966,6 +7164,12 @@ mod tests {
         );
         assert_eq!(FileFormat::from_extension("data.json"), None);
         assert_eq!(FileFormat::from_extension(""), None);
+        // core files dispatch as their own format — they must never fall
+        // into a parquet default
+        assert_eq!(
+            FileFormat::from_extension("files/default/logs/s1/2026/07/21/00/1.vix"),
+            Some(FileFormat::Vix)
+        );
         // full path
         assert_eq!(
             FileFormat::from_extension("/some/path/file.parquet"),
@@ -3974,25 +7178,28 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(feature = "enterprise"))]
-    fn test_non_enterprise_file_format_forces_parquet() {
-        let mut cfg = Config::default();
-        cfg.common.file_format = FileFormat::Vortex;
-
-        check_file_format_config(&mut cfg);
-
-        assert_eq!(cfg.common.file_format, FileFormat::Parquet);
-    }
-
-    #[test]
-    #[cfg(feature = "enterprise")]
-    fn test_enterprise_file_format_preserves_configured_value() {
+    fn test_file_format_preserves_configured_value() {
+        // Vortex data files are supported in all builds; the configured
+        // format is never normalized away.
         let mut cfg = Config::default();
         cfg.common.file_format = FileFormat::Vortex;
 
         check_file_format_config(&mut cfg);
 
         assert_eq!(cfg.common.file_format, FileFormat::Vortex);
+    }
+
+    #[test]
+    fn test_file_format_vix_is_not_a_valid_configured_format() {
+        // `vix` parses (needed for internal plumbing) but is normalized away
+        // as a ZO_FILE_FORMAT value: logs/traces are always core files, not
+        // selected by the flat-data-format switch.
+        let mut cfg = Config::default();
+        cfg.common.file_format = FileFormat::Vix;
+
+        check_file_format_config(&mut cfg);
+
+        assert_eq!(cfg.common.file_format, FileFormat::Parquet);
     }
 
     #[test]
@@ -4170,16 +7377,267 @@ mod tests {
     }
 
     #[test]
+    fn test_check_nats_config_nkey_seed_trim_and_validate() {
+        let mut cfg = Config::default();
+        cfg.nats.nkey_seed =
+            "  SUANQDPB2RUOE4ETUA26CNX7FUKE5ZZKFCQIIW63OX225F2CO7UEXTM7ZY\n".to_string();
+        check_nats_config(&mut cfg).unwrap();
+        assert_eq!(
+            cfg.nats.nkey_seed,
+            "SUANQDPB2RUOE4ETUA26CNX7FUKE5ZZKFCQIIW63OX225F2CO7UEXTM7ZY"
+        );
+
+        let mut bad_cfg = Config::default();
+        bad_cfg.nats.nkey_seed =
+            "UDUMMYPUBLICKEYNOTASEED000000000000000000000000000000000".to_string();
+        let err = check_nats_config(&mut bad_cfg).unwrap_err();
+        assert!(
+            err.to_string().contains("ZO_NATS_NKEY_SEED"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_nats_config_redacts_secrets_in_debug_and_serialize() {
+        let mut nats = Nats::default();
+        nats.user = "obs".to_string();
+        nats.password = "super-secret-password".to_string();
+        nats.nkey_seed = "SUANQDPB2RUOE4ETUA26CNX7FUKE5ZZKFCQIIW63OX225F2CO7UEXTM7ZY".to_string();
+
+        let debug = format!("{nats:?}");
+        assert!(!debug.contains("super-secret-password"), "{debug}");
+        assert!(!debug.contains("SUANQDPB2RUOE4ETUA26"), "{debug}");
+        assert!(debug.contains("password: \"<redacted>\""), "{debug}");
+        assert!(debug.contains("nkey_seed: \"<redacted>\""), "{debug}");
+
+        let json = serde_json::to_string(&nats).unwrap();
+        assert!(!json.contains("super-secret-password"), "{json}");
+        assert!(!json.contains("SUANQDPB2RUOE4ETUA26"), "{json}");
+    }
+
+    #[test]
+    fn vix_byte_budgets_respect_small_memory_and_exact_overrides() {
+        let mut cfg = Config::default();
+        normalize_vix_byte_budgets(&mut cfg, 4 << 20);
+        assert_eq!(cfg.common.vix_fetch_max_bytes, 4 << 20);
+        assert_eq!(cfg.common.vix_eval_max_bytes, 4 << 20);
+        assert_eq!(cfg.common.cache_latest_files_download_max_bytes, 4 << 20);
+        cfg.common.vix_fetch_max_bytes = 12345;
+        cfg.common.vix_eval_max_bytes = 23456;
+        cfg.common.cache_latest_files_download_max_bytes = 34567;
+        normalize_vix_byte_budgets(&mut cfg, 1 << 30);
+        assert_eq!(cfg.common.vix_fetch_max_bytes, 12345);
+        assert_eq!(cfg.common.vix_eval_max_bytes, 23456);
+        assert_eq!(cfg.common.cache_latest_files_download_max_bytes, 34567);
+    }
+
+    /// `ZO_VIX_FILE_BLOOM_CACHE_MAX_SIZE` is megabytes, on by default, and 0
+    /// stays 0: no per-file bloom section is kept in memory.
+    #[test]
+    fn file_bloom_cache_size_is_megabytes_and_zero_stays_off() {
+        const MIB: usize = 1024 * 1024;
+        assert_eq!(
+            Config::init().unwrap().limit.vix_file_bloom_cache_max_size,
+            256
+        );
+        // what startup resolves the setting to, in bytes
+        let resolved = |megabytes: Option<usize>| {
+            let mut cfg = Config::init().unwrap();
+            cfg.limit.cpu_num = 8;
+            if let Some(megabytes) = megabytes {
+                cfg.limit.vix_file_bloom_cache_max_size = megabytes;
+            }
+            check_memory_config_with(&mut cfg, 16 * 1024 * MIB).unwrap();
+            cfg.limit.vix_file_bloom_cache_max_size
+        };
+        assert_eq!(resolved(None), 256 * MIB);
+        assert_eq!(resolved(Some(0)), 0);
+        assert_eq!(resolved(Some(1024)), 1024 * MIB);
+    }
+
+    /// An overcommitted querier configuration (16 GiB container) resolved by the
+    /// same checks startup runs: the ceilings sum to 19.96 GiB.
+    #[test]
+    fn overcommitted_querier_ceilings_exceed_the_memory_limit_and_warn() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let mut cfg = Config::default();
+        cfg.common.node_role = "querier".to_string();
+        cfg.limit.cpu_num = 8;
+        // explicit per-component overrides that sum past the container limit
+        cfg.memory_cache.enabled = false;
+        cfg.memory_cache.max_size = 1024;
+        cfg.memory_cache.datafusion_max_size = 8192;
+        cfg.memory_cache.datafusion_memory_pool = "fair".to_string();
+        cfg.memory_cache.datafusion_shared_query_pool = true;
+        cfg.common.vix_eval_max_bytes = 3 * GIB as usize;
+        cfg.limit.vix_reader_cache_max_size = 4096;
+        cfg.common.inverted_index_result_cache_enabled = true;
+        cfg.limit.inverted_index_result_cache_max_size = 256;
+        cfg.limit.segment_scan_max_bytes = 256 * MIB as usize;
+        // default value
+        cfg.limit.vix_file_bloom_cache_max_size =
+            Config::init().unwrap().limit.vix_file_bloom_cache_max_size;
+        // left at zero: resolved from the memory limit
+        assert_eq!(cfg.common.vix_fetch_max_bytes, 0);
+        assert_eq!(cfg.common.cache_latest_files_download_max_bytes, 0);
+        assert_eq!(cfg.limit.bloom_footer_cache_max_size, 0);
+        assert_eq!(cfg.limit.segment_scan_pool_bytes, 0);
+        assert_eq!(cfg.limit.datafusion_file_stat_cache_max_size, 0);
+        check_memory_config_with(&mut cfg, 16 * GIB as usize).unwrap();
+        check_inverted_index_config(&mut cfg).unwrap();
+
+        // ledger mode observe without a configured target: 75% of the limit
+        let ledger = QueryMemoryLedgerConfig::from_lookup(|name| {
+            Ok((name == "ZO_QUERY_MEMORY_LEDGER_MODE").then(|| "observe".to_string()))
+        })
+        .unwrap();
+        let target = ledger.target(Some(16 * GIB)).0;
+        assert_eq!(target, Some(12 * GIB));
+
+        let summary = crate::memory_budget::CeilingSummary::from_config(&cfg, target);
+        let ceilings: Vec<(&str, u64)> = summary
+            .ceilings
+            .iter()
+            .map(|ceiling| (ceiling.name, ceiling.bytes))
+            .collect();
+        assert_eq!(
+            ceilings,
+            [
+                ("datafusion_pool", 8192 * MIB),
+                ("vix_eval", 3072 * MIB),
+                ("vix_fetch_gates", 512 * MIB),
+                ("vix_reader_cache", 4096 * MIB),
+                ("index_result_cache", 256 * MIB),
+                ("file_stat_cache", 819 * MIB),
+                ("bloom_footer_cache", 163 * MIB),
+                ("file_bloom_cache", 256 * MIB),
+                ("segment_scan_pool", 2048 * MIB),
+                ("background_download", 1024 * MIB),
+                ("memory_cache", 0),
+            ]
+        );
+        assert_eq!(summary.total, 20438 * MIB);
+        assert_eq!(summary.memory_limit, 16 * GIB);
+        assert_eq!(summary.overcommit(), Some(20438 * MIB - 12 * GIB));
+        let info = summary.info_line();
+        let warning = summary
+            .warning_line()
+            .expect("19.96 GiB of ceilings must warn at a 12 GiB target");
+        println!("INFO {info}\nWARN {warning}");
+        assert!(
+            info.starts_with(
+                "Memory budget ceilings: total=19.96 GB (21430796288 bytes) \
+                 memory_limit=16.00 GB memory_ledger_target=12.00 GB; datafusion_pool=8.00 GB, "
+            ),
+            "{info}"
+        );
+        assert!(
+            warning.contains(
+                "total=19.96 GB exceeds memory_ledger_target=12.00 GB by 7.96 GB \
+                 (memory_limit=16.00 GB)"
+            ),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("vix_eval=3.00 GB (ZO_VIX_EVAL_MAX_BYTES)"),
+            "{warning}"
+        );
+        // the disabled memory cache bounds nothing and is not listed
+        assert!(!warning.contains("memory_cache="), "{warning}");
+
+        // ledger off: the sum is still past the 16 GiB limit itself
+        let off = crate::memory_budget::CeilingSummary::from_config(&cfg, None);
+        assert_eq!(off.overcommit(), Some(20438 * MIB - 16 * GIB));
+        let warning = off.warning_line().unwrap();
+        println!("WARN (ledger off) {warning}");
+        assert!(
+            warning.contains("total=19.96 GB exceeds memory_limit=16.00 GB by 3.96 GB; "),
+            "{warning}"
+        );
+    }
+
+    #[test]
+    fn test_check_limit_config_vix_search_concurrency() {
+        // default (0) resolves to 4x cpu cores, capped at 64
+        let mut cfg = Config::default();
+        cfg.limit.vix_search_concurrency = 0;
+        check_limit_config(&mut cfg).unwrap();
+        assert_eq!(
+            cfg.limit.vix_search_concurrency,
+            (cfg.limit.cpu_num * 4).min(64)
+        );
+        // explicit values are respected (floored at 1)
+        let mut cfg = Config::default();
+        cfg.limit.vix_search_concurrency = 7;
+        check_limit_config(&mut cfg).unwrap();
+        assert_eq!(cfg.limit.vix_search_concurrency, 7);
+    }
+
+    #[test]
+    fn test_check_limit_config_file_move_role_scaling() {
+        // dedicated ingester (cluster mode): full core count (no co-located
+        // heavy roles to share cores with)
+        let mut cfg = Config::default();
+        cfg.common.local_mode = false;
+        cfg.common.node_role = "ingester".to_string();
+        cfg.limit.file_move_thread_num = 0;
+        check_limit_config(&mut cfg).unwrap();
+        assert_eq!(cfg.limit.file_move_thread_num, cfg.limit.cpu_num);
+
+        // combined ingester+querier+compactor: divided by 3 so the move,
+        // query and merge pools sum to ~cores instead of stacking
+        let mut cfg = Config::default();
+        cfg.common.local_mode = false;
+        cfg.common.node_role = "ingester,querier,compactor".to_string();
+        cfg.limit.file_move_thread_num = 0;
+        check_limit_config(&mut cfg).unwrap();
+        assert_eq!(
+            cfg.limit.file_move_thread_num,
+            std::cmp::max(1, cfg.limit.cpu_num / 3)
+        );
+
+        // Role::All in cluster mode counts as all three heavy roles
+        let mut cfg = Config::default();
+        cfg.common.local_mode = false;
+        cfg.common.node_role = "all".to_string();
+        cfg.limit.file_move_thread_num = 0;
+        check_limit_config(&mut cfg).unwrap();
+        assert_eq!(
+            cfg.limit.file_move_thread_num,
+            std::cmp::max(1, cfg.limit.cpu_num / 3)
+        );
+
+        // LOCAL_MODE: full core count — single-node behavior unchanged
+        let mut cfg = Config::default();
+        cfg.common.local_mode = true;
+        cfg.common.node_role = "all".to_string();
+        cfg.limit.file_move_thread_num = 0;
+        check_limit_config(&mut cfg).unwrap();
+        assert_eq!(cfg.limit.file_move_thread_num, cfg.limit.cpu_num);
+
+        // explicit value always respected
+        let mut cfg = Config::default();
+        cfg.common.local_mode = false;
+        cfg.common.node_role = "ingester,querier,compactor".to_string();
+        cfg.limit.file_move_thread_num = 5;
+        check_limit_config(&mut cfg).unwrap();
+        assert_eq!(cfg.limit.file_move_thread_num, 5);
+    }
+
+    #[test]
     fn test_check_inverted_index_config_defaults() {
         let mut cfg = Config::default();
         cfg.limit.inverted_index_result_cache_max_entries = 0;
         cfg.limit.inverted_index_result_cache_max_entry_size = 0;
+        cfg.limit.inverted_index_result_cache_max_size = 0;
         cfg.limit.inverted_index_skip_threshold = 0;
         cfg.limit.inverted_index_min_token_length = 0;
         cfg.limit.inverted_index_max_token_length = 0;
         check_inverted_index_config(&mut cfg).unwrap();
-        assert_eq!(cfg.limit.inverted_index_result_cache_max_entries, 10000);
-        assert_eq!(cfg.limit.inverted_index_result_cache_max_entry_size, 20480);
+        assert_eq!(cfg.limit.inverted_index_result_cache_max_entries, 100000);
+        assert_eq!(cfg.limit.inverted_index_result_cache_max_entry_size, 524288);
+        assert_eq!(cfg.limit.inverted_index_result_cache_max_size, 256);
         assert_eq!(cfg.limit.inverted_index_skip_threshold, 35);
         assert_eq!(cfg.limit.inverted_index_min_token_length, 2);
         assert_eq!(cfg.limit.inverted_index_max_token_length, 64);
@@ -4280,12 +7738,16 @@ mod tests {
     }
 
     #[test]
-    fn test_check_compact_config_retention_too_short() {
+    fn test_check_compact_config_short_retention_allowed() {
+        // M19: engine-owned retention runs at 1 day in the v2 era (S3
+        // lifecycle at 2 days is only the backstop) — short values are valid
         let mut cfg = Config::default();
         cfg.compact.data_retention_days = 1;
-        assert!(check_compact_config(&mut cfg).is_err());
+        assert!(check_compact_config(&mut cfg).is_ok());
+        assert_eq!(cfg.compact.data_retention_days, 1);
         cfg.compact.data_retention_days = 2;
-        assert!(check_compact_config(&mut cfg).is_err());
+        assert!(check_compact_config(&mut cfg).is_ok());
+        assert_eq!(cfg.compact.data_retention_days, 2);
     }
 
     #[test]
@@ -4328,6 +7790,37 @@ mod tests {
             cfg.limit.ingest_allowed_in_future_micro,
             2 * 3600 * 1_000_000
         );
+    }
+
+    /// M20b pin: the ingest window defaults must stay at 5h back / 24h ahead
+    /// — the traces span clamp (core::traces::SpanTsClamp) and every logs
+    /// ingest path share these limits — and the ZO_INGEST_ALLOWED_UPTO env
+    /// override must propagate into the derived micros the clamps consume.
+    /// One test covers default + override sequentially: env vars are
+    /// process-global, so splitting these into parallel tests would race
+    /// (the M12 segment_build_concurrency pin set the pattern).
+    #[test]
+    fn test_ingest_allowed_upto_default_and_override_m20b() {
+        // default: 5h back / 24h ahead
+        unsafe { std::env::remove_var("ZO_INGEST_ALLOWED_UPTO") };
+        unsafe { std::env::remove_var("ZO_INGEST_ALLOWED_IN_FUTURE") };
+        let mut cfg = Config::init().unwrap();
+        check_limit_config(&mut cfg).unwrap();
+        assert_eq!(cfg.limit.ingest_allowed_upto, 5);
+        assert_eq!(cfg.limit.ingest_allowed_upto_micro, 5 * 3600 * 1_000_000);
+        assert_eq!(cfg.limit.ingest_allowed_in_future, 24);
+        assert_eq!(
+            cfg.limit.ingest_allowed_in_future_micro,
+            24 * 3600 * 1_000_000
+        );
+
+        // override wins and propagates into the derived micros
+        unsafe { std::env::set_var("ZO_INGEST_ALLOWED_UPTO", "7") };
+        let mut cfg = Config::init().unwrap();
+        unsafe { std::env::remove_var("ZO_INGEST_ALLOWED_UPTO") };
+        check_limit_config(&mut cfg).unwrap();
+        assert_eq!(cfg.limit.ingest_allowed_upto, 7);
+        assert_eq!(cfg.limit.ingest_allowed_upto_micro, 7 * 3600 * 1_000_000);
     }
 
     #[test]
@@ -4388,6 +7881,54 @@ mod tests {
         cfg.common.feature_bloom_filter_extra_fields = "trace_id".to_string();
         check_common_config(&mut cfg).unwrap();
         assert_eq!(cfg.common.feature_bloom_filter_extra_fields, "trace_id");
+    }
+
+    #[test]
+    fn test_check_common_config_segment_knobs() {
+        // defaults must pass
+        let mut cfg = Config::init().unwrap();
+        check_common_config(&mut cfg).unwrap();
+
+        // each knob's floor is enforced with the env var named in the error
+        for (set, env) in [
+            (
+                (|c: &mut Config| c.common.segment_flush_interval_ms = 49) as fn(&mut Config),
+                "ZO_SEGMENT_FLUSH_INTERVAL_MS",
+            ),
+            (
+                |c: &mut Config| c.common.segment_flush_size_mb = 0,
+                "ZO_SEGMENT_FLUSH_SIZE_MB",
+            ),
+            (
+                |c: &mut Config| c.common.segment_buffer_max_mb = 63,
+                "ZO_SEGMENT_BUFFER_MAX_MB",
+            ),
+            (
+                |c: &mut Config| c.common.segment_build_batch = 0,
+                "ZO_SEGMENT_BUILD_BATCH",
+            ),
+            (
+                |c: &mut Config| c.common.segment_build_lease_secs = 29,
+                "ZO_SEGMENT_BUILD_LEASE_SECS",
+            ),
+            (
+                |c: &mut Config| c.common.segment_retain_secs = 59,
+                "ZO_SEGMENT_RETAIN_SECS",
+            ),
+        ] {
+            let mut cfg = Config::init().unwrap();
+            set(&mut cfg);
+            let err = check_common_config(&mut cfg).unwrap_err().to_string();
+            assert!(err.contains(env), "expected {env} in error: {err}");
+        }
+
+        // the buffer cap floor scales with the flush size
+        let mut cfg = Config::init().unwrap();
+        cfg.common.segment_flush_size_mb = 32;
+        cfg.common.segment_buffer_max_mb = 64;
+        check_common_config(&mut cfg).unwrap();
+        cfg.common.segment_buffer_max_mb = 63;
+        assert!(check_common_config(&mut cfg).is_err());
     }
 
     #[test]
@@ -4500,5 +8041,342 @@ mod tests {
         let p = std::path::Path::new(r"C:\data\openobserve");
         let result = deverbatim(p);
         assert_eq!(result, r"C:\data\openobserve");
+    }
+
+    #[test]
+    fn vix_bloom_composite_broad_scope_is_all() {
+        let scope = VixBloomCompositeScope::new(true, "trace_id", "trace_id");
+
+        assert_eq!(scope, VixBloomCompositeScope::All);
+        assert!(scope.enabled());
+        assert!(scope.allows("any_field"));
+    }
+
+    #[test]
+    fn vix_bloom_composite_selective_scope_trims_and_deduplicates() {
+        let scope =
+            VixBloomCompositeScope::new(false, " trace_id,span_id,trace_id, , span_id ", "");
+        let VixBloomCompositeScope::Only(fields) = &scope else {
+            panic!("selective configuration must produce an Only scope");
+        };
+
+        assert_eq!(fields.len(), 2);
+        assert!(fields.contains("trace_id"));
+        assert!(fields.contains("span_id"));
+        assert!(scope.enabled());
+        assert!(scope.allows("trace_id"));
+        assert!(!scope.allows("service_name"));
+    }
+
+    #[test]
+    fn vix_bloom_composite_never_fields_are_subtracted() {
+        let scope =
+            VixBloomCompositeScope::new(false, " trace_id, span_id, service_name ", "span_id");
+        let VixBloomCompositeScope::Only(fields) = &scope else {
+            panic!("selective configuration must produce an Only scope");
+        };
+
+        assert_eq!(fields.len(), 2);
+        assert!(fields.contains("trace_id"));
+        assert!(fields.contains("service_name"));
+        assert!(!scope.allows("span_id"));
+    }
+
+    #[test]
+    fn vix_bloom_composite_empty_scope_is_disabled() {
+        let scope = VixBloomCompositeScope::new(false, " trace_id, trace_id ", " trace_id ");
+
+        assert_eq!(scope, VixBloomCompositeScope::Only(HashSet::new()));
+        assert!(!scope.enabled());
+        assert!(!scope.allows("trace_id"));
+    }
+
+    #[test]
+    fn vix_bloom_composite_scope_uses_the_supplied_snapshot() {
+        let mut selective = Config::default();
+        selective.common.vix_bloom_composite = false;
+        selective.common.vix_bloom_only_fields = "trace_id".to_string();
+
+        let mut broad = Config::default();
+        broad.common.vix_bloom_composite = true;
+        broad.common.vix_bloom_only_fields = "span_id".to_string();
+
+        assert_eq!(
+            vix_bloom_composite_scope(&selective),
+            VixBloomCompositeScope::Only(HashSet::from(["trace_id".to_string()]))
+        );
+        assert_eq!(
+            vix_bloom_composite_scope(&broad),
+            VixBloomCompositeScope::All
+        );
+    }
+    #[test]
+    fn rc4_exact_aggregation_defaults_keep_group_budget_conservative() {
+        let cfg = Config::init().unwrap();
+        assert_eq!(cfg.limit.inverted_index_topn_max_group_num, 1000);
+        assert!(cfg.limit.vix_group_read_memo_enabled);
+        assert!(cfg.limit.vix_topn_null_group_enabled);
+        assert!(cfg.limit.vix_agg_selected_dictionary_budget_enabled);
+        assert!(cfg.limit.vix_agg_early_cardinality_check_enabled);
+        assert_eq!(cfg.limit.vix_agg_reject_cache_entries, 4096);
+        assert!(cfg.limit.vix_agg_staged_probe_enabled);
+    }
+
+    #[test]
+    fn group_read_memo_env_probe() {
+        let Ok(expected) = std::env::var("OO_TEST_GROUP_READ_MEMO_EXPECTED") else {
+            return;
+        };
+        let limit = Limit::init().expect("ZO_VIX_GROUP_READ_MEMO_ENABLED parse failed");
+        assert_eq!(
+            limit.vix_group_read_memo_enabled,
+            expected.parse::<bool>().unwrap()
+        );
+    }
+
+    #[test]
+    fn group_read_memo_env_defaults_on_and_rejects_invalid_values() {
+        for (value, expected) in [
+            (None, Some(true)),
+            (Some("true"), Some(true)),
+            (Some("false"), Some(false)),
+            (Some("1"), None),
+            (Some("yes"), None),
+            (Some("TRUE"), None),
+            (Some(""), None),
+        ] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", "config::tests::group_read_memo_env_probe"])
+                .env(
+                    "OO_TEST_GROUP_READ_MEMO_EXPECTED",
+                    expected.unwrap_or(false).to_string(),
+                )
+                .env_remove("ZO_VIX_GROUP_READ_MEMO_ENABLED");
+            if let Some(value) = value {
+                child.env("ZO_VIX_GROUP_READ_MEMO_ENABLED", value);
+            }
+            let output = child.output().unwrap();
+            assert_eq!(
+                output.status.success(),
+                expected.is_some(),
+                "{value:?}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod parallel_segment_setup_tests {
+    use super::Config;
+
+    #[test]
+    fn parallel_segment_setup_default_and_rollback() {
+        const KEY: &str = "ZO_SEARCH_PARALLEL_SEGMENT_SETUP";
+        const CHILD: &str = "RC5_CONFIG_TEST_CHILD";
+        if let Ok(expected) = std::env::var(CHILD) {
+            assert_eq!(
+                Config::init().unwrap().common.search_parallel_segment_setup,
+                expected == "true"
+            );
+            return;
+        }
+        // Child processes isolate environment parsing from concurrent config readers.
+        // No unsafe process-wide environment mutation is needed in the test runner.
+        for value in [None, Some("true"), Some("false")] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "config::parallel_segment_setup_tests::parallel_segment_setup_default_and_rollback",
+                    "--nocapture",
+                ])
+                .env(CHILD, value.unwrap_or("false"))
+                .env_remove(KEY);
+            if let Some(value) = value {
+                command.env(KEY, value);
+            }
+            let output = command.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{output:?}");
+            assert!(
+                stdout.contains("1 passed"),
+                "child test did not run: {stdout}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod empty_topn_config_tests {
+    use super::Config;
+
+    #[test]
+    fn empty_topn_switch_is_strict_and_defaults_on() {
+        const KEY: &str = "ZO_VIX_TOPN_EMPTY_FILTER_FIRST_ENABLED";
+        const CHILD: &str = "OO_EMPTY_TOPN_CONFIG_EXPECTED";
+        if let Ok(expected) = std::env::var(CHILD) {
+            assert_eq!(
+                Config::init()
+                    .unwrap()
+                    .limit
+                    .vix_topn_empty_filter_first_enabled,
+                expected == "true"
+            );
+            return;
+        }
+        for (value, expected) in [
+            (None, Some(true)),
+            (Some("true"), Some(true)),
+            (Some("false"), Some(false)),
+            (Some("1"), None),
+            (Some("yes"), None),
+            (Some("TRUE"), Some(true)),
+            (Some(""), None),
+        ] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "config::empty_topn_config_tests::empty_topn_switch_is_strict_and_defaults_on",
+                ])
+                .env(CHILD, expected.unwrap_or(true).to_string())
+                .env_remove(KEY);
+            if let Some(value) = value {
+                child.env(KEY, value);
+            }
+            let output = child.output().unwrap();
+            assert_eq!(
+                output.status.success(),
+                expected.is_some(),
+                "{value:?}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod compressed_target_config_tests {
+    use super::{Compact, Config, check_compact_config};
+
+    #[test]
+    fn compressed_target_env_defaults_off_and_rejects_invalid_values() {
+        const KEY: &str = "ZO_COMPACT_MAX_FILE_SIZE_COMPRESSED";
+        const CHILD: &str = "OO_COMPRESSED_TARGET_CONFIG_EXPECTED";
+        if let Ok(expected) = std::env::var(CHILD) {
+            let mut cfg = Config {
+                compact: Compact::init().expect("invalid compaction environment"),
+                ..Default::default()
+            };
+            check_compact_config(&mut cfg).expect("invalid compaction size");
+            assert_eq!(
+                cfg.compact.max_file_size_compressed,
+                expected.parse::<usize>().unwrap() * 1024 * 1024
+            );
+            return;
+        }
+        for (value, expected) in [
+            (None, Some(0)),
+            (Some("0"), Some(0)),
+            (Some("1024"), Some(1024)),
+            (Some("-1"), None),
+            (Some("1.5"), None),
+            (Some("garbage"), None),
+            (Some(""), None),
+            (Some("8796093022208"), None),
+            (Some("18446744073709551615"), None),
+        ] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "config::compressed_target_config_tests::compressed_target_env_defaults_off_and_rejects_invalid_values",
+                ])
+                .env(CHILD, expected.unwrap_or(0).to_string())
+                .env("ZO_COMPACT_MAX_FILE_SIZE", "4096")
+                .env_remove(KEY);
+            if let Some(value) = value {
+                child.env(KEY, value);
+            }
+            let output = child.output().unwrap();
+            assert_eq!(
+                output.status.success(),
+                expected.is_some(),
+                "{value:?}: {output:?}"
+            );
+            if expected.is_some() {
+                assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            }
+        }
+    }
+
+    #[test]
+    fn compressed_target_runtime_units_and_original_hard_cap() {
+        let mut cfg = Config::default();
+        cfg.compact.max_file_size = 4096;
+        cfg.compact.max_file_size_compressed = 1024;
+        check_compact_config(&mut cfg).unwrap();
+        let limits = cfg.compact.merge_size_limits();
+        assert_eq!(limits.original, 4096 * 1024 * 1024);
+        assert_eq!(limits.compressed, 1024 * 1024 * 1024);
+        cfg.compact.max_file_size = usize::MAX;
+        assert!(check_compact_config(&mut cfg).is_err());
+    }
+}
+
+#[cfg(test)]
+mod absent_or_config_tests {
+    use super::Config;
+
+    #[test]
+    fn absent_or_switch_is_strict_and_defaults_off() {
+        const KEY: &str = "ZO_VIX_ABSENT_OR_PRUNING_ENABLED";
+        const CHILD: &str = "OO_ABSENT_OR_CONFIG_EXPECTED";
+        if let Ok(expected) = std::env::var(CHILD) {
+            assert_eq!(
+                Config::init().unwrap().limit.vix_absent_or_pruning_enabled,
+                expected == "true"
+            );
+            return;
+        }
+        for (value, expected) in [
+            (None, Some(false)),
+            (Some("true"), Some(true)),
+            (Some("false"), Some(false)),
+            (Some("TRUE"), Some(true)),
+            (Some("FALSE"), Some(false)),
+            (Some("1"), None),
+            (Some("yes"), None),
+            (Some(""), None),
+            (Some("invalid"), None),
+        ] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "config::absent_or_config_tests::absent_or_switch_is_strict_and_defaults_off",
+                    "--nocapture",
+                ])
+                .env(CHILD, expected.unwrap_or(false).to_string())
+                .env_remove(KEY);
+            if let Some(value) = value {
+                child.env(KEY, value);
+            }
+            let output = child.output().unwrap();
+            assert_eq!(
+                output.status.success(),
+                expected.is_some(),
+                "{value:?}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if expected.is_none() {
+                assert!(String::from_utf8_lossy(&output.stderr).contains(KEY));
+            }
+        }
     }
 }

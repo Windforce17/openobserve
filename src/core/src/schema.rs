@@ -20,31 +20,20 @@ use std::{
 
 use anyhow::Result;
 use config::{
-    ALL_VALUES_COL_NAME, ID_COL_NAME, ORIGINAL_DATA_COL_NAME, SQL_FULL_TEXT_SEARCH_FIELDS,
-    SQL_SECONDARY_INDEX_SEARCH_FIELDS, TIMESTAMP_COL_NAME,
     cluster::LOCAL_NODE_ID,
     get_config,
     ider::SnowflakeIdGenerator,
-    is_uds_internal_column,
-    meta::{
-        promql::{
-            BUCKET_LABEL, EXEMPLARS_LABEL, HASH_LABEL, METADATA_LABEL, NAME_LABEL, QUANTILE_LABEL,
-            VALUE_LABEL,
-        },
-        stream::StreamType,
-    },
+    meta::{promql::METADATA_LABEL, stream::StreamType},
     metrics,
     utils::{
-        json,
-        schema::{infer_json_schema_from_map, schema_eq},
+        schema::{infer_json_schema_from_map, infer_json_schema_from_map_first_seen, schema_eq},
         schema_ext::SchemaExt,
         time::now_micros,
     },
 };
 use datafusion::arrow::datatypes::{Field, Schema};
-use hashbrown::HashSet;
 use infra::schema::{
-    STREAM_RECORD_ID_GENERATOR, STREAM_SCHEMAS_LATEST, STREAM_SETTINGS, SchemaCache,
+    CanonicalType, STREAM_RECORD_ID_GENERATOR, STREAM_SCHEMAS_LATEST, STREAM_SETTINGS, SchemaCache,
     unwrap_stream_settings,
 };
 use serde_json::{Map, Value};
@@ -97,7 +86,31 @@ pub async fn check_for_schema(
 
     // get infer schema
     let value_iter = record_vals.into_iter();
-    let inferred_schema = infer_json_schema_from_map(stream_name, stream_type, value_iter)?;
+    let inferred_schema = if cfg.common.ingest_canonical_schema {
+        infer_json_schema_from_map_first_seen(stream_name, stream_type, value_iter)?
+    } else {
+        infer_json_schema_from_map(stream_name, stream_type, value_iter)?
+    };
+
+    // A cached registry type is the rollout baseline. Reconcile only the
+    // request-width schema (never the full stream schema) before the fast
+    // comparison. `merge_pinned` repeats this rule inside the watched DB CAS,
+    // closing the concurrent-new-field race when this cache is stale.
+    let inferred_schema = if cfg.common.ingest_canonical_schema && !schema.is_empty() {
+        let fields = inferred_schema
+            .fields()
+            .iter()
+            .map(|candidate| {
+                schema
+                    .field_with_name(candidate.name())
+                    .cloned()
+                    .unwrap_or_else(|| candidate.clone())
+            })
+            .collect::<Vec<_>>();
+        Schema::new(fields)
+    } else {
+        inferred_schema
+    };
 
     // fast path
     if schema_eq(schema.schema(), &inferred_schema) {
@@ -131,29 +144,6 @@ pub async fn check_for_schema(
         let (is_schema_changed, field_datatype_delta) =
             get_schema_changes(schema, &inferred_schema);
         if !is_schema_changed {
-            // check defined_schema_fields
-            let stream_setting = unwrap_stream_settings(schema.schema());
-            let (defined_schema_fields, need_original, index_original_data, index_all_values) =
-                match stream_setting {
-                    Some(s) => (
-                        s.defined_schema_fields,
-                        s.store_original_data,
-                        s.index_original_data,
-                        s.index_all_values,
-                    ),
-                    None => (Vec::new(), false, false, false),
-                };
-            if !defined_schema_fields.is_empty() {
-                let schema = generate_schema_for_defined_schema_fields(
-                    stream_type,
-                    schema,
-                    &defined_schema_fields,
-                    need_original,
-                    index_original_data,
-                    index_all_values,
-                );
-                stream_schema_map.insert(stream_name.to_string(), schema);
-            }
             return Ok((
                 SchemaEvolution {
                     is_schema_changed: false,
@@ -271,9 +261,13 @@ pub(crate) async fn handle_diff_schema(
     }
     drop(read_cache);
 
+    // v2 all-present-columns: no stream type is born with injected settings
+    // anymore (the trace column-store seeding died with
+    // `column_store_fields` — every present field is a native column).
+
     // first update thread cache
     if is_new {
-        let mut metadata = HashMap::with_capacity(1);
+        let mut metadata = HashMap::with_capacity(2);
         metadata.insert("created_at".to_string(), record_ts.to_string());
         if is_derived {
             metadata.insert("is_derived".to_string(), "true".to_string());
@@ -296,15 +290,26 @@ pub(crate) async fn handle_diff_schema(
         } else {
             inferred_schema
         };
-        match db::schema::merge(
-            org_id,
-            stream_name,
-            stream_type,
-            schema_for_merge,
-            Some(record_ts),
-        )
-        .await
-        {
+        let merge_result = if cfg.common.ingest_canonical_schema {
+            db::schema::merge_pinned(
+                org_id,
+                stream_name,
+                stream_type,
+                schema_for_merge,
+                Some(record_ts),
+            )
+            .await
+        } else {
+            db::schema::merge(
+                org_id,
+                stream_name,
+                stream_type,
+                schema_for_merge,
+                Some(record_ts),
+            )
+            .await
+        };
+        match merge_result {
             Err(e) => {
                 log::error!(
                     "handle_diff_schema [{org_id}/{stream_type}/{stream_name}] with hash {}, start_dt {record_ts}, error: {e}, retrying...{retries}",
@@ -328,7 +333,7 @@ pub(crate) async fn handle_diff_schema(
         );
         return Err(e);
     }
-    let Some((mut final_schema, field_datatype_delta)) = ret else {
+    let Some((final_schema, field_datatype_delta)) = ret else {
         return Ok(None);
     };
 
@@ -341,111 +346,14 @@ pub(crate) async fn handle_diff_schema(
         .await;
     }
 
-    // check defined_schema_fields
-    let mut stream_setting = unwrap_stream_settings(&final_schema).unwrap_or_default();
-    let mut defined_schema_fields = stream_setting.defined_schema_fields.clone();
-
-    // Automatically enable User-defined schema when
-    // 1. allow_user_defined_schemas is enabled
-    // 2. log ingestion
-    // 3. user defined schema is not already enabled
-    // 4. final schema fields count exceeds schema_max_fields_to_enable_uds
-    // Internal columns are implicit in the UDS: never persisted and never
-    // occupy slots in the field list (see is_uds_internal_column).
-    if cfg.common.allow_user_defined_schemas
-        && cfg.limit.schema_max_fields_to_enable_uds > 0
-        && stream_type.support_uds()
-        && defined_schema_fields.is_empty()
-        && final_schema.fields().len() > cfg.limit.schema_max_fields_to_enable_uds
-    {
-        let mut uds_fields = HashSet::with_capacity(cfg.limit.schema_max_fields_to_enable_uds);
-
-        // Fields that must survive auto-enable
-        let mut keep_fields =
-            check_schema_for_defined_schema_fields(stream_type, &final_schema, vec![]);
-        // add FTS fields (default SQL FTS fields)
-        for field in SQL_FULL_TEXT_SEARCH_FIELDS.iter() {
-            keep_fields.insert(field.to_string());
-        }
-        // add secondary index fields (default SQL secondary index fields)
-        for field in SQL_SECONDARY_INDEX_SEARCH_FIELDS.iter() {
-            keep_fields.insert(field.to_string());
-        }
-        // add user-configured FTS fields
-        for field in stream_setting.full_text_search_keys.iter() {
-            keep_fields.insert(field.to_string());
-        }
-        // add user-configured index fields
-        for field in stream_setting.index_fields.iter() {
-            keep_fields.insert(field.to_string());
-        }
-
-        // Add keep fields first
-        for field in keep_fields {
-            if !is_uds_internal_column(&field) && final_schema.field_with_name(&field).is_ok() {
-                uds_fields.insert(field);
-            }
-        }
-
-        // Add fields from current schema if available
-        if let Some(stream_schema) = stream_schema_map.get(stream_name) {
-            for field in stream_schema.schema().fields() {
-                let field = field.name();
-                if is_uds_internal_column(field) {
-                    continue;
-                }
-                if uds_fields.insert(field.to_string())
-                    && uds_fields.len() >= cfg.limit.schema_max_fields_to_enable_uds
-                {
-                    break;
-                }
-            }
-        }
-
-        // Add remaining fields from final schema
-        if uds_fields.len() < cfg.limit.schema_max_fields_to_enable_uds {
-            for field in final_schema.fields() {
-                let field = field.name();
-                if is_uds_internal_column(field) {
-                    continue;
-                }
-                if uds_fields.insert(field.to_string())
-                    && uds_fields.len() >= cfg.limit.schema_max_fields_to_enable_uds
-                {
-                    break;
-                }
-            }
-        }
-
-        defined_schema_fields = uds_fields.into_iter().collect::<Vec<_>>();
-        stream_setting.defined_schema_fields = defined_schema_fields.clone();
-        final_schema.metadata.insert(
-            "settings".to_string(),
-            json::to_string(&stream_setting).unwrap(),
-        );
-
-        // save the new settings
-        if let Err(e) = super::stream::save_stream_settings(
-            org_id,
-            stream_name,
-            stream_type,
-            stream_setting.clone(),
-        )
-        .await
-        {
-            log::error!("save_stream_settings [{org_id}/{stream_type}/{stream_name}] error: {e}");
-        }
-    }
+    let stream_setting = unwrap_stream_settings(&final_schema).unwrap_or_default();
 
     // update node cache
     let final_schema = SchemaCache::new(final_schema);
     let mut w = STREAM_SCHEMAS_LATEST.write().await;
     w.insert(cache_key.clone(), final_schema.clone());
     drop(w);
-    let need_original = stream_setting.store_original_data;
-    let index_original_data = stream_setting.index_original_data;
-    let index_all_values = stream_setting.index_all_values;
-    if (need_original || index_original_data)
+    if stream_setting.store_original_data
         && let dashmap::Entry::Vacant(entry) = STREAM_RECORD_ID_GENERATOR.entry(cache_key.clone())
     {
         entry.insert(SnowflakeIdGenerator::new(
@@ -458,14 +366,6 @@ pub(crate) async fn handle_diff_schema(
     drop(w);
 
     // update thread cache
-    let final_schema = generate_schema_for_defined_schema_fields(
-        stream_type,
-        &final_schema,
-        &defined_schema_fields,
-        need_original,
-        index_original_data,
-        index_all_values,
-    );
     stream_schema_map.insert(stream_name.to_string(), final_schema);
 
     log::debug!(
@@ -479,107 +379,326 @@ pub(crate) async fn handle_diff_schema(
     }))
 }
 
-// Generate filtered schema for UDS (User Defined Schema)
-// if defined_schema_fields is not empty, and schema fields greater than defined_schema_fields + 10,
-// then we will use defined_schema_fields
-pub fn generate_schema_for_defined_schema_fields(
-    stream_type: StreamType,
-    schema: &SchemaCache,
-    fields: &[String],
-    need_original: bool,
-    index_original_data: bool,
-    index_all_values: bool,
-) -> SchemaCache {
-    if fields.is_empty() || schema.fields_map().len() < fields.len() + 10 {
-        return schema.clone();
-    }
-
-    let cfg = get_config();
-    let mut fields =
-        check_schema_for_defined_schema_fields(stream_type, schema.schema(), fields.to_vec());
-    fields.insert(TIMESTAMP_COL_NAME.to_string());
-    fields.insert(cfg.common.column_all.to_string());
-    if need_original || index_original_data {
-        fields.insert(ID_COL_NAME.to_string());
-        fields.insert(ORIGINAL_DATA_COL_NAME.to_string());
-    }
-    if index_all_values {
-        fields.insert(ALL_VALUES_COL_NAME.to_string());
-    }
-
-    let mut new_fields = Vec::with_capacity(fields.len());
-    for field in fields {
-        if let Some(f) = schema.fields_map().get(&field) {
-            new_fields.push(schema.schema().fields()[*f].clone());
-        }
-    }
-
-    // sort the fields by name to make sure the order is consistent
-    new_fields.sort_by(|a, b| a.name().cmp(b.name()));
-
-    SchemaCache::new(Schema::new_with_metadata(
-        new_fields,
-        schema.schema().metadata().clone(),
-    ))
+#[derive(Debug)]
+pub struct CanonicalizationSummary {
+    pub converted: usize,
+    pub nulled: usize,
+    pub first_failure: Option<CanonicalizationFailure>,
+    metric_counts: [u64; CANONICAL_METRIC_SLOTS],
 }
 
-pub fn check_schema_for_defined_schema_fields(
-    stream_type: StreamType,
-    schema: &Schema,
-    fields: Vec<String>,
-) -> HashSet<String> {
-    let mut fields: HashSet<String> = fields.into_iter().collect();
-    match stream_type {
-        StreamType::Logs => {}
-        StreamType::Metrics => {
-            fields.insert(NAME_LABEL.to_string());
-            fields.insert(HASH_LABEL.to_string());
-            fields.insert(BUCKET_LABEL.to_string());
-            fields.insert(QUANTILE_LABEL.to_string());
-            fields.insert(EXEMPLARS_LABEL.to_string());
-            fields.insert(VALUE_LABEL.to_string());
-            fields.insert("trace_id".to_string());
-            fields.insert("span_id".to_string());
+const CANONICAL_SOURCE_LABELS: [&str; 7] = [
+    "boolean",
+    "signed_integer",
+    "unsigned_integer",
+    "float",
+    "string",
+    "array",
+    "object",
+];
+const CANONICAL_TARGET_LABELS: [&str; 6] = [
+    "boolean",
+    "signed_integer",
+    "unsigned_integer",
+    "float",
+    "string",
+    "unsupported",
+];
+const CANONICAL_OUTCOME_LABELS: [&str; 2] = ["converted", "nulled"];
+const CANONICAL_METRIC_SLOTS: usize =
+    CANONICAL_SOURCE_LABELS.len() * CANONICAL_TARGET_LABELS.len() * CANONICAL_OUTCOME_LABELS.len();
+
+impl Default for CanonicalizationSummary {
+    fn default() -> Self {
+        Self {
+            converted: 0,
+            nulled: 0,
+            first_failure: None,
+            metric_counts: [0; CANONICAL_METRIC_SLOTS],
         }
-        StreamType::Traces => {
-            fields.insert("service_name".to_string());
-            fields.insert("operation_name".to_string());
-            fields.insert("trace_id".to_string());
-            fields.insert("span_id".to_string());
-            fields.insert("span_kind".to_string());
-            fields.insert("span_status".to_string());
-            fields.insert("reference_parent_span_id".to_string());
-            fields.insert("reference_parent_trace_id".to_string());
-            fields.insert("reference_ref_type".to_string());
-            fields.insert("start_time".to_string());
-            fields.insert("end_time".to_string());
-            fields.insert("duration".to_string());
-            fields.insert("events".to_string());
-            // Automatically include all OTEL Gen-AI and LLM evaluation fields from the schema
-            for field in schema.fields() {
-                let name = field.name();
-                if name.starts_with("gen_ai_")
-                    || name.starts_with("llm_")
-                    || name == "user_id"
-                    || name == "session_id"
-                {
-                    fields.insert(name.to_string());
-                }
-            }
-        }
-        _ => {}
     }
-    fields
+}
+
+impl CanonicalizationSummary {
+    /// Flush at most one Prometheus lookup/increment per bounded label tuple,
+    /// irrespective of the number of converted cells in the request.
+    pub fn flush_metrics(&self, stream_type: StreamType) {
+        for (index, count) in self.metric_counts.iter().copied().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let outcome_index = index % CANONICAL_OUTCOME_LABELS.len();
+            let pair_index = index / CANONICAL_OUTCOME_LABELS.len();
+            let target_index = pair_index % CANONICAL_TARGET_LABELS.len();
+            let source_index = pair_index / CANONICAL_TARGET_LABELS.len();
+            metrics::INGEST_SCHEMA_CASTS
+                .with_label_values(&[
+                    stream_type.as_str(),
+                    CANONICAL_SOURCE_LABELS[source_index],
+                    CANONICAL_TARGET_LABELS[target_index],
+                    CANONICAL_OUTCOME_LABELS[outcome_index],
+                ])
+                .inc_by(count);
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CanonicalizationFailure {
+    pub field: String,
+    pub source_type: &'static str,
+    pub target_type: &'static str,
+}
+
+/// Canonicalize only fields present in a JSON record using the immutable,
+/// index-aligned plan carried by the schema cache. Invalid or unsupported
+/// scalar conversions become null so Arrow materialization and every index
+/// consumer observe the same absence.
+pub fn canonicalize_record(
+    stream_type: StreamType,
+    schema: &SchemaCache,
+    record: &mut Map<String, Value>,
+) -> CanonicalizationSummary {
+    let mut summary = CanonicalizationSummary::default();
+    canonicalize_record_into(stream_type, schema, record, &mut summary);
+    summary
+}
+
+pub fn canonicalize_record_into(
+    _stream_type: StreamType,
+    schema: &SchemaCache,
+    record: &mut Map<String, Value>,
+    summary: &mut CanonicalizationSummary,
+) {
+    for (field_name, value) in record.iter_mut() {
+        if value.is_null() {
+            continue;
+        }
+        let Some(target) = schema.canonical_type(field_name) else {
+            // A field can only be unknown here if an out-of-band schema-cache
+            // update raced this request. Leave it untouched; the request's
+            // schema/CAS path already owns registering it.
+            continue;
+        };
+        canonicalize_present_value(field_name, target, value, summary);
+    }
+}
+
+/// Canonicalize one derived field without scanning the record again. Metrics
+/// ingestion uses this after recomputing its series hash from already
+/// normalized labels.
+pub fn canonicalize_field_value(
+    stream_type: StreamType,
+    schema: &SchemaCache,
+    field_name: &str,
+    value: &mut Value,
+) -> CanonicalizationSummary {
+    let mut summary = CanonicalizationSummary::default();
+    canonicalize_field_value_into(stream_type, schema, field_name, value, &mut summary);
+    summary
+}
+
+pub fn canonicalize_field_value_into(
+    _stream_type: StreamType,
+    schema: &SchemaCache,
+    field_name: &str,
+    value: &mut Value,
+    summary: &mut CanonicalizationSummary,
+) {
+    if value.is_null() {
+        return;
+    }
+    if let Some(target) = schema.canonical_type(field_name) {
+        canonicalize_present_value(field_name, target, value, summary);
+    }
+}
+
+fn canonicalize_present_value(
+    field_name: &str,
+    target: CanonicalType,
+    value: &mut Value,
+    summary: &mut CanonicalizationSummary,
+) {
+    let source_type = json_scalar_type(value);
+    let outcome = canonical_value(value, target);
+    let outcome_index = match outcome {
+        CanonicalValueOutcome::Identity => return,
+        CanonicalValueOutcome::Converted => {
+            summary.converted += 1;
+            0
+        }
+        CanonicalValueOutcome::Failed => {
+            *value = Value::Null;
+            summary.nulled += 1;
+            if summary.first_failure.is_none() {
+                summary.first_failure = Some(CanonicalizationFailure {
+                    field: field_name.to_string(),
+                    source_type,
+                    target_type: target.label(),
+                });
+            }
+            1
+        }
+    };
+    let source_index = canonical_source_index(source_type);
+    let target_index = canonical_target_index(target);
+    let metric_index = (source_index * CANONICAL_TARGET_LABELS.len() + target_index)
+        * CANONICAL_OUTCOME_LABELS.len()
+        + outcome_index;
+    summary.metric_counts[metric_index] += 1;
+}
+
+fn canonical_source_index(label: &str) -> usize {
+    match label {
+        "boolean" => 0,
+        "signed_integer" => 1,
+        "unsigned_integer" => 2,
+        "float" => 3,
+        "string" => 4,
+        "array" => 5,
+        "object" => 6,
+        _ => unreachable!("canonical source labels are closed"),
+    }
+}
+
+fn canonical_target_index(target: CanonicalType) -> usize {
+    match target {
+        CanonicalType::Boolean => 0,
+        CanonicalType::Signed(_) => 1,
+        CanonicalType::Unsigned(_) => 2,
+        CanonicalType::Float(_) => 3,
+        CanonicalType::String => 4,
+        CanonicalType::Unsupported => 5,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CanonicalValueOutcome {
+    Identity,
+    Converted,
+    Failed,
+}
+
+fn json_scalar_type(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(number) if number.is_i64() => "signed_integer",
+        Value::Number(number) if number.is_u64() => "unsigned_integer",
+        Value::Number(_) => "float",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn canonical_value(value: &mut Value, target: CanonicalType) -> CanonicalValueOutcome {
+    let source = json_scalar_type(value);
+    let replacement = match target {
+        CanonicalType::String => match value {
+            Value::String(_) => return CanonicalValueOutcome::Identity,
+            Value::Bool(v) => Some(Value::String(v.to_string())),
+            Value::Number(v) => Some(Value::String(v.to_string())),
+            _ => None,
+        },
+        CanonicalType::Boolean => match value {
+            Value::Bool(_) => return CanonicalValueOutcome::Identity,
+            Value::String(v) => v.parse::<bool>().ok().map(Value::Bool),
+            Value::Number(v) => v
+                .as_f64()
+                .filter(|v| v.is_finite())
+                .map(|v| Value::Bool(v != 0.0)),
+            _ => None,
+        },
+        CanonicalType::Signed(bits) => signed_value(value, bits).map(|v| Value::Number(v.into())),
+        CanonicalType::Unsigned(bits) => {
+            unsigned_value(value, bits).map(|v| Value::Number(v.into()))
+        }
+        CanonicalType::Float(bits) => float_value(value, bits)
+            .and_then(serde_json::Number::from_f64)
+            .map(Value::Number),
+        CanonicalType::Unsupported => None,
+    };
+    match replacement {
+        Some(replacement) => {
+            let outcome = if source == target.label() && *value == replacement {
+                CanonicalValueOutcome::Identity
+            } else {
+                CanonicalValueOutcome::Converted
+            };
+            *value = replacement;
+            outcome
+        }
+        None => CanonicalValueOutcome::Failed,
+    }
+}
+
+fn signed_value(value: &Value, bits: u8) -> Option<i64> {
+    let value = match value {
+        Value::Number(v) if v.is_i64() => v.as_i64()?,
+        Value::Number(v) if v.is_u64() => i64::try_from(v.as_u64()?).ok()?,
+        Value::Number(v) => {
+            let v = v.as_f64()?;
+            (v.is_finite() && v >= i64::MIN as f64 && v < -(i64::MIN as f64))
+                .then_some(v.trunc() as i64)?
+        }
+        Value::String(v) => v.parse().ok()?,
+        Value::Bool(v) => i64::from(*v),
+        _ => return None,
+    };
+    let (min, max) = match bits {
+        8 => (i8::MIN as i64, i8::MAX as i64),
+        16 => (i16::MIN as i64, i16::MAX as i64),
+        32 => (i32::MIN as i64, i32::MAX as i64),
+        64 => (i64::MIN, i64::MAX),
+        _ => return None,
+    };
+    (min..=max).contains(&value).then_some(value)
+}
+
+fn unsigned_value(value: &Value, bits: u8) -> Option<u64> {
+    let value = match value {
+        Value::Number(v) if v.is_u64() => v.as_u64()?,
+        Value::Number(v) if v.is_i64() => u64::try_from(v.as_i64()?).ok()?,
+        Value::Number(v) => {
+            let v = v.as_f64()?;
+            (v.is_finite() && v >= 0.0 && v < u64::MAX as f64).then_some(v.trunc() as u64)?
+        }
+        Value::String(v) => v.parse().ok()?,
+        Value::Bool(v) => u64::from(*v),
+        _ => return None,
+    };
+    let max = match bits {
+        8 => u8::MAX as u64,
+        16 => u16::MAX as u64,
+        32 => u32::MAX as u64,
+        64 => u64::MAX,
+        _ => return None,
+    };
+    (value <= max).then_some(value)
+}
+
+fn float_value(value: &Value, bits: u8) -> Option<f64> {
+    let value = match value {
+        Value::Number(v) => v.as_f64()?,
+        Value::String(v) => v.parse().ok()?,
+        Value::Bool(v) => u8::from(*v) as f64,
+        _ => return None,
+    };
+    if !value.is_finite() {
+        return None;
+    }
+    match bits {
+        16 if value.abs() <= 65_504.0 => Some(value),
+        32 if value.abs() <= f32::MAX as f64 => Some((value as f32) as f64),
+        64 => Some(value),
+        _ => None,
+    }
 }
 
 pub fn get_schema_changes(schema: &SchemaCache, inferred_schema: &Schema) -> (bool, Vec<Field>) {
     let mut is_schema_changed = false;
     let mut field_datatype_delta: Vec<Field> = vec![];
-
-    let stream_setting = unwrap_stream_settings(schema.schema());
-    let defined_schema_fields = stream_setting
-        .map(|s| s.defined_schema_fields)
-        .unwrap_or_default();
 
     for item in inferred_schema.fields.iter() {
         let item_name = item.name();
@@ -590,9 +709,6 @@ pub fn get_schema_changes(schema: &SchemaCache, inferred_schema: &Schema) -> (bo
                 is_schema_changed = true;
             }
             Some(idx) => {
-                if !defined_schema_fields.is_empty() && !defined_schema_fields.contains(item_name) {
-                    continue;
-                }
                 let existing_field: Arc<Field> = schema.schema().fields()[*idx].clone();
                 if existing_field.data_type() != item_data_type {
                     if infra::schema::is_widening_conversion(
@@ -658,102 +774,59 @@ pub async fn stream_schema_exists(
 mod tests {
     use std::str::FromStr;
 
+    use config::utils::json;
     use datafusion::arrow::datatypes::DataType;
 
     use super::*;
 
     #[test]
-    fn test_generate_schema_for_defined_schema_fields_includes_internal_columns() {
-        // internal columns must be part of the effective schema even when they
-        // are not persisted in defined_schema_fields
-        let mut fields = vec![
-            Field::new(TIMESTAMP_COL_NAME, DataType::Int64, true),
-            Field::new(
-                get_config().common.column_all.as_str(),
-                DataType::Utf8,
-                true,
-            ),
-            Field::new(ID_COL_NAME, DataType::Utf8, true),
-            Field::new(ORIGINAL_DATA_COL_NAME, DataType::Utf8, true),
-            Field::new(ALL_VALUES_COL_NAME, DataType::Utf8, true),
-        ];
-        for i in 0..15 {
-            fields.push(Field::new(format!("field{i}"), DataType::Utf8, true));
-        }
-        let schema = SchemaCache::new(Schema::new(fields));
-        let defined_fields = vec!["field0".to_string(), "field1".to_string()];
+    fn canonicalization_converts_successes_and_nulls_failures() {
+        let schema = SchemaCache::new(Schema::new(vec![
+            Field::new("number", DataType::Int64, true),
+            Field::new("flag", DataType::Boolean, true),
+            Field::new("text", DataType::Utf8View, true),
+            Field::new("small", DataType::UInt8, true),
+        ]));
+        let mut record = serde_json::json!({
+            "number": "42",
+            "flag": "not-a-bool",
+            "text": 17,
+            "small": 256,
+            "unknown": "untouched"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
 
-        let result = generate_schema_for_defined_schema_fields(
-            StreamType::Logs,
-            &schema,
-            &defined_fields,
-            true,
-            false,
-            true,
-        );
-        let names: Vec<_> = result
-            .schema()
-            .fields()
-            .iter()
-            .map(|f| f.name().to_string())
-            .collect();
-        assert!(names.contains(&TIMESTAMP_COL_NAME.to_string()));
-        assert!(names.contains(&get_config().common.column_all));
-        assert!(names.contains(&ID_COL_NAME.to_string()));
-        assert!(names.contains(&ORIGINAL_DATA_COL_NAME.to_string()));
-        assert!(names.contains(&ALL_VALUES_COL_NAME.to_string()));
-        assert!(names.contains(&"field0".to_string()));
-        assert!(names.contains(&"field1".to_string()));
-        assert!(!names.contains(&"field2".to_string()));
+        let summary = canonicalize_record(StreamType::Logs, &schema, &mut record);
+        assert_eq!(summary.converted, 2);
+        assert_eq!(summary.nulled, 2);
+        assert_eq!(record["number"], serde_json::json!(42));
+        assert_eq!(record["text"], serde_json::json!("17"));
+        assert!(record["flag"].is_null());
+        assert!(record["small"].is_null());
+        assert_eq!(record["unknown"], serde_json::json!("untouched"));
     }
 
     #[test]
-    fn test_check_schema_for_defined_schema_fields_logs() {
-        let schema = Schema::new(vec![] as Vec<Field>);
-        let input = vec!["level".to_string(), "message".to_string()];
-        let result = check_schema_for_defined_schema_fields(StreamType::Logs, &schema, input);
-        assert!(result.contains("level"));
-        assert!(result.contains("message"));
-    }
+    fn canonicalization_does_not_wrap_integer_ranges_or_default_values() {
+        let schema = SchemaCache::new(Schema::new(vec![
+            Field::new("signed", DataType::Int64, true),
+            Field::new("unsigned", DataType::UInt64, true),
+            Field::new("boolean", DataType::Boolean, true),
+        ]));
+        let mut record = serde_json::json!({
+            "signed": 18446744073709551615u64,
+            "unsigned": -1,
+            "boolean": "invalid"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
 
-    #[test]
-    fn test_check_schema_for_defined_schema_fields_metrics_adds_labels() {
-        let schema = Schema::new(vec![] as Vec<Field>);
-        let input = vec!["custom_field".to_string()];
-        let result =
-            check_schema_for_defined_schema_fields(StreamType::Metrics, &schema, input.clone());
-        // Metrics should include the special labels
-        assert!(result.contains(NAME_LABEL));
-        assert!(result.contains(HASH_LABEL));
-        assert!(result.contains(VALUE_LABEL));
-        assert!(result.contains("custom_field"));
-        assert!(result.contains("trace_id"));
-    }
-
-    #[test]
-    fn test_check_schema_for_defined_schema_fields_traces_adds_trace_fields() {
-        let schema = Schema::new(vec![] as Vec<Field>);
-        let input = vec!["my_field".to_string()];
-        let result = check_schema_for_defined_schema_fields(StreamType::Traces, &schema, input);
-        assert!(result.contains("trace_id"));
-        assert!(result.contains("span_id"));
-        assert!(result.contains("service_name"));
-        assert!(result.contains("duration"));
-        assert!(result.contains("my_field"));
-    }
-
-    #[test]
-    fn test_check_schema_for_defined_schema_fields_traces_includes_gen_ai_fields() {
-        let schema = Schema::new(vec![
-            Field::new("gen_ai_prompt", DataType::Utf8, true),
-            Field::new("llm_model", DataType::Utf8, true),
-            Field::new("other_field", DataType::Utf8, true),
-        ]);
-        let result = check_schema_for_defined_schema_fields(StreamType::Traces, &schema, vec![]);
-        assert!(result.contains("gen_ai_prompt"));
-        assert!(result.contains("llm_model"));
-        // "other_field" has no gen_ai_ or llm_ prefix → not auto-included
-        assert!(!result.contains("other_field"));
+        let summary = canonicalize_record(StreamType::Metrics, &schema, &mut record);
+        assert_eq!(summary.nulled, 3);
+        assert!(record.values().all(Value::is_null));
     }
 
     #[tokio::test]

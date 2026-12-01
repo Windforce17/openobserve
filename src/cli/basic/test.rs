@@ -38,6 +38,7 @@ pub async fn file_list(
         stream_name,
         hour,
         hour,
+        false,
     )
     .await?;
     println!("get files: {}", file_list.len());
@@ -143,12 +144,15 @@ mod tests {
                 original_size: size,
                 compressed_size: size / 2,
                 index_size: size / 10,
+                index_generation: 0,
                 flattened: false,
                 bloom_ver: 0,
             },
             deleted: false,
             selection: None,
             row_group_size: None,
+            selection_exact: false,
+            native_predicate: Default::default(),
         }
     }
 

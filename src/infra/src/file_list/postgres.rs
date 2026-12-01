@@ -52,6 +52,25 @@ const FILE_LIST_MIGRATION_LIMIT: i64 = 1_000_000;
 /// The number of days to post-partition the file_list table.
 const FILE_LIST_POST_PARTITION_DAYS: i64 = 7;
 
+/// Ids per `query_by_ids` statement. A follower's whole list goes in one
+/// statement because the cost of a statement is dominated by one id-index
+/// pass per day partition, whatever the list length: on large partitioned
+/// tables (PostgreSQL 17, 50 day partitions, 20 followers of ~20k ids each)
+/// 1000-id statements took 26-29 s per follower, one statement took 1.1-2.7 s.
+/// The cap only bounds the size of one bind message (8 bytes per id).
+const QUERY_BY_IDS_BATCH_SIZE: usize = 50_000;
+
+const OLD_DATA_HOURS_SQL: &str = r#"
+SELECT date
+    FROM file_list
+    WHERE stream = $1 AND max_ts >= $2 AND max_ts <= $3 AND min_ts <= $4
+        AND original_size <= $5 AND compressed_size <= $10
+        AND date >= $7 AND date < $8
+    GROUP BY date
+    HAVING count(*) >= $6
+        OR ($9 AND sum(CASE WHEN index_size = 0 AND file LIKE '%.vix' THEN 1 ELSE 0 END) > 0);
+            "#;
+
 pub struct PostgresFileList {}
 
 impl PostgresFileList {
@@ -121,6 +140,127 @@ impl super::FileList for PostgresFileList {
         Ok(())
     }
 
+    async fn retire_files(
+        &self,
+        expected: &[FileKey],
+        mode: FileListBookKeepMode,
+        created_at: i64,
+    ) -> Result<()> {
+        if expected.is_empty() {
+            return Ok(());
+        }
+        let pool = CLIENT.clone();
+        if matches!(&mode, FileListBookKeepMode::History) {
+            for file in expected {
+                let (_, date_key, _) =
+                    parse_file_key_columns(&file.key).map_err(|e| Error::Message(e.to_string()))?;
+                ensure_file_list_partition(&pool, "file_list_history", &date_key).await?;
+            }
+        }
+
+        let mut tx = pool.begin().await?;
+        let mut retired = Vec::with_capacity(expected.len());
+        // `file_list` is partitioned by `date`; a bare `id = …` arm forces
+        // Postgres to probe every partition of the whole table. Grouping the
+        // arms under one `date = $1` prefix per (date, ≤300 rows) lets the
+        // planner prune to the single partition that holds those rows.
+        for chunk in expected.chunks(300) {
+            // one date group per statement; HashMap order is irrelevant,
+            // only the fence on the total RETURNING count matters
+            let mut by_date: HashMap<String, Vec<&FileKey>> = HashMap::new();
+            for file in chunk {
+                let (_, date_key, _) =
+                    parse_file_key_columns(&file.key).map_err(|e| Error::Message(e.to_string()))?;
+                by_date.entry(date_key).or_default().push(file);
+            }
+            for (date_key, files) in &by_date {
+                let mut query =
+                    QueryBuilder::<Postgres>::new("DELETE FROM file_list WHERE date = ");
+                query.push_bind(date_key);
+                query.push(" AND (");
+                let mut clauses = query.separated(" OR ");
+                for file in files {
+                    if file.id > 0 {
+                        clauses
+                            .push("(id = ")
+                            .push_bind_unseparated(file.id)
+                            .push_unseparated(" AND index_generation = ")
+                            .push_bind_unseparated(file.meta.index_generation)
+                            .push_unseparated(" AND index_size = ")
+                            .push_bind_unseparated(file.meta.index_size)
+                            .push_unseparated(")");
+                    } else {
+                        let (stream_key, date_key, file_name) =
+                            parse_file_key_columns(&file.key)
+                                .map_err(|e| Error::Message(e.to_string()))?;
+                        clauses
+                            .push("(stream = ")
+                            .push_bind_unseparated(stream_key)
+                            .push_unseparated(" AND date = ")
+                            .push_bind_unseparated(date_key)
+                            .push_unseparated(" AND file = ")
+                            .push_bind_unseparated(file_name)
+                            .push_unseparated(" AND index_generation = ")
+                            .push_bind_unseparated(file.meta.index_generation)
+                            .push_unseparated(" AND index_size = ")
+                            .push_bind_unseparated(file.meta.index_size)
+                            .push_unseparated(")");
+                    }
+                }
+                clauses.push_unseparated(")");
+                query.push(
+                    " RETURNING id, account, org, stream, date, file, deleted, min_ts, max_ts, \
+                     records, original_size, compressed_size, index_size, index_generation, \
+                     bloom_ver, flattened, updated_at",
+                );
+                retired.extend(
+                    query
+                        .build_query_as::<super::FileRecord>()
+                        .fetch_all(&mut *tx)
+                        .await?,
+                );
+            }
+        }
+        if retired.len() != expected.len() {
+            tx.rollback().await?;
+            return Err(Error::FileGenerationConflict(format!(
+                "retirement expected {} rows but matched {}",
+                expected.len(),
+                retired.len()
+            )));
+        }
+
+        match mode {
+            FileListBookKeepMode::History => {
+                let keys = retired.iter().map(FileKey::from).collect::<Vec<_>>();
+                let rows = super::prepare_batch_add(&keys)?;
+                batch_add_with_tx(&mut tx, "file_list_history", &rows).await?;
+            }
+            FileListBookKeepMode::Deleted => {
+                for chunk in retired.chunks(100) {
+                    let mut query = QueryBuilder::<Postgres>::new(
+                        "INSERT INTO file_list_deleted (account, org, stream, date, file, index_generation, index_file, flattened, created_at)",
+                    );
+                    query.push_values(chunk, |mut b, row| {
+                        b.push_bind(&row.account)
+                            .push_bind(&row.org)
+                            .push_bind(&row.stream)
+                            .push_bind(&row.date)
+                            .push_bind(&row.file)
+                            .push_bind(row.index_generation)
+                            .push_bind(false)
+                            .push_bind(row.flattened)
+                            .push_bind(created_at);
+                    });
+                    query.build().execute(&mut *tx).await?;
+                }
+            }
+            FileListBookKeepMode::None => {}
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn batch_add(&self, files: &[FileKey]) -> Result<()> {
         self.inner_batch_process("file_list", files).await
     }
@@ -137,87 +277,120 @@ impl super::FileList for PostgresFileList {
         self.inner_batch_process("file_list", files).await
     }
 
-    async fn update_dump_records(&self, dump_file: &FileKey, dumped_ids: &[i64]) -> Result<()> {
+    async fn update_dump_records(
+        &self,
+        dump_file: &FileKey,
+        expected: &[(i64, i64, i64, String)],
+    ) -> Result<()> {
         let pool = CLIENT.clone();
-
-        // insert the dump file into file_list table
         let (stream_key, date_key, file_name) =
             parse_file_key_columns(&dump_file.key).map_err(|e| Error::Message(e.to_string()))?;
         let org_id = stream_key[..stream_key.find('/').unwrap()].to_string();
         let meta = &dump_file.meta;
         let now_ts = now_micros();
 
-        // Ensure partition exists for this date
         ensure_file_list_partition(&pool, "file_list", &date_key).await?;
-
         let mut tx = pool.begin().await?;
+
+        // Same partition-pruning grouping as retire_files: the expected rows
+        // carry their `date` so every SELECT/DELETE below probes only the one
+        // partition that holds them instead of the whole partitioned table.
+        let mut by_date: HashMap<&str, Vec<(i64, i64, i64)>> = HashMap::new();
+        for (id, index_generation, index_size, date) in expected {
+            by_date
+                .entry(date.as_str())
+                .or_default()
+                .push((*id, *index_generation, *index_size));
+        }
+
+        let mut matched = 0;
+        for (date_key, rows) in &by_date {
+            for chunk in rows.chunks(500) {
+                let mut query =
+                    QueryBuilder::<Postgres>::new("SELECT id FROM file_list WHERE date = ");
+                query.push_bind(date_key);
+                query.push(" AND (");
+                let mut clauses = query.separated(" OR ");
+                for (id, index_generation, index_size) in chunk {
+                    clauses
+                        .push("(id = ")
+                        .push_bind_unseparated(*id)
+                        .push_unseparated(" AND index_generation = ")
+                        .push_bind_unseparated(*index_generation)
+                        .push_unseparated(" AND index_size = ")
+                        .push_bind_unseparated(*index_size)
+                        .push_unseparated(")");
+                }
+                clauses.push_unseparated(") FOR UPDATE");
+                matched += query.build().fetch_all(&mut *tx).await?.len();
+            }
+        }
+        if matched != expected.len() {
+            tx.rollback().await?;
+            return Err(Error::FileGenerationConflict(format!(
+                "dump expected {} source rows but matched {matched}",
+                expected.len()
+            )));
+        }
+
         DB_QUERY_NUMS
             .with_label_values(&["insert", "file_list"])
             .inc();
-        if let Err(e) = sqlx::query(
+        sqlx::query(
             r#"INSERT INTO file_list
-              (account, org, stream, date, file, deleted, min_ts, max_ts, records, original_size, compressed_size, index_size, bloom_ver, flattened, updated_at)
+              (account, org, stream, date, file, deleted, min_ts, max_ts, records, original_size, compressed_size, index_size, index_generation, bloom_ver, flattened, updated_at)
             VALUES
-              ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
-            ON CONFLICT DO NOTHING"#
-                )
-                .bind(&dump_file.account)
-                .bind(org_id)
-                .bind(stream_key)
-                .bind(date_key)
-                .bind(file_name)
-                .bind(false)
-                .bind(meta.min_ts)
-                .bind(meta.max_ts)
-                .bind(meta.records)
-                .bind(meta.original_size)
-                .bind(meta.compressed_size)
-                .bind(meta.index_size)
-                .bind(meta.bloom_ver)
-                .bind(meta.flattened)
-                .bind(now_ts)
-                .execute(&mut *tx).await
-        {
-            if let Err(e) = tx.rollback().await {
-                log::error!(
-                    "[POSTGRES] rollback file_list update dump error: {e}",
-                );
-            }
-            return Err(e.into());
-        }
+              ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+            ON CONFLICT DO NOTHING"#,
+        )
+        .bind(&dump_file.account)
+        .bind(org_id)
+        .bind(stream_key)
+        .bind(date_key)
+        .bind(file_name)
+        .bind(false)
+        .bind(meta.min_ts)
+        .bind(meta.max_ts)
+        .bind(meta.records)
+        .bind(meta.original_size)
+        .bind(meta.compressed_size)
+        .bind(meta.index_size)
+        .bind(meta.index_generation)
+        .bind(meta.bloom_ver)
+        .bind(meta.flattened)
+        .bind(now_ts)
+        .execute(&mut *tx)
+        .await?;
 
-        // delete the dumped ids from file_list table
-        for chunk in dumped_ids.chunks(get_config().compact.file_list_deleted_batch_size) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let ids = chunk
-                .iter()
-                .map(|id| id.to_string())
-                .collect::<Vec<String>>()
-                .join(",");
-            let query_str = format!("DELETE FROM file_list WHERE id IN ({ids})");
-            DB_QUERY_NUMS
-                .with_label_values(&["delete_by_ids", "file_list"])
-                .inc();
-            let start = std::time::Instant::now();
-            let res = sqlx::query(&query_str).execute(&mut *tx).await;
-            let time = start.elapsed().as_secs_f64();
-            DB_QUERY_TIME
-                .with_label_values(&["delete_by_ids", "file_list"])
-                .observe(time);
-            if let Err(e) = res {
-                if let Err(e) = tx.rollback().await {
-                    log::error!("[POSTGRES] rollback file_list update dump error: {e}");
+        for (date_key, rows) in &by_date {
+            for chunk in rows.chunks(500) {
+                let mut query =
+                    QueryBuilder::<Postgres>::new("DELETE FROM file_list WHERE date = ");
+                query.push_bind(date_key);
+                query.push(" AND (");
+                let mut clauses = query.separated(" OR ");
+                for (id, index_generation, index_size) in chunk {
+                    clauses
+                        .push("(id = ")
+                        .push_bind_unseparated(*id)
+                        .push_unseparated(" AND index_generation = ")
+                        .push_bind_unseparated(*index_generation)
+                        .push_unseparated(" AND index_size = ")
+                        .push_bind_unseparated(*index_size)
+                        .push_unseparated(")");
                 }
-                return Err(e.into());
+                clauses.push_unseparated(")");
+                let deleted = query.build().execute(&mut *tx).await?.rows_affected() as usize;
+                if deleted != chunk.len() {
+                    tx.rollback().await?;
+                    return Err(Error::FileGenerationConflict(format!(
+                        "dump delete expected {} source rows but matched {deleted}",
+                        chunk.len()
+                    )));
+                }
             }
         }
-
-        if let Err(e) = tx.commit().await {
-            log::error!("[POSTGRES] commit file_list dump update error: {e}");
-            return Err(e.into());
-        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -236,7 +409,7 @@ impl super::FileList for PostgresFileList {
             // we don't care the id here, because the id is from file_list table not for this table
             let mut tx = pool.begin().await?;
             let mut query_builder: QueryBuilder<Postgres> = QueryBuilder::new(
-                "INSERT INTO file_list_deleted (account, org, stream, date, file, index_file, flattened, created_at)",
+                "INSERT INTO file_list_deleted (account, org, stream, date, file, index_generation, index_file, flattened, created_at)",
             );
             query_builder.push_values(files, |mut b, item| {
                 let (stream_key, date_key, file_name) =
@@ -246,6 +419,7 @@ impl super::FileList for PostgresFileList {
                     .push_bind(stream_key)
                     .push_bind(date_key)
                     .push_bind(file_name)
+                    .push_bind(item.index_generation)
                     .push_bind(item.index_file)
                     .push_bind(item.flattened)
                     .push_bind(created_at);
@@ -337,7 +511,7 @@ impl super::FileList for PostgresFileList {
         let start = std::time::Instant::now();
         let ret = sqlx::query_as::<_, super::FileRecord>(
             r#"
-SELECT min_ts, max_ts, records, original_size, compressed_size, index_size, bloom_ver, flattened, file, date
+SELECT min_ts, max_ts, records, original_size, compressed_size, index_size, index_generation, bloom_ver, flattened, file, date
     FROM file_list WHERE stream = $1 AND date = $2 AND file = $3;
             "#,
         )
@@ -351,6 +525,17 @@ SELECT min_ts, max_ts, records, original_size, compressed_size, index_size, bloo
             .with_label_values(&["get", "file_list"])
             .observe(time);
         Ok(FileMeta::from(&ret?))
+    }
+
+    async fn get_index_coverage_file(&self, file: &FileKey) -> Result<Option<FileKey>> {
+        let (stream_key, date_key, file_name) = super::index_data_key_columns(file)?;
+        let record = sqlx::query_as::<_, super::FileRecord>(super::INDEX_COVERAGE_FILE_SQL)
+            .bind(stream_key)
+            .bind(date_key)
+            .bind(file_name)
+            .fetch_optional(&*CLIENT)
+            .await?;
+        Ok(record.as_ref().map(FileKey::from))
     }
 
     async fn contains(&self, file: &str) -> Result<bool> {
@@ -379,25 +564,6 @@ SELECT min_ts, max_ts, records, original_size, compressed_size, index_size, bloo
         Ok(!ret.unwrap().is_empty())
     }
 
-    async fn update_flattened(&self, file: &str, flattened: bool) -> Result<()> {
-        let pool = CLIENT.clone();
-        let (stream_key, date_key, file_name) =
-            parse_file_key_columns(file).map_err(|e| Error::Message(e.to_string()))?;
-        DB_QUERY_NUMS
-            .with_label_values(&["update", "file_list"])
-            .inc();
-        sqlx::query(
-            r#"UPDATE file_list SET flattened = $1 WHERE stream = $2 AND date = $3 AND file = $4;"#,
-        )
-        .bind(flattened)
-        .bind(stream_key)
-        .bind(date_key)
-        .bind(file_name)
-        .execute(&pool)
-        .await?;
-        Ok(())
-    }
-
     async fn update_compressed_size(&self, file: &str, size: i64) -> Result<()> {
         let pool = CLIENT.clone();
         let (stream_key, date_key, file_name) =
@@ -417,23 +583,238 @@ SELECT min_ts, max_ts, records, original_size, compressed_size, index_size, bloo
         Ok(())
     }
 
-    async fn update_bloom_ver(&self, ids: &[i64], bloom_ver: i64) -> Result<()> {
-        if ids.is_empty() {
-            return Ok(());
+    async fn stage_index_generation(&self, file: &FileKey, retired_at: i64) -> Result<i64> {
+        let (stream_key, date_key, file_name) = super::index_data_key_columns(file)?;
+        let org_id = stream_key.split('/').next().unwrap();
+        let mut tx = CLIENT.begin().await?;
+        let generation: i64 = sqlx::query_scalar(
+            r#"INSERT INTO file_list_deleted
+               (account, org, stream, date, file, index_generation, index_file, flattened, created_at)
+               VALUES ($1, $2, $3, $4, $5, 0, true, false, $6) RETURNING id;"#,
+        )
+        .bind(&file.account)
+        .bind(org_id)
+        .bind(&stream_key)
+        .bind(&date_key)
+        .bind(&file_name)
+        .bind(retired_at)
+        .fetch_one(&mut *tx)
+        .await?;
+        if generation <= 0 {
+            return Err(Error::InvalidFileMeta(
+                "invalid staged index identity".to_string(),
+            ));
+        }
+        sqlx::query("UPDATE file_list_deleted SET index_generation = id WHERE id = $1;")
+            .bind(generation)
+            .execute(&mut *tx)
+            .await?;
+        // Do not expose an outcome-ambiguous reservation to an uploader.
+        // If COMMIT reached the database, cleanup owns the dangling intent.
+        tx.commit().await?;
+        Ok(generation)
+    }
+
+    async fn publish_index_generation(
+        &self,
+        file: &FileKey,
+        new_index_size: i64,
+        new_generation: i64,
+        retired_at: i64,
+    ) -> Result<bool> {
+        if new_index_size < 0 || new_generation <= 0 {
+            return Err(Error::InvalidFileMeta(format!(
+                "invalid index state size={new_index_size} generation={new_generation} for file: {}",
+                file.key
+            )));
+        }
+        if new_generation == file.meta.index_generation {
+            return Err(Error::InvalidFileMeta(format!(
+                "immutable index generation transition {} -> {new_generation} is invalid for {}",
+                file.meta.index_generation, file.key
+            )));
         }
         let pool = CLIENT.clone();
-        // Use ANY($2) with a bigint array — postgres handles arbitrary length
-        // without needing chunking, and the partition pruning works on the
-        // file_list_*_pkey index.
+        let (stream_key, date_key, file_name) = super::index_data_key_columns(file)?;
         DB_QUERY_NUMS
             .with_label_values(&["update", "file_list"])
             .inc();
-        sqlx::query("UPDATE file_list SET bloom_ver = $1 WHERE id = ANY($2)")
-            .bind(bloom_ver)
-            .bind(ids)
-            .execute(&pool)
+        let mut tx = pool.begin().await?;
+        // Lock/consume the ticket before the file row. Cleanup takes the same
+        // row lock before converting it to an irrevocable exact-key tombstone.
+        let consumed = sqlx::query(
+            r#"DELETE FROM file_list_deleted
+               WHERE id = $4 AND stream = $1 AND date = $2 AND file = $3
+                 AND index_generation = $4 AND index_file = true;"#,
+        )
+        .bind(&stream_key)
+        .bind(&date_key)
+        .bind(&file_name)
+        .bind(new_generation)
+        .execute(&mut *tx)
+        .await?;
+        if consumed.rows_affected() != 1 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let result = sqlx::query(
+            r#"UPDATE file_list
+               SET index_size = $1, index_generation = $2, bloom_ver = 0, updated_at = $3
+               WHERE stream = $4 AND date = $5 AND file = $6
+                 AND index_size = $7 AND index_generation = $8;"#,
+        )
+        .bind(new_index_size)
+        .bind(new_generation)
+        .bind(now_micros())
+        .bind(&stream_key)
+        .bind(&date_key)
+        .bind(&file_name)
+        .bind(file.meta.index_size)
+        .bind(file.meta.index_generation)
+        .execute(&mut *tx)
+        .await?;
+        if result.rows_affected() != 1 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        if file.meta.index_size > 0 && new_generation != file.meta.index_generation {
+            let retired_key = config::vix_sidecar_key(&file.key, file.meta.index_generation)
+                .ok_or_else(|| Error::Message(format!("invalid indexed file key: {}", file.key)))?;
+            let (retired_stream, retired_date, retired_file) =
+                parse_file_key_columns(&retired_key).map_err(|e| Error::Message(e.to_string()))?;
+            let org_id = retired_stream[..retired_stream.find('/').unwrap()].to_string();
+            sqlx::query(
+                r#"INSERT INTO file_list_deleted
+                   (account, org, stream, date, file, index_generation, index_file, flattened, created_at)
+                   VALUES ($1, $2, $3, $4, $5, 0, false, false, $6);"#,
+            )
+            .bind(&file.account)
+            .bind(org_id)
+            .bind(retired_stream)
+            .bind(retired_date)
+            .bind(retired_file)
+            .bind(retired_at)
+            .execute(&mut *tx)
             .await?;
-        Ok(())
+        }
+        match tx.commit().await {
+            Ok(()) => Ok(true),
+            Err(commit_error) => {
+                // PostgreSQL may report a connection failure after COMMIT
+                // reached the server. Re-read through the authoritative
+                // writer pool before declaring publication failed.
+                match sqlx::query_as::<_, (i64, i64)>(
+                    r#"SELECT index_size, index_generation FROM file_list
+                       WHERE stream = $1 AND date = $2 AND file = $3;"#,
+                )
+                .bind(&stream_key)
+                .bind(&date_key)
+                .bind(&file_name)
+                .fetch_optional(&pool)
+                .await
+                {
+                    Ok(Some((size, generation)))
+                        if size == new_index_size && generation == new_generation =>
+                    {
+                        log::warn!(
+                            "[POSTGRES] reconciled outcome-ambiguous sidecar generation commit \
+                             for {} at generation {new_generation}",
+                            file.key
+                        );
+                        Ok(true)
+                    }
+                    Ok(_) => Err(commit_error.into()),
+                    Err(reconcile_error) => {
+                        log::error!(
+                            "[POSTGRES] sidecar generation commit for {} failed ambiguously and \
+                             authoritative reconciliation failed: {reconcile_error}",
+                            file.key
+                        );
+                        Err(commit_error.into())
+                    }
+                }
+            }
+        }
+    }
+
+    async fn update_bloom_ver(&self, expected: &[(i64, i64, i64)], bloom_ver: i64) -> Result<u64> {
+        if expected.is_empty() {
+            return Ok(0);
+        }
+        let pool = CLIENT.clone();
+        let mut updated = 0;
+        for chunk in expected.chunks(500) {
+            let mut query = QueryBuilder::<Postgres>::new("UPDATE file_list SET bloom_ver = ");
+            query
+                .push_bind(bloom_ver)
+                .push(" WHERE bloom_ver = 0 AND (");
+            let mut clauses = query.separated(" OR ");
+            for (id, index_generation, index_size) in chunk {
+                clauses
+                    .push("(id = ")
+                    .push_bind_unseparated(*id)
+                    .push_unseparated(" AND index_generation = ")
+                    .push_bind_unseparated(*index_generation)
+                    .push_unseparated(" AND index_size = ")
+                    .push_bind_unseparated(*index_size)
+                    .push_unseparated(")");
+            }
+            clauses.push_unseparated(")");
+            DB_QUERY_NUMS
+                .with_label_values(&["update", "file_list"])
+                .inc();
+            updated += query.build().execute(&pool).await?.rows_affected();
+        }
+        Ok(updated)
+    }
+
+    async fn update_bloom_ver_from(
+        &self,
+        org_id: &str,
+        stream_type: StreamType,
+        stream_name: &str,
+        date: &str,
+        expected: &[(i64, i64, i64)],
+        from: i64,
+        to: i64,
+    ) -> Result<u64> {
+        if expected.is_empty() {
+            return Ok(0);
+        }
+        let stream_key = format!("{org_id}/{stream_type}/{stream_name}");
+        let pool = CLIENT.clone();
+        let mut updated = 0;
+        for chunk in expected.chunks(500) {
+            // one (stream, date) partition; the CAS on the old version keeps a
+            // concurrent heal's re-pend (bloom_ver = 0) untouched
+            let mut query = QueryBuilder::<Postgres>::new("UPDATE file_list SET bloom_ver = ");
+            query
+                .push_bind(to)
+                .push(" WHERE stream = ")
+                .push_bind(stream_key.clone())
+                .push(" AND date = ")
+                .push_bind(date.to_string())
+                .push(" AND bloom_ver = ")
+                .push_bind(from)
+                .push(" AND (");
+            let mut clauses = query.separated(" OR ");
+            for (id, index_generation, index_size) in chunk {
+                clauses
+                    .push("(id = ")
+                    .push_bind_unseparated(*id)
+                    .push_unseparated(" AND index_generation = ")
+                    .push_bind_unseparated(*index_generation)
+                    .push_unseparated(" AND index_size = ")
+                    .push_bind_unseparated(*index_size)
+                    .push_unseparated(")");
+            }
+            clauses.push_unseparated(")");
+            DB_QUERY_NUMS
+                .with_label_values(&["update", "file_list"])
+                .inc();
+            updated += query.build().execute(&pool).await?.rows_affected();
+        }
+        Ok(updated)
     }
 
     async fn bloom_ver_referenced(
@@ -475,7 +856,6 @@ SELECT min_ts, max_ts, records, original_size, compressed_size, index_size, bloo
         stream_name: &str,
         _time_level: PartitionTimeLevel,
         time_range: (i64, i64),
-        flattened: Option<bool>,
     ) -> Result<Vec<FileKey>> {
         let start = std::time::Instant::now();
         let stream_key = format!("{org_id}/{stream_type}/{stream_name}");
@@ -484,23 +864,12 @@ SELECT min_ts, max_ts, records, original_size, compressed_size, index_size, bloo
         DB_QUERY_NUMS
             .with_label_values(&["query", "file_list"])
             .inc();
-        let ret = if let Some(flattened) = flattened {
-            sqlx::query_as::<_, super::FileRecord>(
-                r#"
-SELECT id, account, stream, date, file, deleted, min_ts, max_ts, records, original_size, compressed_size, index_size, bloom_ver, flattened
-    FROM file_list
-    WHERE stream = $1 AND flattened = $2 LIMIT 1000;
-                "#
-                )
-                .bind(stream_key)
-                .bind(flattened)
-                .fetch_all(&pool).await
-        } else {
+        let ret = {
             let (time_start, time_end) = time_range;
             let max_ts_upper_bound = super::calculate_max_ts_upper_bound(time_end, stream_type);
             let (date_from, date_to) = derive_date_range(time_start, time_end);
             let sql = r#"
-SELECT id, account, stream, date, file, min_ts, max_ts, records, original_size, compressed_size, index_size, bloom_ver, flattened
+SELECT id, account, stream, date, file, min_ts, max_ts, records, original_size, compressed_size, index_size, index_generation, bloom_ver, flattened
     FROM file_list
     WHERE stream = $1 AND max_ts >= $2 AND max_ts <= $3 AND min_ts <= $4 AND date >= $5 AND date < $6;
                 "#;
@@ -528,6 +897,7 @@ SELECT id, account, stream, date, file, min_ts, max_ts, records, original_size, 
         stream_type: StreamType,
         stream_name: &str,
         date_range: (String, String),
+        include_oversize: bool,
     ) -> Result<Vec<FileKey>> {
         let start = std::time::Instant::now();
         let (date_start, date_end) = date_range;
@@ -542,17 +912,22 @@ SELECT id, account, stream, date, file, min_ts, max_ts, records, original_size, 
             .inc();
 
         let cfg = get_config();
-        let max_size = cfg.compact.max_file_size as i64 * 95 / 100;
+        let (max_size, max_compressed_size) = cfg
+            .compact
+            .merge_size_limits()
+            .query_limits(include_oversize);
         let sql = r#"
-SELECT id, account, stream, date, file, min_ts, max_ts, records, original_size, compressed_size, index_size, bloom_ver, flattened
+SELECT id, account, stream, date, file, min_ts, max_ts, records, original_size, compressed_size, index_size, index_generation, bloom_ver, flattened
     FROM file_list
-    WHERE stream = $1 AND date >= $2 AND date <= $3 AND original_size <= $4;
+    WHERE stream = $1 AND date >= $2 AND date <= $3 AND original_size <= $4
+        AND compressed_size <= $5;
                 "#;
         let ret = sqlx::query_as::<_, super::FileRecord>(sql)
             .bind(stream_key)
             .bind(date_start)
             .bind(date_end)
             .bind(max_size)
+            .bind(max_compressed_size)
             .fetch_all(&pool)
             .await;
         let time = start.elapsed().as_secs_f64();
@@ -631,7 +1006,7 @@ SELECT id, account, stream, date, file, min_ts, max_ts, records, original_size, 
         stream_type: StreamType,
         stream_name: &str,
         date: &str,
-    ) -> Result<Vec<FileKey>> {
+    ) -> Result<Vec<super::FileRecord>> {
         let start = std::time::Instant::now();
         let stream_key = format!("{org_id}/{stream_type}/{stream_name}");
 
@@ -640,8 +1015,11 @@ SELECT id, account, stream, date, file, min_ts, max_ts, records, original_size, 
             .with_label_values(&["query_for_bloom", "file_list"])
             .inc();
 
+        // the whole hour (one (stream, date) partition): pending AND stamped
+        // rows — the assembler decides its regroup triggers and the chunk
+        // consolidation from these
         let sql = r#"
-SELECT id, account, stream, date, file, records, index_size FROM file_list WHERE stream = $1 AND date = $2 AND index_size > 0 AND bloom_ver = 0;
+SELECT id, account, stream, date, file, records, index_size, index_generation, compressed_size, bloom_ver, updated_at FROM file_list WHERE stream = $1 AND date = $2 AND index_size > 0;
                 "#;
         let ret = sqlx::query_as::<_, super::FileRecord>(sql)
             .bind(stream_key)
@@ -652,7 +1030,109 @@ SELECT id, account, stream, date, file, records, index_size FROM file_list WHERE
         DB_QUERY_TIME
             .with_label_values(&["query_for_bloom", "file_list"])
             .observe(time);
-        Ok(ret?.iter().map(|r| r.into()).collect())
+        Ok(ret?)
+    }
+
+    async fn query_bloom_pending_buckets(
+        &self,
+        before_date: &str,
+        limit: i64,
+    ) -> Result<Vec<(String, String)>> {
+        let start = std::time::Instant::now();
+        let pool = CLIENT_RO.clone();
+        DB_QUERY_NUMS
+            .with_label_values(&["query_bloom_pending_buckets", "file_list"])
+            .inc();
+        let sql = r#"
+SELECT stream, date FROM file_list WHERE index_size > 0 AND bloom_ver = 0 AND date < $1 GROUP BY stream, date ORDER BY date DESC LIMIT $2;
+                "#;
+        let ret: Vec<(String, String)> = sqlx::query_as::<_, (String, String)>(sql)
+            .bind(before_date)
+            .bind(limit)
+            .fetch_all(&pool)
+            .await?;
+        DB_QUERY_TIME
+            .with_label_values(&["query_bloom_pending_buckets", "file_list"])
+            .observe(start.elapsed().as_secs_f64());
+        Ok(ret)
+    }
+
+    async fn query_bloom_aged_pending_buckets(
+        &self,
+        before_date: &str,
+        aged_before: i64,
+        limit: i64,
+    ) -> Result<Vec<(String, String)>> {
+        let start = std::time::Instant::now();
+        let pool = CLIENT_RO.clone();
+        DB_QUERY_NUMS
+            .with_label_values(&["query_bloom_aged_pending_buckets", "file_list"])
+            .inc();
+        let sql = r#"
+SELECT stream, date FROM file_list
+WHERE index_size > 0 AND bloom_ver = 0 AND date < $1 AND updated_at > 0
+GROUP BY stream, date HAVING MIN(updated_at) < $2
+ORDER BY MIN(updated_at) LIMIT $3;
+                "#;
+        let ret: Vec<(String, String)> = sqlx::query_as::<_, (String, String)>(sql)
+            .bind(before_date)
+            .bind(aged_before)
+            .bind(limit)
+            .fetch_all(&pool)
+            .await?;
+        DB_QUERY_TIME
+            .with_label_values(&["query_bloom_aged_pending_buckets", "file_list"])
+            .observe(start.elapsed().as_secs_f64());
+        Ok(ret)
+    }
+
+    async fn query_bloom_fragmented_buckets(
+        &self,
+        before_date: &str,
+        max_versions: i64,
+        small_members: i64,
+        limit: i64,
+    ) -> Result<Vec<(String, String)>> {
+        let start = std::time::Instant::now();
+        let pool = CLIENT_RO.clone();
+        DB_QUERY_NUMS
+            .with_label_values(&["query_bloom_fragmented_buckets", "file_list"])
+            .inc();
+        let ret = bloom_fragmented_buckets(&pool, before_date, max_versions, small_members, limit)
+            .await?;
+        DB_QUERY_TIME
+            .with_label_values(&["query_bloom_fragmented_buckets", "file_list"])
+            .observe(start.elapsed().as_secs_f64());
+        Ok(ret)
+    }
+
+    async fn query_bloom_heal_candidates(
+        &self,
+        before_date: &str,
+        before_ver: i64,
+        limit: i64,
+    ) -> Result<Vec<(String, String, i64)>> {
+        let start = std::time::Instant::now();
+        let pool = CLIENT_RO.clone();
+        DB_QUERY_NUMS
+            .with_label_values(&["query_bloom_heal_candidates", "file_list"])
+            .inc();
+        let sql = r#"
+SELECT stream, date, bloom_ver FROM file_list
+WHERE index_size > 0 AND bloom_ver > 0 AND bloom_ver < $2 AND date < $1
+GROUP BY stream, date, bloom_ver
+ORDER BY date DESC, bloom_ver LIMIT $3;
+                "#;
+        let ret: Vec<(String, String, i64)> = sqlx::query_as::<_, (String, String, i64)>(sql)
+            .bind(before_date)
+            .bind(before_ver)
+            .bind(limit)
+            .fetch_all(&pool)
+            .await?;
+        DB_QUERY_TIME
+            .with_label_values(&["query_bloom_heal_candidates", "file_list"])
+            .observe(start.elapsed().as_secs_f64());
+        Ok(ret)
     }
 
     async fn query_by_ids(
@@ -663,48 +1143,22 @@ SELECT id, account, stream, date, file, records, index_size FROM file_list WHERE
         if ids.is_empty() {
             return Ok(Vec::default());
         }
-        let mut ret = Vec::new();
-        let pool = CLIENT_RO.clone();
-
-        // Derive a date filter from the time range to enable partition pruning.
-        // Without it, planning must open and lock every partition and execution
-        // probes every partition's id index. Measured on 2.7B rows / 384 daily
-        // partitions: ~110ms per call without the filter vs 1.2~2.9ms with it.
-        let date_filter = match time_range {
+        // The date range prunes partitions outside the query window; without
+        // it every partition's id index is probed.
+        let date_range = match time_range {
             Some((time_start, time_end)) if time_start > 0 && time_end >= time_start => {
-                let (date_from, date_to) = derive_date_range(time_start, time_end);
-                format!(" AND date >= '{date_from}' AND date < '{date_to}'")
+                Some(derive_date_range(time_start, time_end))
             }
-            _ => String::new(),
+            _ => None,
         };
-
-        for chunk in ids.chunks(get_config().compact.file_list_deleted_batch_size) {
-            if chunk.is_empty() {
-                continue;
-            }
-            let ids = chunk
-                .iter()
-                .map(|id| id.to_string())
-                .collect::<Vec<String>>()
-                .join(",");
-            let query_str = format!(
-                "SELECT id, account, stream, date, file, min_ts, max_ts, records, original_size, compressed_size, index_size, bloom_ver FROM file_list WHERE id IN ({ids}){date_filter}"
-            );
-            DB_QUERY_NUMS
-                .with_label_values(&["query_by_ids", "file_list"])
-                .inc();
-            let start = std::time::Instant::now();
-            let res = sqlx::query_as::<_, super::FileRecord>(&query_str)
-                .fetch_all(&pool)
-                .await;
-            let time = start.elapsed().as_secs_f64();
-            DB_QUERY_TIME
-                .with_label_values(&["query_by_ids", "file_list"])
-                .observe(time);
-            ret.extend_from_slice(&res?);
-        }
-
-        Ok(ret.iter().map(|r| r.into()).collect())
+        let records = query_records_by_ids(
+            &CLIENT_RO,
+            ids,
+            date_range.as_ref(),
+            QUERY_BY_IDS_BATCH_SIZE,
+        )
+        .await?;
+        Ok(records.iter().map(|r| r.into()).collect())
     }
 
     async fn query_ids(
@@ -714,6 +1168,8 @@ SELECT id, account, stream, date, file, records, index_size FROM file_list WHERE
         stream_name: &str,
         time_range: (i64, i64),
     ) -> Result<Vec<super::FileId>> {
+        use config::metrics::file_list::{Backend, Phase, inherit, record_pool};
+
         let start = std::time::Instant::now();
         let (time_start, time_end) = time_range;
         let stream_key = format!("{org_id}/{stream_type}/{stream_name}");
@@ -739,14 +1195,21 @@ SELECT id, account, stream, date, file, records, index_size FROM file_list WHERE
 
         for (time_start, time_end) in day_partitions {
             let stream_key = stream_key.clone();
-            tasks.push(tokio::task::spawn(async move {
+            tasks.push(tokio::task::spawn(inherit(async move {
                 let pool = CLIENT_RO.clone();
                 DB_QUERY_NUMS
                 .with_label_values(&["query_ids", "file_list"])
                 .inc();
                 let max_ts_upper_bound = super::calculate_max_ts_upper_bound(time_end, stream_type);
                 let (date_from, date_to) = derive_date_range(time_start, time_end);
-                let query = "SELECT id, records, original_size FROM file_list WHERE stream = $1 AND max_ts >= $2 AND max_ts <= $3 AND min_ts < $4 AND date >= $5 AND date < $6;";
+                let query = "SELECT id, records, original_size, bloom_ver FROM file_list WHERE stream = $1 AND max_ts >= $2 AND max_ts <= $3 AND min_ts < $4 AND date >= $5 AND date < $6;";
+                record_pool(Backend::Postgres, pool.size(), pool.num_idle());
+                let mut connection = {
+                    let _acquire_timer = Phase::SnapshotAcquire.start();
+                    pool.acquire().await?
+                };
+                record_pool(Backend::Postgres, pool.size(), pool.num_idle());
+                let _sql_timer = Phase::SnapshotSql.start();
                 sqlx::query_as::<_, super::FileId>(query)
                 .bind(stream_key)
                 .bind(time_start)
@@ -754,11 +1217,12 @@ SELECT id, account, stream, date, file, records, index_size FROM file_list WHERE
                 .bind(time_end)
                 .bind(date_from)
                 .bind(date_to)
-                .fetch_all(&pool)
+                .fetch_all(&mut *connection)
                 .await
-            }));
+            })));
         }
 
+        let _collect_timer = Phase::SnapshotCollect.start();
         let mut rets = Vec::new();
         for task in tasks {
             match task.await {
@@ -774,6 +1238,88 @@ SELECT id, account, stream, date, file, records, index_size FROM file_list WHERE
         let time = start.elapsed().as_secs_f64();
         DB_QUERY_TIME
             .with_label_values(&["query_ids", "file_list"])
+            .observe(time);
+        Ok(rets)
+    }
+
+    async fn query_ids_with_file(
+        &self,
+        org_id: &str,
+        stream_type: StreamType,
+        stream_name: &str,
+        time_range: (i64, i64),
+    ) -> Result<Vec<super::FileIdWithFile>> {
+        use config::metrics::file_list::{Backend, Phase, inherit, record_pool};
+
+        let start = std::time::Instant::now();
+        let (time_start, time_end) = time_range;
+        let stream_key = format!("{org_id}/{stream_type}/{stream_name}");
+
+        let day_partitions = if time_end - time_start <= DAY_MICRO_SECS
+            || time_end - time_start > DAY_MICRO_SECS * 30
+            || !get_config().compact.file_list_multi_thread
+        {
+            vec![(time_start, time_end)]
+        } else {
+            let mut partitions = Vec::new();
+            let mut start = time_start;
+            while start < time_end {
+                let end_of_day = std::cmp::min(end_of_the_day(start), time_end);
+                partitions.push((start, end_of_day));
+                start = end_of_day + 1;
+            }
+            partitions
+        };
+        log::debug!("file_list day_partitions: {day_partitions:?}");
+
+        let mut tasks = Vec::with_capacity(day_partitions.len());
+
+        for (time_start, time_end) in day_partitions {
+            let stream_key = stream_key.clone();
+            tasks.push(tokio::task::spawn(inherit(async move {
+                let pool = CLIENT_RO.clone();
+                DB_QUERY_NUMS
+                    .with_label_values(&["query_ids_with_file", "file_list"])
+                    .inc();
+                let max_ts_upper_bound =
+                    super::calculate_max_ts_upper_bound(time_end, stream_type);
+                let (date_from, date_to) = derive_date_range(time_start, time_end);
+                let query = "SELECT id, file, records, original_size, bloom_ver FROM file_list WHERE stream = $1 AND max_ts >= $2 AND max_ts <= $3 AND min_ts < $4 AND date >= $5 AND date < $6;";
+                record_pool(Backend::Postgres, pool.size(), pool.num_idle());
+                let mut connection = {
+                    let _acquire_timer = Phase::SnapshotAcquire.start();
+                    pool.acquire().await?
+                };
+                record_pool(Backend::Postgres, pool.size(), pool.num_idle());
+                let _sql_timer = Phase::SnapshotSql.start();
+                sqlx::query_as::<_, super::FileIdWithFile>(query)
+                    .bind(stream_key)
+                    .bind(time_start)
+                    .bind(max_ts_upper_bound)
+                    .bind(time_end)
+                    .bind(date_from)
+                    .bind(date_to)
+                    .fetch_all(&mut *connection)
+                    .await
+            })));
+        }
+
+        let _collect_timer = Phase::SnapshotCollect.start();
+        let mut rets = Vec::new();
+        for task in tasks {
+            match task.await {
+                Ok(Ok(r)) => rets.extend(r),
+                Ok(Err(e)) => {
+                    return Err(e.into());
+                }
+                Err(e) => {
+                    return Err(Error::Message(e.to_string()));
+                }
+            };
+        }
+        let time = start.elapsed().as_secs_f64();
+        DB_QUERY_TIME
+            .with_label_values(&["query_ids_with_file", "file_list"])
             .observe(time);
         Ok(rets)
     }
@@ -826,6 +1372,7 @@ SELECT id, account, stream, date, file, records, index_size FROM file_list WHERE
         stream_type: StreamType,
         stream_name: &str,
         time_range: (i64, i64),
+        include_lone_unindexed: bool,
     ) -> Result<Vec<String>> {
         let start = std::time::Instant::now();
         let (time_start, time_end) = time_range;
@@ -838,22 +1385,22 @@ SELECT id, account, stream, date, file, records, index_size FROM file_list WHERE
         let cfg = get_config();
         let max_ts_upper_bound = super::calculate_max_ts_upper_bound(time_end, stream_type);
         let (date_from, date_to) = derive_date_range(time_start, time_end);
-        let sql = r#"
-SELECT date
-    FROM file_list
-    WHERE stream = $1 AND max_ts >= $2 AND max_ts <= $3 AND min_ts <= $4 AND original_size <= $5 AND date >= $7 AND date < $8
-    GROUP BY date HAVING count(*) >= $6;
-            "#;
+        // Both active half-targets must fit, exactly complementing the
+        // planner's final-file predicate. Full-size healing fetches all sizes.
+        let limits = cfg.compact.merge_size_limits();
+        let sql = OLD_DATA_HOURS_SQL;
 
         let ret = sqlx::query(sql)
             .bind(stream_key)
             .bind(time_start)
             .bind(max_ts_upper_bound)
             .bind(time_end)
-            .bind(cfg.compact.max_file_size as i64 / 2)
+            .bind(limits.original / 2)
             .bind(cfg.compact.old_data_min_files)
             .bind(date_from)
             .bind(date_to)
+            .bind(include_lone_unindexed)
+            .bind(limits.candidate_compressed_limit())
             .fetch_all(&pool)
             .await?;
 
@@ -898,8 +1445,8 @@ SELECT date
         DB_QUERY_NUMS
             .with_label_values(&["select", "file_list_deleted"])
             .inc();
-        let items: Vec<FileListDeleted> = match sqlx::query_as::<_, super::FileDeletedRecord>(
-            r#"SELECT id, account, stream, date, file, index_file, flattened FROM file_list_deleted WHERE org = $1 AND created_at < $2 ORDER BY created_at ASC LIMIT $3;"#
+        let mut items: Vec<FileListDeleted> = match sqlx::query_as::<_, super::FileDeletedRecord>(
+            r#"SELECT id, account, stream, date, file, index_generation, index_file, flattened FROM file_list_deleted WHERE org = $1 AND created_at < $2 ORDER BY created_at ASC LIMIT $3 FOR UPDATE;"#
         )
         .bind(org_id)
         .bind(time_max)
@@ -912,6 +1459,7 @@ SELECT date
                     id: r.id,
                     account: r.account.to_string(),
                     file: format!("files/{}/{}/{}", r.stream, r.date, r.file),
+                    index_generation: r.index_generation,
                     index_file: r.index_file,
                     flattened: r.flattened,
                 })
@@ -925,6 +1473,33 @@ SELECT date
                 return Err(e.into());
             }
         };
+
+        for item in &mut items {
+            if !item.index_file || item.index_generation == 0 {
+                continue;
+            }
+            let exact_key =
+                config::vix_sidecar_key(&item.file, item.index_generation).ok_or_else(|| {
+                    Error::InvalidFileMeta(format!("invalid staged sidecar: {}", item.file))
+                })?;
+            let (_, _, exact_file) =
+                parse_file_key_columns(&exact_key).map_err(|e| Error::Message(e.to_string()))?;
+            // Keep the ID and row for retries, but irrevocably remove its
+            // eligibility for publication before handing the key to object GC.
+            sqlx::query(
+                r#"UPDATE file_list_deleted
+                   SET file = $1, index_generation = 0, index_file = false, flattened = false
+                   WHERE id = $2;"#,
+            )
+            .bind(exact_file)
+            .bind(item.id)
+            .execute(&mut *tx)
+            .await?;
+            item.file = exact_key;
+            item.index_generation = 0;
+            item.index_file = false;
+            item.flattened = false;
+        }
 
         // update file created_at to NOW to avoid these files being deleted again
         let ids = items.iter().map(|r| r.id.to_string()).collect::<Vec<_>>();
@@ -976,7 +1551,7 @@ SELECT date
             .with_label_values(&["select", "file_list_deleted"])
             .inc();
         let ret = sqlx::query_as::<_, super::FileDeletedRecord>(
-            r#"SELECT id, account, stream, date, file, index_file, flattened FROM file_list_deleted;"#,
+            r#"SELECT id, account, stream, date, file, index_generation, index_file, flattened FROM file_list_deleted;"#,
         )
         .fetch_all(&pool)
         .await?;
@@ -986,6 +1561,7 @@ SELECT date
                 id: r.id,
                 account: r.account.to_string(),
                 file: format!("files/{}/{}/{}", r.stream, r.date, r.file),
+                index_generation: r.index_generation,
                 index_file: r.index_file,
                 flattened: r.flattened,
             })
@@ -1304,23 +1880,51 @@ DO UPDATE SET
         DB_QUERY_NUMS
             .with_label_values(&["insert", "file_list_jobs"])
             .inc();
-        match
-            sqlx
-                ::query(
-                    "INSERT INTO file_list_jobs (org, stream, offsets, status, node, started_at, updated_at) VALUES ($1, $2, $3, $4, '', 0, 0) ON CONFLICT DO NOTHING;"
-                )
-                .bind(org_id)
-                .bind(&stream_key)
-                .bind(offset)
-                .bind(super::FileListJobStatus::Pending)
-                .execute(&mut *tx).await
+        match sqlx::query(
+            // A trigger that collides with an owned merge or dump must survive
+            // that worker's snapshot. Unowned DONE rows are resurrected
+            // immediately. Neither conflict path changes the active lease.
+            r#"INSERT INTO file_list_jobs
+    (org, stream, offsets, status, node, started_at, updated_at)
+VALUES ($1, $2, $3, $4, '', 0, 0)
+ON CONFLICT (stream, offsets) DO UPDATE SET
+    status = CASE
+        WHEN file_list_jobs.status = $6 AND file_list_jobs.node = '' THEN $4
+        ELSE file_list_jobs.status
+    END,
+    started_at = CASE
+        WHEN file_list_jobs.status = $6 AND file_list_jobs.node = '' THEN 0
+        ELSE file_list_jobs.started_at
+    END,
+    pending_after_run = CASE
+        WHEN file_list_jobs.status = $5 THEN true
+        WHEN file_list_jobs.status = $6 AND file_list_jobs.node = '' THEN false
+        ELSE file_list_jobs.pending_after_run
+    END,
+    pending_after_dump = CASE
+        WHEN file_list_jobs.status = $6 AND file_list_jobs.node = '' THEN false
+        WHEN file_list_jobs.status = $6 THEN true
+        ELSE file_list_jobs.pending_after_dump
+    END
+WHERE file_list_jobs.status IN ($5, $6);"#,
+        )
+        .bind(org_id)
+        .bind(&stream_key)
+        .bind(offset)
+        .bind(super::FileListJobStatus::Pending)
+        .bind(super::FileListJobStatus::Running)
+        .bind(super::FileListJobStatus::Done)
+        .execute(&mut *tx)
+        .await
         {
-            Err(sqlx::Error::Database(e)) => if !e.is_unique_violation() {
-                return Err(Error::Message(e.to_string()));
+            Err(sqlx::Error::Database(e)) => {
+                if !e.is_unique_violation() {
+                    return Err(Error::Message(e.to_string()));
+                }
             }
             Err(e) => {
                 return Err(e.into());
-            },
+            }
             Ok(_) => {}
         };
 
@@ -1345,13 +1949,16 @@ DO UPDATE SET
         let status = ret.try_get::<i64, &str>("status").unwrap_or_default();
         if id > 0
             && super::FileListJobStatus::from(status) == super::FileListJobStatus::Done
-            && let Err(e) =
-                sqlx::query("UPDATE file_list_jobs SET status = $1 WHERE status = $2 AND id = $3;")
-                    .bind(super::FileListJobStatus::Pending)
-                    .bind(super::FileListJobStatus::Done)
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await
+            && let Err(e) = sqlx::query(
+                "UPDATE file_list_jobs SET status = $1, node = '', started_at = 0, \
+                 pending_after_run = false, pending_after_dump = false \
+                 WHERE status = $2 AND node = '' AND id = $3;",
+            )
+            .bind(super::FileListJobStatus::Pending)
+            .bind(super::FileListJobStatus::Done)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
         {
             if let Err(e) = tx.rollback().await {
                 log::error!("[POSTGRES] rollback update job status error: {e}");
@@ -1365,209 +1972,228 @@ DO UPDATE SET
         Ok(id)
     }
 
+    async fn add_job_for_sweep(
+        &self,
+        org_id: &str,
+        stream_type: StreamType,
+        stream: &str,
+        offset: i64,
+    ) -> Result<i64> {
+        let cfg = get_config();
+        if cfg.compact.file_list_dump_enabled || cfg.compact.merge_debt_interval == 0 {
+            return self.add_job(org_id, stream_type, stream, offset).await;
+        }
+        let stream_key = format!("{org_id}/{stream_type}/{stream}");
+        let pool = CLIENT.clone();
+        let mut tx = pool.begin().await?;
+        DB_QUERY_NUMS
+            .with_label_values(&["insert", "file_list_jobs"])
+            .inc();
+        sqlx::query(super::ADD_SWEEP_JOB_SQL)
+            .bind(org_id)
+            .bind(&stream_key)
+            .bind(offset)
+            .bind(super::FileListJobStatus::Pending)
+            .bind(super::FileListJobStatus::Done)
+            .execute(&mut *tx)
+            .await?;
+        let id = sqlx::query_scalar::<_, i64>(
+            "SELECT id FROM file_list_jobs WHERE org = $1 AND stream = $2 AND offsets = $3;",
+        )
+        .bind(org_id)
+        .bind(&stream_key)
+        .bind(offset)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
     async fn get_pending_jobs(
         &self,
         node: &str,
         limit: i64,
-        fast_mode: bool,
+        order: super::FileListJobOrder,
+        min_offsets: Option<i64>,
+        max_offsets: Option<i64>,
     ) -> Result<Vec<super::MergeJobRecord>> {
-        // quick check without the advisory lock, if there are no pending jobs we can skip the
-        // locked transaction.
-        let pool = CLIENT_RO.clone();
-        let has_pending = sqlx::query("SELECT id FROM file_list_jobs WHERE status = $1 LIMIT 1;")
-            .bind(super::FileListJobStatus::Pending)
-            .fetch_optional(&pool)
-            .await?;
-        if has_pending.is_none() {
-            return Ok(Vec::new());
-        }
-
-        let pool = CLIENT.clone();
-        let mut tx = pool.begin().await?;
-        let lock_key = "file_list_jobs:get_pending_jobs";
-        let lock_id = config::utils::hash::gxhash::new().sum64(lock_key);
-        let lock_id = if lock_id > (i64::MAX as u64) {
-            (lock_id >> 1) as i64
-        } else {
-            lock_id as i64
+        // This must remain one autocommit statement. Racing claimers partition
+        // pending rows through row locks, and the generation returned here is
+        // the generation installed by the same atomic claim.
+        let order_sql = match order {
+            // DONE debt rows are resurrected in place, retaining their old
+            // ids. Completion/requeue stamps updated_at, so it is the true
+            // FIFO enqueue clock; id only breaks equal-time ties.
+            super::FileListJobOrder::EnqueueOldest => "updated_at ASC, id ASC",
+            // Fast mode still rotates work within the selected hour.
+            super::FileListJobOrder::OffsetNewest => "offsets DESC, updated_at ASC, id ASC",
         };
-        let lock_sql = format!("SELECT pg_advisory_xact_lock({lock_id})");
-        DB_QUERY_NUMS.with_label_values(&["get_lock", ""]).inc();
-        if let Err(e) = sqlx::query(&lock_sql).execute(&mut *tx).await {
-            if let Err(e) = tx.rollback().await {
-                log::error!("[POSTGRES] rollback get_pending_jobs error: {e}");
-            }
-            return Err(e.into());
-        }
-
-        DB_QUERY_NUMS
-            .with_label_values(&["select", "file_list_jobs"])
-            .inc();
-
-        // get pending jobs group by stream and order by num desc
-        let sql = if fast_mode {
-            r#"SELECT stream, id, 0::BIGINT AS num FROM file_list_jobs WHERE status = $1 ORDER BY offsets DESC LIMIT $2;"#
-        } else {
-            r#"
-    SELECT stream, max(id) as id, COUNT(*)::BIGINT AS num
-        FROM file_list_jobs
-        WHERE status = $1
-        GROUP BY stream
-        ORDER BY num DESC
-        LIMIT $2;"#
-        };
-        let ret = match sqlx::query_as::<_, super::MergeJobPendingRecord>(sql)
-            .bind(super::FileListJobStatus::Pending)
-            .bind(limit)
-            .fetch_all(&mut *tx)
-            .await
-        {
-            Ok(v) => v,
-            Err(e) => {
-                if let Err(e) = tx.rollback().await {
-                    log::error!("[POSTGRES] rollback get_pending_jobs for update error: {e}");
-                }
-                return Err(e.into());
-            }
-        };
-        // update jobs status to running
-        let ids = ret.iter().map(|r| r.id.to_string()).collect::<Vec<_>>();
-        if ids.is_empty() {
-            if let Err(e) = tx.rollback().await {
-                log::error!("[POSTGRES] rollback get_pending_jobs error: {e}");
-            }
-            return Ok(Vec::new());
-        }
         let sql = format!(
-            "UPDATE file_list_jobs SET status = $1, node = $2, started_at = $3, updated_at = $4 WHERE id IN ({});",
-            ids.join(",")
+            r#"UPDATE file_list_jobs
+SET status = $1,
+    node = $2,
+    started_at = $3,
+    updated_at = $3,
+    pending_after_run = false,
+    lease_generation = lease_generation + 1
+WHERE id IN (
+    SELECT id
+    FROM file_list_jobs
+    WHERE status = $4
+      AND updated_at <= $3
+      AND ($5::BIGINT IS NULL OR offsets >= $5)
+      AND ($6::BIGINT IS NULL OR offsets < $6)
+    ORDER BY {order_sql}
+    LIMIT $7
+    FOR UPDATE SKIP LOCKED
+)
+RETURNING id, stream, offsets, lease_generation;"#
         );
-        let now = config::utils::time::now_micros();
+        let pool = CLIENT.clone();
         DB_QUERY_NUMS
             .with_label_values(&["update", "file_list_jobs"])
             .inc();
-        if let Err(e) = sqlx::query(&sql)
+        let now = config::utils::time::now_micros();
+        let mut ret = sqlx::query_as::<_, super::MergeJobRecord>(&sql)
             .bind(super::FileListJobStatus::Running)
             .bind(node)
             .bind(now)
-            .bind(now)
-            .execute(&mut *tx)
-            .await
-        {
-            if let Err(e) = tx.rollback().await {
-                log::error!("[POSTGRES] rollback update file_list_jobs status error: {e}");
+            .bind(super::FileListJobStatus::Pending)
+            .bind(min_offsets)
+            .bind(max_offsets)
+            .bind(limit)
+            .fetch_all(&pool)
+            .await?;
+        // PostgreSQL does not guarantee RETURNING order.
+        match order {
+            super::FileListJobOrder::EnqueueOldest => ret.sort_unstable_by_key(|r| r.id),
+            super::FileListJobOrder::OffsetNewest => {
+                ret.sort_unstable_by_key(|r| (std::cmp::Reverse(r.offsets), r.id));
             }
-            return Err(e.into());
-        }
-        // get jobs by ids
-        DB_QUERY_NUMS
-            .with_label_values(&["select", "file_list_jobs"])
-            .inc();
-        let sql = format!(
-            "SELECT * FROM file_list_jobs WHERE id IN ({});",
-            ids.join(",")
-        );
-        let ret = match sqlx::query_as::<_, super::MergeJobRecord>(&sql)
-            .fetch_all(&mut *tx)
-            .await
-        {
-            Ok(v) => v,
-            Err(e) => {
-                if let Err(e) = tx.rollback().await {
-                    log::error!("[POSTGRES] rollback get_pending_jobs by ids error: {e}");
-                }
-                return Err(e.into());
-            }
-        };
-        if let Err(e) = tx.commit().await {
-            log::error!("[POSTGRES] commit for get_pending_jobs error: {e}");
-            return Err(e.into());
         }
         Ok(ret)
     }
 
-    async fn set_job_pending(
-        &self,
-        ids: &[i64],
-        offsets: i64,
-        stream: Option<&str>,
-    ) -> Result<u64> {
+    async fn reset_jobs_admin(&self, offsets: i64, stream: Option<&str>) -> Result<u64> {
         let pool = CLIENT.clone();
-        let mut conditions: Vec<String> = Vec::new();
-        if !ids.is_empty() {
-            conditions.push(format!(
-                "id IN ({})",
-                ids.iter()
-                    .map(|id| id.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ));
-        }
-        if offsets > 0 {
-            conditions.push(format!("offsets >= {offsets}"));
-        }
-        if let Some(stream) = stream {
-            conditions.push(format!("stream = '{stream}'"));
-        }
-        let sql = if conditions.is_empty() {
-            "UPDATE file_list_jobs SET status = $1;".to_string()
-        } else {
-            format!(
-                "UPDATE file_list_jobs SET status = $1 WHERE {};",
-                conditions.join(" AND ")
-            )
-        };
         DB_QUERY_NUMS
             .with_label_values(&["update", "file_list_jobs"])
             .inc();
-        let ret = sqlx::query(&sql)
-            .bind(super::FileListJobStatus::Pending)
-            .execute(&pool)
-            .await?;
+        let ret = sqlx::query(
+            r#"UPDATE file_list_jobs
+SET status = $1,
+    node = '',
+    updated_at = $4,
+    pending_after_run = false,
+    pending_after_dump = false,
+    lease_generation = lease_generation + 1
+WHERE ($2 <= 0 OR offsets >= $2)
+  AND ($3::VARCHAR IS NULL OR stream = $3);"#,
+        )
+        .bind(super::FileListJobStatus::Pending)
+        .bind(offsets)
+        .bind(stream)
+        .bind(config::utils::time::now_micros())
+        .execute(&pool)
+        .await?;
         Ok(ret.rows_affected())
     }
 
-    async fn set_job_done(&self, ids: &[i64]) -> Result<()> {
+    async fn touch_job_lease(
+        &self,
+        id: i64,
+        node: &str,
+        generation: i64,
+        expected_status: super::FileListJobStatus,
+    ) -> Result<bool> {
+        let pool = CLIENT.clone();
+        DB_QUERY_NUMS
+            .with_label_values(&["update", "file_list_jobs"])
+            .inc();
+        let ret = sqlx::query(
+            r#"UPDATE file_list_jobs
+SET updated_at = $1
+WHERE id = $2 AND node = $3 AND lease_generation = $4 AND status = $5;"#,
+        )
+        .bind(config::utils::time::now_micros())
+        .bind(id)
+        .bind(node)
+        .bind(generation)
+        .bind(expected_status)
+        .execute(&pool)
+        .await?;
+        Ok(ret.rows_affected() == 1)
+    }
+
+    async fn set_job_pending_owned(&self, id: i64, node: &str, generation: i64) -> Result<bool> {
+        self.set_job_pending_owned_not_before(
+            id,
+            node,
+            generation,
+            config::utils::time::now_micros(),
+        )
+        .await
+    }
+
+    async fn set_job_pending_owned_not_before(
+        &self,
+        id: i64,
+        node: &str,
+        generation: i64,
+        not_before: i64,
+    ) -> Result<bool> {
+        let pool = CLIENT.clone();
+        DB_QUERY_NUMS
+            .with_label_values(&["update", "file_list_jobs"])
+            .inc();
+        // `updated_at` is the pending FIFO clock (see get_pending_jobs): a
+        // future instant hides the row from claims until then. Only the
+        // pending claim reads the clock of a PENDING row — the stale-lease
+        // sweep and the done-cleanup look at running/done rows.
+        let ret = sqlx::query(
+            r#"UPDATE file_list_jobs
+SET status = $1, node = '', updated_at = $2, pending_after_dump = false
+WHERE id = $3 AND node = $4 AND lease_generation = $5 AND status = $6;"#,
+        )
+        .bind(super::FileListJobStatus::Pending)
+        .bind(not_before)
+        .bind(id)
+        .bind(node)
+        .bind(generation)
+        .bind(super::FileListJobStatus::Running)
+        .execute(&pool)
+        .await?;
+        Ok(ret.rows_affected() == 1)
+    }
+
+    async fn set_job_done_owned(&self, id: i64, node: &str, generation: i64) -> Result<bool> {
         let cfg = get_config();
         let pool = CLIENT.clone();
         DB_QUERY_NUMS
             .with_label_values(&["update", "file_list_jobs"])
             .inc();
-        let sql = format!(
-            "UPDATE file_list_jobs SET status = $1, updated_at = $2, dumped = $3, node = '' WHERE id IN ({});",
-            ids.iter()
-                .map(|id| id.to_string())
-                .collect::<Vec<_>>()
-                .join(",")
-        );
-        // if dump enabled we set dumped to false, so dump job can work
-        // id dump disabled, we set it to true, so cleanup can remvoe the jobs
-        sqlx::query(&sql)
-            .bind(super::FileListJobStatus::Done)
-            .bind(config::utils::time::now_micros())
-            .bind(!cfg.compact.file_list_dump_enabled)
-            .execute(&pool)
-            .await?;
-        Ok(())
-    }
-
-    async fn update_running_jobs(&self, ids: &[i64]) -> Result<()> {
-        let pool = CLIENT.clone();
-        DB_QUERY_NUMS
-            .with_label_values(&["update", "file_list_jobs"])
-            .inc();
-        let sql = format!(
-            r#"UPDATE file_list_jobs SET updated_at = $1 WHERE id IN ({})"#,
-            ids.iter()
-                .map(|id| id.to_string())
-                .collect::<Vec<_>>()
-                .join(",")
-        );
-        sqlx::query(&sql)
-            .bind(config::utils::time::now_micros())
-            .execute(&pool)
-            .await?;
-        Ok(())
+        let ret = sqlx::query(
+            r#"UPDATE file_list_jobs
+SET status = CASE WHEN pending_after_run THEN $1 ELSE $2 END,
+    started_at = CASE WHEN pending_after_run THEN 0 ELSE started_at END,
+    updated_at = $3,
+    dumped = CASE WHEN pending_after_run THEN false ELSE $4 END,
+    node = '',
+    pending_after_dump = CASE WHEN pending_after_run THEN pending_after_dump ELSE false END,
+    pending_after_run = false
+WHERE id = $5 AND node = $6 AND lease_generation = $7 AND status = $8;"#,
+        )
+        .bind(super::FileListJobStatus::Pending)
+        .bind(super::FileListJobStatus::Done)
+        .bind(config::utils::time::now_micros())
+        .bind(!cfg.compact.file_list_dump_enabled)
+        .bind(id)
+        .bind(node)
+        .bind(generation)
+        .bind(super::FileListJobStatus::Running)
+        .execute(&pool)
+        .await?;
+        Ok(ret.rows_affected() == 1)
     }
 
     async fn check_running_jobs(&self, before_date: i64) -> Result<()> {
@@ -1576,9 +2202,12 @@ DO UPDATE SET
             .with_label_values(&["update", "file_list_jobs"])
             .inc();
 
-        // reset running jobs status to pending
+        // Invalidate the old lease even before a successor claims it. This
+        // closes same-node ABA: an old task cannot mutate the re-pended row.
         let ret = sqlx::query(
-            r#"UPDATE file_list_jobs SET status = $1 WHERE status = $2 AND updated_at < $3;"#,
+            r#"UPDATE file_list_jobs
+SET status = $1, node = '', lease_generation = lease_generation + 1
+WHERE status = $2 AND updated_at < $3;"#,
         )
         .bind(super::FileListJobStatus::Pending)
         .bind(super::FileListJobStatus::Running)
@@ -1592,9 +2221,10 @@ DO UPDATE SET
             );
         }
 
-        // reset dumping jobs node to empty
         let ret = sqlx::query(
-            r#"UPDATE file_list_jobs SET node = '' WHERE status = $1 AND dumped = $2 AND node != '' AND updated_at < $3;"#,
+            r#"UPDATE file_list_jobs
+SET node = '', lease_generation = lease_generation + 1
+WHERE status = $1 AND dumped = $2 AND node != '' AND updated_at < $3;"#,
         )
         .bind(super::FileListJobStatus::Done)
         .bind(false)
@@ -1673,99 +2303,69 @@ DO UPDATE SET
         &self,
         node: &str,
         limit: i64,
-    ) -> Result<Vec<(i64, String, i64)>> {
+    ) -> Result<Vec<super::DumpJobRecord>> {
         let pool = CLIENT.clone();
-        let mut tx = pool.begin().await?;
-        let lock_key = "file_list_jobs:get_pending_dump_jobs";
-        let lock_id = config::utils::hash::gxhash::new().sum64(lock_key);
-        let lock_id = if lock_id > (i64::MAX as u64) {
-            (lock_id >> 1) as i64
-        } else {
-            lock_id as i64
-        };
-        let lock_sql = format!("SELECT pg_advisory_xact_lock({lock_id})");
-        DB_QUERY_NUMS.with_label_values(&["get_lock", ""]).inc();
-        if let Err(e) = sqlx::query(&lock_sql).execute(&mut *tx).await {
-            if let Err(e) = tx.rollback().await {
-                log::error!("[POSTGRES] rollback get_pending_dump_jobs error: {e}");
-            }
-            return Err(e.into());
-        }
-        // get pending dump jobs by updated_at asc
-        DB_QUERY_NUMS
-            .with_label_values(&["select", "file_list_jobs"])
-            .inc();
-        let ret = match sqlx::query_as::<_, (i64, String, i64)>(
-            r#"SELECT id, stream, offsets FROM file_list_jobs WHERE status = $1 AND dumped = $2 AND node = '' ORDER BY updated_at ASC limit $3"#,
-        )
-        .bind(super::FileListJobStatus::Done)
-        .bind(false)
-        .bind(limit)
-        .fetch_all(&mut *tx)
-        .await
-        {
-            Ok(v) => v,
-            Err(e) => {
-                if let Err(e) = tx.rollback().await {
-                    log::error!(
-                        "[POSTGRES] rollback get_pending_dump_jobs for update error: {e}"
-                    );
-                }
-                return Err(e.into());
-            }
-        };
-
-        // update jobs node, created_at and updated_at
-        let ids = ret.iter().map(|r| r.0.to_string()).collect::<Vec<_>>();
-        if ids.is_empty() {
-            if let Err(e) = tx.rollback().await {
-                log::error!("[POSTGRES] rollback get_pending_dump_jobs error: {e}");
-            }
-            return Ok(Vec::new());
-        }
-        let sql = format!(
-            "UPDATE file_list_jobs SET node = $1, started_at = $2, updated_at = $3 WHERE id IN ({});",
-            ids.join(",")
-        );
         let now = config::utils::time::now_micros();
         DB_QUERY_NUMS
             .with_label_values(&["update", "file_list_jobs"])
             .inc();
-        if let Err(e) = sqlx::query(&sql)
-            .bind(node)
-            .bind(now)
-            .bind(now)
-            .execute(&mut *tx)
-            .await
-        {
-            if let Err(e) = tx.rollback().await {
-                log::error!("[POSTGRES] rollback update get_pending_dump_jobs status error: {e}");
-            }
-            return Err(e.into());
-        }
-        // commit transaction
-        if let Err(e) = tx.commit().await {
-            log::error!("[POSTGRES] commit for get_pending_dump_jobs error: {e}");
-            return Err(e.into());
-        }
-
+        let mut ret = sqlx::query_as::<_, super::DumpJobRecord>(
+            r#"UPDATE file_list_jobs
+SET node = $1,
+    started_at = $2,
+    updated_at = $2,
+    lease_generation = lease_generation + 1
+WHERE id IN (
+    SELECT id
+    FROM file_list_jobs
+    WHERE status = $3 AND dumped = $4 AND node = ''
+    ORDER BY updated_at ASC, id ASC
+    LIMIT $5
+    FOR UPDATE SKIP LOCKED
+)
+RETURNING id, stream, offsets, lease_generation;"#,
+        )
+        .bind(node)
+        .bind(now)
+        .bind(super::FileListJobStatus::Done)
+        .bind(false)
+        .bind(limit)
+        .fetch_all(&pool)
+        .await?;
+        ret.sort_unstable_by_key(|r| r.id);
         Ok(ret)
     }
 
-    async fn set_job_dumped_status(&self, ids: &[i64], dumped: bool) -> Result<()> {
+    async fn set_job_dumped_status_owned(
+        &self,
+        id: i64,
+        node: &str,
+        generation: i64,
+        dumped: bool,
+    ) -> Result<bool> {
         let pool = CLIENT.clone();
         DB_QUERY_NUMS
             .with_label_values(&["update", "file_list_jobs"])
             .inc();
-        let sql = format!(
-            "UPDATE file_list_jobs SET dumped = $1, node = '' WHERE id IN ({});",
-            ids.iter()
-                .map(|id| id.to_string())
-                .collect::<Vec<_>>()
-                .join(",")
-        );
-        sqlx::query(&sql).bind(dumped).execute(&pool).await?;
-        Ok(())
+        let ret = sqlx::query(
+            r#"UPDATE file_list_jobs
+SET status = CASE WHEN $1 AND pending_after_dump THEN $2 ELSE status END,
+    dumped = CASE WHEN $1 AND pending_after_dump THEN false ELSE $1 END,
+    node = '',
+    updated_at = $3,
+    pending_after_dump = CASE WHEN $1 AND pending_after_dump THEN false ELSE pending_after_dump END
+WHERE id = $4 AND node = $5 AND lease_generation = $6 AND status = $7;"#,
+        )
+        .bind(dumped)
+        .bind(super::FileListJobStatus::Pending)
+        .bind(config::utils::time::now_micros())
+        .bind(id)
+        .bind(node)
+        .bind(generation)
+        .bind(super::FileListJobStatus::Done)
+        .execute(&pool)
+        .await?;
+        Ok(ret.rows_affected() == 1)
     }
 
     async fn insert_dump_stats(&self, file: &str, stats: &StreamStats) -> Result<()> {
@@ -1913,29 +2513,30 @@ WHERE org = $1 AND account = $2;"#;
         let pool = CLIENT.clone();
         let created_at = now_micros();
         let mut tx = pool.begin().await?;
-        // Move remaining rows into file_list_deleted first so the file GC removes
-        // the backing S3 objects. A bare DELETE would orphan those files in object
-        // store. (Normal per-stream deletion already routes files here; this is the
-        // catch-all for rows whose stream schema is already gone.)
+        // Move and remove in one statement so a concurrent sidecar heal can
+        // occur wholly before or after this row transition, never between a
+        // stale tombstone snapshot and the delete.
         DB_QUERY_NUMS
             .with_label_values(&["insert", "file_list_deleted"])
             .inc();
+        DB_QUERY_NUMS
+            .with_label_values(&["delete", "file_list"])
+            .inc();
         sqlx::query(
-            r#"INSERT INTO file_list_deleted (account, org, stream, date, file, index_file, flattened, created_at)
-               SELECT account, org, stream, date, file, index_file, flattened, $2
-               FROM file_list WHERE org = $1;"#,
+            r#"WITH removed AS (
+                   DELETE FROM file_list
+                   WHERE org = $1
+                   RETURNING account, org, stream, date, file, index_generation, flattened
+               )
+               INSERT INTO file_list_deleted
+                   (account, org, stream, date, file, index_generation, index_file, flattened, created_at)
+               SELECT account, org, stream, date, file, index_generation, false, flattened, $2
+               FROM removed;"#,
         )
         .bind(org_id)
         .bind(created_at)
         .execute(&mut *tx)
         .await?;
-        DB_QUERY_NUMS
-            .with_label_values(&["delete", "file_list"])
-            .inc();
-        sqlx::query("DELETE FROM file_list WHERE org = $1;")
-            .bind(org_id)
-            .execute(&mut *tx)
-            .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -1949,6 +2550,7 @@ impl PostgresFileList {
         file: &str,
         meta: &FileMeta,
     ) -> Result<i64> {
+        super::validate_file_meta_for_add(file, meta)?;
         let now_ts = now_micros();
         let pool = CLIENT.clone();
         let (stream_key, date_key, file_name) =
@@ -1962,8 +2564,8 @@ impl PostgresFileList {
         let ret: std::result::Result<Option<i64>, sea_orm::SqlxError> = sqlx::query_scalar(
             format!(
                 r#"
-INSERT INTO {table} (account, org, stream, date, file, deleted, min_ts, max_ts, records, original_size, compressed_size, index_size, bloom_ver, flattened, updated_at)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+INSERT INTO {table} (account, org, stream, date, file, deleted, min_ts, max_ts, records, original_size, compressed_size, index_size, index_generation, bloom_ver, flattened, updated_at)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
     ON CONFLICT DO NOTHING
     RETURNING id;
                 "#
@@ -1981,10 +2583,12 @@ INSERT INTO {table} (account, org, stream, date, file, deleted, min_ts, max_ts, 
             .bind(meta.original_size)
             .bind(meta.compressed_size)
             .bind(meta.index_size)
+            .bind(meta.index_generation)
             .bind(meta.bloom_ver)
             .bind(meta.flattened)
             .bind(now_ts)
-            .fetch_one(&pool).await;
+            .fetch_one(&pool)
+            .await;
         match ret {
             Err(sqlx::Error::Database(e)) => {
                 if e.is_unique_violation() {
@@ -2003,137 +2607,78 @@ INSERT INTO {table} (account, org, stream, date, file, deleted, min_ts, max_ts, 
             return Ok(());
         }
 
-        let pool = CLIENT.clone();
+        // pre-SQL gate: see `prepare_batch_add` — one bad add fails the
+        // whole batch before any statement (or partition DDL) runs
+        let add_rows = super::prepare_batch_add(files)?;
 
-        // Ensure partitions exist for all distinct date keys before batch INSERT
-        let add_items = files.iter().filter(|v| !v.deleted).collect::<Vec<_>>();
-        if !add_items.is_empty() {
-            let mut date_keys = HashSet::new();
-            for item in &add_items {
-                if let Ok((_, date_key, _)) = parse_file_key_columns(&item.key) {
-                    date_keys.insert(date_key);
-                }
-            }
-            for date_key in date_keys.iter() {
-                ensure_file_list_partition(&pool, table, date_key).await?;
-            }
-        }
+        let pool = CLIENT.clone();
+        ensure_batch_add_partitions(&pool, table, &add_rows).await?;
 
         let mut tx = pool.begin().await?;
 
-        if !add_items.is_empty() {
-            let chunks = add_items.chunks(100);
-            for files in chunks {
-                let now_ts = now_micros();
-                let mut query_builder: QueryBuilder<Postgres> = QueryBuilder::new(
-                format!("INSERT INTO {table} (account, org, stream, date, file, deleted, min_ts, max_ts, records, original_size, compressed_size, index_size, bloom_ver, flattened, updated_at)").as_str()
-                );
-                query_builder.push_values(files, |mut b, item| {
-                    let Ok((stream_key, date_key, file_name)) = parse_file_key_columns(&item.key)
-                    else {
-                        log::error!("[POSTGRES] parse file key failed for file: {}", item.key);
-                        return;
-                    };
-                    let org_id = stream_key[..stream_key.find('/').unwrap()].to_string();
-                    if item.meta.min_ts == 0 || item.meta.max_ts == 0 {
-                        log::warn!("[POSTGRES] min_ts or max_ts is 0 for file: {}", item.key);
-                        return;
-                    }
-                    b.push_bind(&item.account)
-                        .push_bind(org_id)
-                        .push_bind(stream_key)
-                        .push_bind(date_key)
-                        .push_bind(file_name)
-                        .push_bind(false)
-                        .push_bind(item.meta.min_ts)
-                        .push_bind(item.meta.max_ts)
-                        .push_bind(item.meta.records)
-                        .push_bind(item.meta.original_size)
-                        .push_bind(item.meta.compressed_size)
-                        .push_bind(item.meta.index_size)
-                        .push_bind(item.meta.bloom_ver)
-                        .push_bind(item.meta.flattened)
-                        .push_bind(now_ts);
-                });
-                DB_QUERY_NUMS.with_label_values(&["insert", table]).inc();
-                if let Err(e) = query_builder.build().execute(&mut *tx).await {
-                    if let Err(e) = tx.rollback().await {
-                        log::error!("[POSTGRES] rollback {table} batch process for add error: {e}");
-                    }
-                    return Err(e.into());
-                }
+        if let Err(e) = batch_add_with_tx(&mut tx, table, &add_rows).await {
+            if let Err(e) = tx.rollback().await {
+                log::error!("[POSTGRES] rollback {table} batch process for add error: {e}");
             }
+            return Err(e);
         }
 
-        // sort by file id and key to reduce locked table range
-        let mut del_items = files.iter().filter(|v| v.deleted).collect::<Vec<_>>();
-        del_items.sort_by(|v1, v2| match v1.id.cmp(&v2.id) {
-            std::cmp::Ordering::Equal => v1.key.cmp(&v2.key),
-            other => other,
-        });
-        let deleted_batch_size = get_config().compact.file_list_deleted_batch_size;
-        if !del_items.is_empty() {
-            let chunks = del_items.chunks(deleted_batch_size);
-            for files in chunks {
-                // get ids of the files
-                let mut ids = Vec::with_capacity(files.len());
-                for file in files {
-                    if file.id > 0 {
-                        ids.push(file.id.to_string());
-                        continue;
+        for file in files.iter().filter(|v| v.deleted) {
+            DB_QUERY_NUMS
+                .with_label_values(&["delete_id", "file_list"])
+                .inc();
+            let result = if file.id > 0 {
+                // `date` is the partition key: without it this probes every
+                // daily partition's id index (157 partitions, 1,181 buffers per
+                // call on prod, 2026-09-29). Keys that do not parse keep the
+                // unpruned statement — never a silent skip.
+                match parse_file_key_columns(&file.key) {
+                    Ok((_, date_key, _)) => {
+                        sqlx::query(
+                            r#"DELETE FROM file_list
+                               WHERE date = $1 AND id = $2 AND index_generation = $3 AND index_size = $4;"#,
+                        )
+                        .bind(date_key)
+                        .bind(file.id)
+                        .bind(file.meta.index_generation)
+                        .bind(file.meta.index_size)
+                        .execute(&mut *tx)
+                        .await?
                     }
-                    let (stream_key, date_key, file_name) = parse_file_key_columns(&file.key)
-                        .map_err(|e| Error::Message(e.to_string()))?;
-                    DB_QUERY_NUMS
-                        .with_label_values(&["select_id", "file_list"])
-                        .inc();
-                    let start = std::time::Instant::now();
-                    let query_res: std::result::Result<Option<i64>, sea_orm::SqlxError> = sqlx::query_scalar(
-                    r#"SELECT id FROM file_list WHERE stream = $1 AND date = $2 AND file = $3;"#,
-                    )
-                    .bind(stream_key)
-                    .bind(date_key)
-                    .bind(file_name)
-                    .fetch_one(&mut *tx)
-                    .await;
-                    let time = start.elapsed().as_secs_f64();
-                    DB_QUERY_TIME
-                        .with_label_values(&["select_id", "file_list"])
-                        .observe(time);
-                    match query_res {
-                        Ok(Some(v)) => ids.push(v.to_string()),
-                        Ok(None) => continue,
-                        Err(sqlx::Error::RowNotFound) => continue,
-                        Err(e) => {
-                            if let Err(e) = tx.rollback().await {
-                                log::error!(
-                                    "[POSTGRES] rollback {table} batch process for delete error: {e}"
-                                );
-                            }
-                            return Err(e.into());
-                        }
-                    };
-                }
-                // delete files by ids
-                if !ids.is_empty() {
-                    DB_QUERY_NUMS
-                        .with_label_values(&["delete_id", "file_list"])
-                        .inc();
-                    let sql = format!("DELETE FROM file_list WHERE id IN({});", ids.join(","));
-                    let start = std::time::Instant::now();
-                    if let Err(e) = sqlx::query(sql.as_str()).execute(&mut *tx).await {
-                        if let Err(e) = tx.rollback().await {
-                            log::error!(
-                                "[POSTGRES] rollback {table} batch process for delete error: {e}"
-                            );
-                        }
-                        return Err(e.into());
+                    Err(_) => {
+                        sqlx::query(
+                            r#"DELETE FROM file_list
+                               WHERE id = $1 AND index_generation = $2 AND index_size = $3;"#,
+                        )
+                        .bind(file.id)
+                        .bind(file.meta.index_generation)
+                        .bind(file.meta.index_size)
+                        .execute(&mut *tx)
+                        .await?
                     }
-                    let time = start.elapsed().as_secs_f64();
-                    DB_QUERY_TIME
-                        .with_label_values(&["delete_id", "file_list"])
-                        .observe(time);
                 }
+            } else {
+                let (stream_key, date_key, file_name) =
+                    parse_file_key_columns(&file.key).map_err(|e| Error::Message(e.to_string()))?;
+                sqlx::query(
+                    r#"DELETE FROM file_list
+                       WHERE stream = $1 AND date = $2 AND file = $3
+                         AND index_generation = $4 AND index_size = $5;"#,
+                )
+                .bind(stream_key)
+                .bind(date_key)
+                .bind(file_name)
+                .bind(file.meta.index_generation)
+                .bind(file.meta.index_size)
+                .execute(&mut *tx)
+                .await?
+            };
+            if result.rows_affected() != 1 {
+                tx.rollback().await?;
+                return Err(Error::FileGenerationConflict(format!(
+                    "delete lost metadata race for {} at generation {} size {}",
+                    file.key, file.meta.index_generation, file.meta.index_size
+                )));
             }
         }
 
@@ -2144,6 +2689,68 @@ INSERT INTO {table} (account, org, stream, date, file, deleted, min_ts, max_ts, 
 
         Ok(())
     }
+}
+
+/// Ensure a partition exists for every date key in `rows`. MUST run before
+/// the batch transaction opens: partition DDL takes the parent-table lock,
+/// which must not be held for the transaction's life.
+pub(crate) async fn ensure_batch_add_partitions(
+    pool: &sqlx::Pool<Postgres>,
+    table: &str,
+    rows: &[super::BatchAddRow<'_>],
+) -> Result<()> {
+    let mut date_keys = HashSet::new();
+    for (_, _, _, date_key, _) in rows {
+        date_keys.insert(date_key.as_str());
+    }
+    for date_key in date_keys {
+        ensure_file_list_partition(pool, table, date_key).await?;
+    }
+    Ok(())
+}
+
+/// Add-side of the batch transaction, shared by `inner_batch_process` and
+/// `wal_segments::mark_built_with_files` so the INSERT stays single-source:
+/// chunked VALUES insert of pre-validated rows (`prepare_batch_add`) inside
+/// the caller's open transaction. The caller owns commit/rollback, and must
+/// have called [`ensure_batch_add_partitions`] BEFORE opening it. No
+/// conflict clause: a duplicate `(stream, date, file)` errors and fails the
+/// caller's whole transaction.
+pub(crate) async fn batch_add_with_tx(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    table: &str,
+    rows: &[super::BatchAddRow<'_>],
+) -> Result<()> {
+    for chunk in rows.chunks(100) {
+        let now_ts = now_micros();
+        let mut query_builder: QueryBuilder<Postgres> = QueryBuilder::new(
+            format!("INSERT INTO {table} (account, org, stream, date, file, deleted, min_ts, max_ts, records, original_size, compressed_size, index_size, index_generation, bloom_ver, flattened, updated_at)").as_str()
+        );
+        query_builder.push_values(
+            chunk,
+            |mut b, (item, org_id, stream_key, date_key, file_name)| {
+                b.push_bind(&item.account)
+                    .push_bind(org_id)
+                    .push_bind(stream_key)
+                    .push_bind(date_key)
+                    .push_bind(file_name)
+                    .push_bind(false)
+                    .push_bind(item.meta.min_ts)
+                    .push_bind(item.meta.max_ts)
+                    .push_bind(item.meta.records)
+                    .push_bind(item.meta.original_size)
+                    .push_bind(item.meta.compressed_size)
+                    .push_bind(item.meta.index_size)
+                    .push_bind(item.meta.index_generation)
+                    .push_bind(item.meta.bloom_ver)
+                    .push_bind(item.meta.flattened)
+                    .push_bind(now_ts);
+            },
+        );
+        DB_QUERY_NUMS.with_label_values(&["insert", table]).inc();
+        query_builder.build().execute(&mut **tx).await?;
+    }
+    Ok(())
 }
 
 /// Derive date range for partition pruning from microsecond timestamps.
@@ -2168,6 +2775,56 @@ fn derive_date_range(time_start: i64, time_end: i64) -> (String, String) {
         end_date.format("%d")
     );
     (date_from, date_to)
+}
+
+/// Fetch the `file_list` rows with the given ids, optionally limited to the
+/// partitions inside `date_range` (`date_from` inclusive, `date_to` exclusive).
+/// Ids are bound as one array per statement. The statement is not kept as a
+/// named prepared statement: a cached one switches to a generic plan after
+/// five executions, which prunes partitions at run time and assumes a
+/// ten-element array (measured on a 50-day partitioned table: 12 ms -> 24-65 ms
+/// for a one-day window, 1.0 s -> 3.7 s for a 50-day list).
+async fn query_records_by_ids(
+    pool: &sqlx::Pool<Postgres>,
+    ids: &[i64],
+    date_range: Option<&(String, String)>,
+    batch_size: usize,
+) -> Result<Vec<FileRecord>> {
+    let sql = match date_range {
+        Some(_) => {
+            "SELECT id, account, stream, date, file, min_ts, max_ts, records, original_size, compressed_size, index_size, index_generation, bloom_ver FROM file_list WHERE id = ANY($1) AND date >= $2 AND date < $3"
+        }
+        None => {
+            "SELECT id, account, stream, date, file, min_ts, max_ts, records, original_size, compressed_size, index_size, index_generation, bloom_ver FROM file_list WHERE id = ANY($1)"
+        }
+    };
+    let mut records = Vec::with_capacity(ids.len());
+    for chunk in ids.chunks(batch_size.max(1)) {
+        DB_QUERY_NUMS
+            .with_label_values(&["query_by_ids", "file_list"])
+            .inc();
+        let start = std::time::Instant::now();
+        let mut query = sqlx::query_as::<_, FileRecord>(sql)
+            .persistent(false)
+            .bind(chunk);
+        if let Some((date_from, date_to)) = date_range {
+            query = query.bind(date_from).bind(date_to);
+        }
+        let res = query.fetch_all(pool).await;
+        DB_QUERY_TIME
+            .with_label_values(&["query_by_ids", "file_list"])
+            .observe(start.elapsed().as_secs_f64());
+        // The sqlx error is returned as is: callers classify retryable and
+        // deterministic failures by its type.
+        records.extend(res.inspect_err(|e| {
+            log::error!(
+                "[file_list] query_by_ids failed for {} of {} ids, date range {date_range:?}: {e}",
+                chunk.len(),
+                ids.len()
+            );
+        })?);
+    }
+    Ok(records)
 }
 
 /// Check if a partition exists via pg_inherits + pg_class.
@@ -2305,6 +2962,194 @@ async fn precreate_partitions(pool: &sqlx::Pool<Postgres>) -> Result<()> {
 
 /// Get the relkind of a table from pg_class. Returns None if table doesn't exist.
 /// 'r' = regular table, 'p' = partitioned table
+/// Settled hours whose stamped files are spread over more than
+/// `max_versions` `.bf` versions, at least two of which have at most
+/// `small_members` files, newest first (see
+/// [`super::FileList::query_bloom_fragmented_buckets`]).
+///
+/// Two small versions, not one: a visit folds the small versions of an hour
+/// into one chunk, so an hour with a single small version leaves the visit
+/// with as many versions as it had and is a candidate again on the next
+/// pass, repeatedly rebuilding that single small chunk while holding the
+/// hour lock.
+///
+/// The statement groups every stamped row of the table. Each `(stream, date)`
+/// group lies inside one daily partition, so the groups are aggregated
+/// partition by partition; otherwise the planner sorts the whole input by
+/// `(stream, date, bloom_ver)`, spilling tens of megabytes to disk at the
+/// default 4 MB `work_mem`.
+async fn bloom_fragmented_buckets(
+    pool: &sqlx::Pool<Postgres>,
+    before_date: &str,
+    max_versions: i64,
+    small_members: i64,
+    limit: i64,
+) -> Result<Vec<(String, String)>> {
+    let sql = r#"
+SELECT stream, date FROM (
+    SELECT stream, date, bloom_ver, count(*) AS members FROM file_list
+    WHERE index_size > 0 AND bloom_ver > 0 AND date < $1 GROUP BY stream, date, bloom_ver
+) v GROUP BY stream, date
+HAVING count(*) > $2 AND count(*) FILTER (WHERE members <= $3) >= 2
+ORDER BY date DESC LIMIT $4;
+        "#;
+    // the setting is local to this transaction
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL enable_partitionwise_aggregate = on")
+        .execute(&mut *tx)
+        .await?;
+    let ret = sqlx::query_as::<_, (String, String)>(sql)
+        .bind(before_date)
+        .bind(max_versions)
+        .bind(small_members)
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(ret)
+}
+
+/// Partial index of the `file_list` rows that still wait for a bloom chunk
+/// (`bloom_ver = 0`, typically a small fraction of rows). The two pending
+/// discovery scans of the bloom builder look only for these rows, and
+/// without the index each of them reads every partition on every pass.
+const BLOOM_PENDING_INDEX: &str = "file_list_bloom_pending_idx";
+
+/// Key, included column and predicate of [`BLOOM_PENDING_INDEX`]: the
+/// predicate is the one both scans filter on, `date` leads because both cut
+/// on it and the newest-first scan reads it in order, and `updated_at` is
+/// carried so the aged scan does not visit the table.
+const BLOOM_PENDING_INDEX_DEF: &str =
+    "(date, stream) INCLUDE (updated_at) WHERE index_size > 0 AND bloom_ver = 0";
+
+async fn index_is_valid(pool: &sqlx::Pool<Postgres>, index: &str) -> Result<Option<bool>> {
+    Ok(
+        sqlx::query_scalar("SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)")
+            .bind(index)
+            .fetch_optional(pool)
+            .await?,
+    )
+}
+
+/// Build `index` on `table` (not a partitioned table) without blocking its
+/// writes. A build that was interrupted leaves an invalid index of that
+/// name, which is dropped first.
+async fn create_index_concurrently(
+    pool: &sqlx::Pool<Postgres>,
+    index: &str,
+    table: &str,
+    definition: &str,
+) -> Result<()> {
+    if index_is_valid(pool, index).await? == Some(false) {
+        sqlx::query(&format!("DROP INDEX CONCURRENTLY IF EXISTS {index}"))
+            .execute(pool)
+            .await
+            .map_err(|e| {
+                Error::Message(format!("dropping the invalid index {index} failed: {e}"))
+            })?;
+    }
+    sqlx::query(&format!(
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS {index} ON {table} {definition}"
+    ))
+    .execute(pool)
+    .await
+    .map_err(|e| Error::Message(format!("building index {index} on {table} failed: {e}")))?;
+    Ok(())
+}
+
+/// Create [`BLOOM_PENDING_INDEX`] on a `file_list` table that predates it
+/// without blocking writes for the length of a build: the index is declared
+/// on the partitioned table alone, then built on each partition with
+/// `CREATE INDEX CONCURRENTLY` and attached. It turns valid when its last
+/// partition is attached; a partition created in between gets its index
+/// from the declaration. Every step is skipped when it is already done, so
+/// an interrupted run is continued by the next one. Returns how many
+/// partitions it indexed.
+async fn ensure_bloom_pending_index(pool: &sqlx::Pool<Postgres>) -> Result<usize> {
+    let relkind: Option<String> =
+        sqlx::query_scalar("SELECT relkind::text FROM pg_class WHERE oid = to_regclass($1)")
+            .bind("file_list")
+            .fetch_optional(pool)
+            .await?;
+    match relkind.as_deref() {
+        Some("p") => {}
+        Some(_) => {
+            // not partitioned yet: one index, one build
+            if index_is_valid(pool, BLOOM_PENDING_INDEX).await? == Some(true) {
+                return Ok(0);
+            }
+            create_index_concurrently(
+                pool,
+                BLOOM_PENDING_INDEX,
+                "file_list",
+                BLOOM_PENDING_INDEX_DEF,
+            )
+            .await?;
+            return Ok(1);
+        }
+        None => return Ok(0),
+    }
+    match index_is_valid(pool, BLOOM_PENDING_INDEX).await? {
+        Some(true) => return Ok(0),
+        // declared by an earlier run that did not finish
+        Some(false) => {}
+        None => {
+            // The declaration builds nothing, but it takes a SHARE lock on the
+            // table: behind a write transaction that stays open it waits,
+            // and every new write waits behind it. The wait is therefore
+            // short; a timeout leaves the index to the next run.
+            let mut tx = pool.begin().await?;
+            sqlx::query("SET LOCAL lock_timeout = '1s'")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(&format!(
+                "CREATE INDEX IF NOT EXISTS {BLOOM_PENDING_INDEX} ON ONLY file_list \
+                 {BLOOM_PENDING_INDEX_DEF}"
+            ))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                Error::Message(format!(
+                    "declaring index {BLOOM_PENDING_INDEX} on file_list failed: {e}"
+                ))
+            })?;
+            tx.commit().await?;
+        }
+    }
+    let partitions: Vec<String> = sqlx::query_scalar(
+        r#"
+SELECT quote_ident(c.relname)
+FROM pg_inherits i
+JOIN pg_class c ON c.oid = i.inhrelid
+WHERE i.inhparent = to_regclass('file_list')
+  AND NOT EXISTS (
+      SELECT 1 FROM pg_index x
+      JOIN pg_inherits xi ON xi.inhrelid = x.indexrelid
+      WHERE x.indrelid = c.oid AND xi.inhparent = to_regclass($1)
+  )
+ORDER BY c.relname
+        "#,
+    )
+    .bind(BLOOM_PENDING_INDEX)
+    .fetch_all(pool)
+    .await?;
+    for partition in &partitions {
+        let index = format!("{partition}_bloom_pending_idx");
+        create_index_concurrently(pool, &index, partition, BLOOM_PENDING_INDEX_DEF).await?;
+        sqlx::query(&format!(
+            "ALTER INDEX {BLOOM_PENDING_INDEX} ATTACH PARTITION {index}"
+        ))
+        .execute(pool)
+        .await
+        .map_err(|e| {
+            Error::Message(format!(
+                "attaching index {index} to {BLOOM_PENDING_INDEX} failed: {e}"
+            ))
+        })?;
+    }
+    Ok(partitions.len())
+}
+
 async fn get_table_relkind(pool: &sqlx::Pool<Postgres>, table: &str) -> Result<Option<String>> {
     let sql = "SELECT relkind::text FROM pg_class WHERE relname = $1 AND relnamespace = 'public'::regnamespace";
     let ret: Option<String> = sqlx::query_scalar(sql)
@@ -2416,6 +3261,11 @@ async fn migrate_file_list_table(pool: &sqlx::Pool<Postgres>, table: &str) -> Re
     .await?;
     sqlx::query(&format!(
         "ALTER TABLE {table} ADD COLUMN IF NOT EXISTS flattened BOOLEAN DEFAULT false NOT NULL"
+    ))
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(&format!(
+        "ALTER TABLE {table} ADD COLUMN IF NOT EXISTS index_generation BIGINT DEFAULT 0 NOT NULL"
     ))
     .execute(&mut *tx)
     .await?;
@@ -2799,12 +3649,14 @@ async fn handle_partitioned_tables(pool: &sqlx::Pool<Postgres>) -> Result<()> {
             }
             Some("p") => {
                 // Already partitioned: just ensure partitions exist
-                log::info!("[POSTGRES] Table {table} already partitioned, ensuring partitions");
-                // Ensure newly-added columns exist on already-partitioned tables.
-                // PG declarative partitioning propagates ALTER on parent to all partitions.
                 if *table == "file_list" || *table == "file_list_history" {
                     sqlx::query(&format!(
                         "ALTER TABLE {table} ADD COLUMN IF NOT EXISTS bloom_ver BIGINT DEFAULT 0 NOT NULL"
+                    ))
+                    .execute(pool)
+                    .await?;
+                    sqlx::query(&format!(
+                        "ALTER TABLE {table} ADD COLUMN IF NOT EXISTS index_generation BIGINT DEFAULT 0 NOT NULL"
                     ))
                     .execute(pool)
                     .await?;
@@ -2850,13 +3702,20 @@ async fn handle_partitioned_tables(pool: &sqlx::Pool<Postgres>) -> Result<()> {
 /// Return the CREATE TABLE DDL for a partitioned file_list / file_list_history table.
 /// Return the CREATE INDEX DDL for a partitioned file_list / file_list_history table.
 fn file_list_partition_index_ddl(table: &str) -> Vec<String> {
-    vec![
+    let mut ddl = vec![
         format!("CREATE UNIQUE INDEX {table}_stream_file_idx ON {table} (stream, date, file)"),
         format!("CREATE INDEX {table}_id_idx ON {table} (id)"),
         format!("CREATE INDEX {table}_stream_ts_idx ON {table} (stream, max_ts, min_ts)"),
         format!("CREATE INDEX {table}_stream_date_idx ON {table} (stream, date)"),
         format!("CREATE INDEX {table}_updated_at_idx ON {table} (updated_at)"),
-    ]
+    ];
+    // only the live table is scanned for pending bloom work
+    if table == "file_list" {
+        ddl.push(format!(
+            "CREATE INDEX {BLOOM_PENDING_INDEX} ON {table} {BLOOM_PENDING_INDEX_DEF}"
+        ));
+    }
+    ddl
 }
 
 fn file_list_partition_ddl(table: &str) -> String {
@@ -2875,6 +3734,7 @@ CREATE TABLE {table} (
     max_ts          BIGINT NOT NULL,
     records         BIGINT NOT NULL,
     original_size   BIGINT NOT NULL,
+    index_generation BIGINT DEFAULT 0 NOT NULL,
     compressed_size BIGINT NOT NULL,
     index_size      BIGINT NOT NULL,
     bloom_ver       BIGINT DEFAULT 0 NOT NULL,
@@ -2960,6 +3820,7 @@ CREATE TABLE IF NOT EXISTS file_list_deleted
     stream     VARCHAR(256) not null,
     date       VARCHAR(16)  not null,
     file       VARCHAR(1024) not null,
+    index_generation BIGINT default 0 not null,
     index_file BOOLEAN default false not null,
     flattened  BOOLEAN default false not null,
     created_at BIGINT not null
@@ -2981,7 +3842,10 @@ CREATE TABLE IF NOT EXISTS file_list_jobs
     node       VARCHAR(100) not null,
     started_at BIGINT not null,
     updated_at BIGINT not null,
-    dumped     BOOLEAN default false not null
+    dumped     BOOLEAN default false not null,
+    lease_generation BIGINT default 0 not null,
+    pending_after_run BOOLEAN default false not null,
+    pending_after_dump BOOLEAN default false not null
 );
         "#,
     )
@@ -3030,6 +3894,136 @@ CREATE TABLE IF NOT EXISTS stream_stats
     .await?;
     add_column("file_list_jobs", "started_at", "BIGINT default 0 not null").await?;
     add_column("file_list_jobs", "dumped", "BOOLEAN default false not null").await?;
+    add_column(
+        "file_list_jobs",
+        "lease_generation",
+        "BIGINT default 0 not null",
+    )
+    .await?;
+    add_column(
+        "file_list_deleted",
+        "index_generation",
+        "BIGINT default 0 not null",
+    )
+    .await?;
+    add_column(
+        "file_list_jobs",
+        "pending_after_run",
+        "BOOLEAN default false not null",
+    )
+    .await?;
+    add_column(
+        "file_list_jobs",
+        "pending_after_dump",
+        "BOOLEAN default false not null",
+    )
+    .await?;
+    // Mixed-version safety: exact legacy producers and workers do not know
+    // about either rerun latch. Keep both sides of each handoff in the
+    // database so their conflict updates and completions cannot steal a lease
+    // or strand requested work.
+    let mut trigger_tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(7106314119727825232);")
+        .execute(&mut *trigger_tx)
+        .await?;
+    sqlx::query(
+        r#"
+CREATE OR REPLACE FUNCTION file_list_jobs_pending_after_run_transition()
+RETURNS trigger AS $$
+BEGIN
+    IF OLD.status = 0 AND NEW.status = 1 AND OLD.pending_after_run THEN
+        NEW.pending_after_run := false;
+    ELSIF OLD.status IN (0, 1) AND NEW.status = 2 AND OLD.pending_after_run THEN
+        NEW.status := 0;
+        NEW.node := '';
+        NEW.started_at := 0;
+        NEW.dumped := false;
+        NEW.pending_after_run := false;
+    ELSIF OLD.status = 2
+          AND OLD.node <> ''
+          AND OLD.pending_after_dump
+          AND NEW.dumped THEN
+        NEW.status := 0;
+        NEW.node := '';
+        NEW.started_at := 0;
+        NEW.dumped := false;
+        NEW.pending_after_dump := false;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+"#,
+    )
+    .execute(&mut *trigger_tx)
+    .await?;
+    sqlx::query(
+        r#"
+CREATE OR REPLACE FUNCTION file_list_jobs_pending_after_run_insert()
+RETURNS trigger AS $$
+DECLARE
+    existing_status INT;
+    existing_node VARCHAR;
+BEGIN
+    IF NEW.status = 0
+       AND NEW.node = ''
+       AND NEW.started_at = 0
+       AND NEW.updated_at = 0
+       AND NEW.dumped = false
+       AND NEW.lease_generation = 0
+       AND NEW.pending_after_run = false
+       AND NEW.pending_after_dump = false THEN
+        SELECT status, node
+        INTO existing_status, existing_node
+        FROM file_list_jobs
+        WHERE stream = NEW.stream
+          AND offsets = NEW.offsets
+        FOR UPDATE;
+        IF existing_status = 1 THEN
+            UPDATE file_list_jobs
+            SET pending_after_run = true
+            WHERE stream = NEW.stream
+              AND offsets = NEW.offsets
+              AND status = 1;
+            RETURN NULL;
+        ELSIF existing_status = 2 AND existing_node <> '' THEN
+            UPDATE file_list_jobs
+            SET pending_after_dump = true
+            WHERE stream = NEW.stream
+              AND offsets = NEW.offsets
+              AND status = 2
+              AND node <> '';
+            RETURN NULL;
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+"#,
+    )
+    .execute(&mut *trigger_tx)
+    .await?;
+    sqlx::query(
+        r#"
+DO $$
+BEGIN
+DROP TRIGGER IF EXISTS file_list_jobs_pending_after_run_transition ON file_list_jobs;
+CREATE TRIGGER file_list_jobs_pending_after_run_transition
+BEFORE UPDATE OF status, dumped ON file_list_jobs
+FOR EACH ROW
+EXECUTE FUNCTION file_list_jobs_pending_after_run_transition();
+
+DROP TRIGGER IF EXISTS file_list_jobs_pending_after_run_insert ON file_list_jobs;
+CREATE TRIGGER file_list_jobs_pending_after_run_insert
+BEFORE INSERT ON file_list_jobs
+FOR EACH ROW
+EXECUTE FUNCTION file_list_jobs_pending_after_run_insert();
+END
+$$;
+"#,
+    )
+    .execute(&mut *trigger_tx)
+    .await?;
+    trigger_tx.commit().await?;
     add_column("stream_stats", "index_size", "BIGINT default 0 not null").await?;
     add_column(
         "stream_stats",
@@ -3338,18 +4332,35 @@ async fn run_maintenance_inner(pool: &sqlx::Pool<Postgres>) -> Result<()> {
     // REINDEX non-partitioned tables
     reindex_non_partitioned_tables(pool).await?;
 
+    // An index a table created by an older version lacks. Missing it costs
+    // query time only, so a failure does not fail the maintenance: the next
+    // run continues where this one stopped.
+    match ensure_bloom_pending_index(pool).await {
+        Ok(0) => {}
+        Ok(partitions) => log::info!(
+            "[POSTGRES] maintenance: built {BLOOM_PENDING_INDEX} on {partitions} partitions"
+        ),
+        Err(e) => log::error!(
+            "[POSTGRES] maintenance: {BLOOM_PENDING_INDEX} is incomplete, the next run \
+             continues it: {e}"
+        ),
+    }
+
     log::info!("[POSTGRES] maintenance: completed");
     Ok(())
 }
 
 async fn drop_empty_partitions(pool: &sqlx::Pool<Postgres>) -> Result<()> {
     let cfg = get_config();
-    let safety_days = std::cmp::max(
-        cfg.limit.ingest_allowed_upto / 24 + 1,
-        cfg.compact.data_retention_days,
-    );
-    let today = Utc::now();
-    let cutoff_date = today - Duration::days(safety_days);
+    // Only days whose rows retention has already removed are candidates: a
+    // day older than `data_retention_days` cannot hold live data, and a late
+    // row for such a day is retention's next victim whether it lands in a
+    // recreated partition or in `file_list_default`. The former cutoff
+    // (`ingest_allowed_upto / 24 + 1` = 366 days on prod) kept a year of empty
+    // partitions — 124 of 157, 2.99 GB of index pages — every one of which the
+    // unpruned statements had to open (2026-09-29).
+    let safety_days = cfg.compact.data_retention_days.max(0) + 1;
+    let cutoff_date = (Utc::now() - Duration::days(safety_days)).date_naive();
 
     let tables = ["file_list", "file_list_history", "file_list_dump_stats"];
     for table in &tables {
@@ -3382,11 +4393,12 @@ ORDER BY c.relname
                 continue;
             }
 
-            // Parse date
-            let Ok(partition_date) = DateTime::parse_from_str(date_str, "%Y%m%d") else {
+            // Parse date. `DateTime::parse_from_str` needs an offset in the
+            // input and rejected every `YYYYMMDD` name with `NotEnough`, so
+            // this loop had never dropped a partition (prod logs, 2026-09-29).
+            let Ok(partition_date) = NaiveDate::parse_from_str(date_str, "%Y%m%d") else {
                 continue;
             };
-            let partition_date = partition_date.with_timezone(&Utc);
 
             // Skip partitions newer than cutoff
             if partition_date >= cutoff_date {
@@ -3470,12 +4482,12 @@ WHERE t.relname = $1
 mod tests {
     use std::sync::Once;
 
-    use config::meta::stream::{FileKey, FileMeta};
+    use config::meta::stream::{FileKey, FileMeta, StreamType};
     use sqlx::PgPool;
     use tokio::sync::OnceCell;
 
     use super::*;
-    use crate::file_list::FileList;
+    use crate::file_list::{FileList, FileListJobOrder, FileListJobStatus};
 
     static _INIT: Once = Once::new();
     static DB_POOL: OnceCell<PgPool> = OnceCell::const_new();
@@ -3517,6 +4529,7 @@ mod tests {
                 max_ts BIGINT not null,
                 records BIGINT not null,
                 original_size BIGINT not null,
+                index_generation BIGINT DEFAULT 0 NOT NULL,
                 compressed_size BIGINT not null,
                 index_size BIGINT not null,
                 updated_at BIGINT not null
@@ -3542,6 +4555,7 @@ mod tests {
                 records BIGINT not null,
                 original_size BIGINT not null,
                 compressed_size BIGINT not null,
+                index_generation BIGINT DEFAULT 0 NOT NULL,
                 index_size BIGINT not null,
                 updated_at BIGINT not null
             )
@@ -3559,6 +4573,7 @@ mod tests {
                 stream VARCHAR(256) not null,
                 date VARCHAR(16) not null,
                 file VARCHAR(1024) not null,
+                index_generation BIGINT default 0 not null,
                 index_file BOOLEAN default false not null,
                 flattened BOOLEAN default false not null,
                 created_at BIGINT not null
@@ -3579,9 +4594,137 @@ mod tests {
                 node VARCHAR(100) not null,
                 started_at BIGINT not null,
                 updated_at BIGINT not null,
-                dumped BOOLEAN default false not null
+                dumped BOOLEAN default false not null,
+                lease_generation BIGINT default 0 not null,
+                pending_after_run BOOLEAN default false not null,
+                pending_after_dump BOOLEAN default false not null
             )
             "#,
+        )
+        .execute(pool)
+        .await?;
+
+        sqlx::query(
+            "ALTER TABLE file_list_jobs ADD COLUMN IF NOT EXISTS lease_generation BIGINT NOT NULL DEFAULT 0;",
+        )
+        .execute(pool)
+        .await?;
+
+        sqlx::query(
+            "ALTER TABLE file_list_jobs ADD COLUMN IF NOT EXISTS pending_after_run BOOLEAN NOT NULL DEFAULT false;",
+        )
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "ALTER TABLE file_list_jobs ADD COLUMN IF NOT EXISTS pending_after_dump BOOLEAN NOT NULL DEFAULT false;",
+        )
+        .execute(pool)
+        .await?;
+        let mut trigger_tx = pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(7106314119727825232);")
+            .execute(&mut *trigger_tx)
+            .await?;
+        sqlx::query(
+            r#"
+            CREATE OR REPLACE FUNCTION file_list_jobs_pending_after_run_transition()
+            RETURNS trigger AS $$
+            BEGIN
+                IF OLD.status = 0 AND NEW.status = 1 AND OLD.pending_after_run THEN
+                    NEW.pending_after_run := false;
+                ELSIF OLD.status IN (0, 1) AND NEW.status = 2 AND OLD.pending_after_run THEN
+                    NEW.status := 0;
+                    NEW.node := '';
+                    NEW.started_at := 0;
+                    NEW.dumped := false;
+                    NEW.pending_after_run := false;
+                ELSIF OLD.status = 2
+                      AND OLD.node <> ''
+                      AND OLD.pending_after_dump
+                      AND NEW.dumped THEN
+                    NEW.status := 0;
+                    NEW.node := '';
+                    NEW.started_at := 0;
+                    NEW.dumped := false;
+                    NEW.pending_after_dump := false;
+                END IF;
+                RETURN NEW;
+            END;
+            $$ LANGUAGE plpgsql;
+            "#,
+        )
+        .execute(&mut *trigger_tx)
+        .await?;
+        sqlx::query(
+            r#"
+            CREATE OR REPLACE FUNCTION file_list_jobs_pending_after_run_insert()
+            RETURNS trigger AS $$
+            DECLARE
+                existing_status INT;
+                existing_node VARCHAR;
+            BEGIN
+                IF NEW.status = 0
+                   AND NEW.node = ''
+                   AND NEW.started_at = 0
+                   AND NEW.updated_at = 0
+                   AND NEW.dumped = false
+                   AND NEW.lease_generation = 0
+                   AND NEW.pending_after_run = false
+                   AND NEW.pending_after_dump = false THEN
+                    SELECT status, node
+                    INTO existing_status, existing_node
+                    FROM file_list_jobs
+                    WHERE stream = NEW.stream
+                      AND offsets = NEW.offsets
+                    FOR UPDATE;
+                    IF existing_status = 1 THEN
+                        UPDATE file_list_jobs
+                        SET pending_after_run = true
+                        WHERE stream = NEW.stream
+                          AND offsets = NEW.offsets
+                          AND status = 1;
+                        RETURN NULL;
+                    ELSIF existing_status = 2 AND existing_node <> '' THEN
+                        UPDATE file_list_jobs
+                        SET pending_after_dump = true
+                        WHERE stream = NEW.stream
+                          AND offsets = NEW.offsets
+                          AND status = 2
+                          AND node <> '';
+                        RETURN NULL;
+                    END IF;
+                END IF;
+                RETURN NEW;
+            END;
+            $$ LANGUAGE plpgsql;
+            "#,
+        )
+        .execute(&mut *trigger_tx)
+        .await?;
+        sqlx::query(
+            r#"
+            DO $$
+            BEGIN
+            DROP TRIGGER IF EXISTS file_list_jobs_pending_after_run_transition ON file_list_jobs;
+            CREATE TRIGGER file_list_jobs_pending_after_run_transition
+            BEFORE UPDATE OF status, dumped ON file_list_jobs
+            FOR EACH ROW
+            EXECUTE FUNCTION file_list_jobs_pending_after_run_transition();
+
+            DROP TRIGGER IF EXISTS file_list_jobs_pending_after_run_insert ON file_list_jobs;
+            CREATE TRIGGER file_list_jobs_pending_after_run_insert
+            BEFORE INSERT ON file_list_jobs
+            FOR EACH ROW
+            EXECUTE FUNCTION file_list_jobs_pending_after_run_insert();
+            END
+            $$;
+            "#,
+        )
+        .execute(&mut *trigger_tx)
+        .await?;
+        trigger_tx.commit().await?;
+
+        sqlx::query(
+            "CREATE UNIQUE INDEX IF NOT EXISTS file_list_jobs_stream_offsets_idx ON file_list_jobs (stream, offsets);",
         )
         .execute(pool)
         .await?;
@@ -3618,6 +4761,7 @@ mod tests {
             compressed_size: 10000,
             flattened: false,
             index_size: 5000,
+            index_generation: 0,
             bloom_ver: 0,
         }
     }
@@ -3631,6 +4775,8 @@ mod tests {
             id: 0,
             selection: None,
             row_group_size: None,
+            selection_exact: false,
+            native_predicate: Default::default(),
         }
     }
 
@@ -3651,7 +4797,9 @@ mod tests {
     #[tokio::test]
     async fn test_postgres_file_list_new() {
         let postgres_file_list = PostgresFileList::new();
-        assert!(!std::ptr::eq(&postgres_file_list, &PostgresFileList::new()));
+        // zero-sized structs share addresses in release builds — pointer
+        // identity is meaningless; constructing it at all is the test
+        let _ = &postgres_file_list;
     }
 
     #[tokio::test]
@@ -3663,6 +4811,1019 @@ mod tests {
             std::mem::size_of_val(&default_list),
             std::mem::size_of_val(&new_list)
         );
+    }
+
+    /// #50: the SKIP LOCKED single-statement claim — racing claimers must
+    /// partition the pending pool (no double-claims, no global lock), the
+    /// claim must be oldest enqueue/requeue first (updated_at, then id) in
+    /// normal mode and freshest-first (offsets DESC) in fast mode, and
+    /// RETURNING must yield usable rows. Runs against REAL postgres (the .93
+    /// lesson: sqlite-only suites let a pg-only decode bug ship a fleet-wide
+    /// regression).
+    #[tokio::test]
+    #[ignore = "Requires test PostgreSQL database setup"]
+    async fn pg_get_pending_jobs_skip_locked_claims() {
+        let pool = setup_test_db().await;
+        cleanup_test_data(&pool).await;
+
+        let list = PostgresFileList::new();
+        // rows inserted directly: the claim is under test, not add_job (whose
+        // ON CONFLICT arm needs the prod unique index this harness omits)
+        for (i, name) in ["s1", "s2", "s3", "s4", "s5"].iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO file_list_jobs (org, stream, offsets, status, node, started_at, updated_at) \
+                 VALUES ('org', $1, $2, 0, '', 0, 0);",
+            )
+            .bind(format!("org/logs/{name}"))
+            .bind(1_000 + i as i64)
+            .execute(&pool)
+            .await
+            .expect("insert job");
+        }
+
+        // two racing claimers, all-in-one statement each
+        let (a, b) = tokio::join!(
+            list.get_pending_jobs("node-a", 3, FileListJobOrder::EnqueueOldest, None, None,),
+            list.get_pending_jobs("node-b", 3, FileListJobOrder::EnqueueOldest, None, None,),
+        );
+        let a = a.expect("claim a");
+        let b = b.expect("claim b");
+        assert_eq!(
+            a.len() + b.len(),
+            5,
+            "every pending row claimed exactly once"
+        );
+        let mut ids: Vec<i64> = a.iter().chain(b.iter()).map(|r| r.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 5, "no double-claims across racing claimers");
+        // Equal enqueue times use stable id as their deterministic tie-break.
+        for claim in [&a, &b] {
+            assert!(claim.windows(2).all(|w| w[0].id < w[1].id));
+        }
+        // rows are Running and owned after the claim
+        let (running,): (i64,) =
+            sqlx::query_as("SELECT count(*) FROM file_list_jobs WHERE status = 1 AND node <> '';")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(running, 5);
+
+        assert!(
+            list.get_pending_jobs("node-c", 3, FileListJobOrder::EnqueueOldest, None, None,)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // OffsetNewest honors the inclusive lower and exclusive upper bounds.
+        sqlx::query("UPDATE file_list_jobs SET status = 0, node = '';")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let fast = list
+            .get_pending_jobs(
+                "node-f",
+                5,
+                FileListJobOrder::OffsetNewest,
+                Some(1_001),
+                Some(1_005),
+            )
+            .await
+            .expect("freshest claim");
+        assert_eq!(
+            fast.iter().map(|r| r.offsets).collect::<Vec<_>>(),
+            vec![1_004, 1_003, 1_002, 1_001]
+        );
+        assert!(fast.iter().all(|r| r.lease_generation > 0));
+
+        // A requeued low-id row must not monopolize the FIFO. Seed explicit
+        // enqueue clocks to pin the PostgreSQL ORDER BY behavior.
+        cleanup_test_data(&pool).await;
+        let low_id: i64 = sqlx::query_scalar(
+            "INSERT INTO file_list_jobs \
+             (org, stream, offsets, status, node, started_at, updated_at) \
+             VALUES ('org', 'org/logs/requeued', 2000, 0, '', 0, 200) RETURNING id;",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let waiting_id: i64 = sqlx::query_scalar(
+            "INSERT INTO file_list_jobs \
+             (org, stream, offsets, status, node, started_at, updated_at) \
+             VALUES ('org', 'org/logs/waiting', 2001, 0, '', 0, 100) RETURNING id;",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(low_id < waiting_id);
+        let fair = list
+            .get_pending_jobs(
+                "node-fair",
+                1,
+                FileListJobOrder::EnqueueOldest,
+                Some(2_000),
+                Some(2_002),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fair.len(), 1);
+        assert_eq!(fair[0].id, waiting_id);
+        cleanup_test_data(&pool).await;
+        let requeued_fast_id: i64 = sqlx::query_scalar(
+            "INSERT INTO file_list_jobs \
+             (org, stream, offsets, status, node, started_at, updated_at) \
+             VALUES ('org', 'org/logs/fast-requeued', 3000, 0, '', 0, 200) RETURNING id;",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let waiting_fast_id: i64 = sqlx::query_scalar(
+            "INSERT INTO file_list_jobs \
+             (org, stream, offsets, status, node, started_at, updated_at) \
+             VALUES ('org', 'org/logs/fast-waiting', 3000, 0, '', 0, 100) RETURNING id;",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(requeued_fast_id < waiting_fast_id);
+        let fast_fair = list
+            .get_pending_jobs(
+                "node-fast-fair",
+                1,
+                FileListJobOrder::OffsetNewest,
+                Some(3_000),
+                Some(3_001),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fast_fair.len(), 1);
+        assert_eq!(
+            fast_fair[0].id, waiting_fast_id,
+            "same-hour work with the older enqueue clock must precede the requeued row"
+        );
+        cleanup_test_data(&pool).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires test PostgreSQL database setup"]
+    async fn pg_generation_fences_same_node_aba_stale_and_dump_leases() {
+        let pool = setup_test_db().await;
+        cleanup_test_data(&pool).await;
+        let list = PostgresFileList::new();
+        let offset = 1_900_000_000_000_000_i64;
+        sqlx::query(
+            "INSERT INTO file_list_jobs \
+             (org, stream, offsets, status, node, started_at, updated_at) \
+             VALUES ('org', 'org/logs/fence', $1, 0, '', 0, 0);",
+        )
+        .bind(offset)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let first = list
+            .get_pending_jobs(
+                "same-node",
+                1,
+                FileListJobOrder::EnqueueOldest,
+                Some(offset),
+                Some(offset + 1),
+            )
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(
+            list.set_job_pending_owned(first.id, "same-node", first.lease_generation)
+                .await
+                .unwrap()
+        );
+        let second = list
+            .get_pending_jobs(
+                "same-node",
+                1,
+                FileListJobOrder::EnqueueOldest,
+                Some(offset),
+                Some(offset + 1),
+            )
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(second.lease_generation, first.lease_generation + 1);
+        assert!(
+            !list
+                .touch_job_lease(
+                    second.id,
+                    "same-node",
+                    first.lease_generation,
+                    FileListJobStatus::Running,
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            !list
+                .set_job_pending_owned(second.id, "same-node", first.lease_generation)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !list
+                .set_job_done_owned(second.id, "same-node", first.lease_generation)
+                .await
+                .unwrap()
+        );
+
+        sqlx::query("UPDATE file_list_jobs SET updated_at = 0 WHERE id = $1;")
+            .bind(second.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        list.check_running_jobs(1).await.unwrap();
+        let (status, node, reset_generation): (i32, String, i64) = sqlx::query_as(
+            "SELECT status, node, lease_generation FROM file_list_jobs WHERE id = $1;",
+        )
+        .bind(second.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(status, FileListJobStatus::Pending as i32);
+        assert!(node.is_empty());
+        assert_eq!(reset_generation, second.lease_generation + 1);
+
+        sqlx::query(
+            "UPDATE file_list_jobs SET status = $1, dumped = false, node = '', updated_at = 0 \
+             WHERE id = $2;",
+        )
+        .bind(FileListJobStatus::Done)
+        .bind(second.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let dump = list
+            .get_pending_dump_jobs("dump-node", 1)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(dump.lease_generation, reset_generation + 1);
+        assert!(
+            list.touch_job_lease(
+                dump.id,
+                "dump-node",
+                dump.lease_generation,
+                FileListJobStatus::Done,
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            !list
+                .set_job_dumped_status_owned(dump.id, "dump-node", reset_generation, true)
+                .await
+                .unwrap()
+        );
+
+        let same_id = list
+            .add_job("org", StreamType::Logs, "fence", offset)
+            .await
+            .unwrap();
+        assert_eq!(same_id, dump.id);
+        let (status, node, run_marker, dump_marker): (i32, String, bool, bool) = sqlx::query_as(
+            "SELECT status, node, pending_after_run, pending_after_dump \
+                 FROM file_list_jobs WHERE id = $1;",
+        )
+        .bind(dump.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(status, FileListJobStatus::Done as i32);
+        assert_eq!(node, "dump-node");
+        assert!(!run_marker);
+        assert!(dump_marker);
+
+        assert!(
+            list.set_job_dumped_status_owned(dump.id, "dump-node", dump.lease_generation, false)
+                .await
+                .unwrap()
+        );
+        let (status, node, dumped, run_marker, dump_marker): (i32, String, bool, bool, bool) =
+            sqlx::query_as(
+                "SELECT status, node, dumped, pending_after_run, pending_after_dump \
+             FROM file_list_jobs WHERE id = $1;",
+            )
+            .bind(dump.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(status, FileListJobStatus::Done as i32);
+        assert!(node.is_empty());
+        assert!(!dumped);
+        assert!(!run_marker);
+        assert!(dump_marker);
+
+        let retry = list
+            .get_pending_dump_jobs("dump-node", 1)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(retry.id, dump.id);
+        assert_eq!(retry.lease_generation, dump.lease_generation + 1);
+        assert!(
+            list.set_job_dumped_status_owned(retry.id, "dump-node", retry.lease_generation, true,)
+                .await
+                .unwrap()
+        );
+        let (status, node, dumped, run_marker, dump_marker): (i32, String, bool, bool, bool) =
+            sqlx::query_as(
+                "SELECT status, node, dumped, pending_after_run, pending_after_dump \
+             FROM file_list_jobs WHERE id = $1;",
+            )
+            .bind(dump.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(status, FileListJobStatus::Pending as i32);
+        assert!(node.is_empty());
+        assert!(!dumped);
+        assert!(!run_marker);
+        assert!(!dump_marker);
+        cleanup_test_data(&pool).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires test PostgreSQL database setup"]
+    async fn pg_sweep_does_not_retrigger_active_job() {
+        let pool = setup_test_db().await;
+        cleanup_test_data(&pool).await;
+        let list = PostgresFileList::new();
+        let offset = 1_930_000_000_000_000_i64;
+        let id = list
+            .add_job_for_sweep("sweep_org", StreamType::Logs, "sweep", offset)
+            .await
+            .unwrap();
+        let first = list
+            .get_pending_jobs(
+                "merge-node",
+                1,
+                FileListJobOrder::EnqueueOldest,
+                Some(offset),
+                Some(offset + 1),
+            )
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                list.add_job_for_sweep("sweep_org", StreamType::Logs, "sweep", offset)
+                    .await
+                    .unwrap(),
+                id
+            );
+        }
+        let running: (i32, String, i64, bool, bool) = sqlx::query_as(
+            "SELECT status, node, lease_generation, pending_after_run, pending_after_dump \
+             FROM file_list_jobs WHERE id = $1;",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            running,
+            (
+                FileListJobStatus::Running as i32,
+                "merge-node".to_string(),
+                first.lease_generation,
+                false,
+                false
+            )
+        );
+        assert!(
+            list.set_job_done_owned(id, "merge-node", first.lease_generation)
+                .await
+                .unwrap()
+        );
+        let status: i32 = sqlx::query_scalar("SELECT status FROM file_list_jobs WHERE id = $1;")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(status, FileListJobStatus::Done as i32);
+        assert_eq!(
+            list.add_job_for_sweep("sweep_org", StreamType::Logs, "sweep", offset)
+                .await
+                .unwrap(),
+            id
+        );
+        let second = list
+            .get_pending_jobs(
+                "merge-node",
+                1,
+                FileListJobOrder::EnqueueOldest,
+                Some(offset),
+                Some(offset + 1),
+            )
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        list.add_job("sweep_org", StreamType::Logs, "sweep", offset)
+            .await
+            .unwrap();
+        list.add_job_for_sweep("sweep_org", StreamType::Logs, "sweep", offset)
+            .await
+            .unwrap();
+        let latched: bool =
+            sqlx::query_scalar("SELECT pending_after_run FROM file_list_jobs WHERE id = $1;")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(latched, "sweep must not erase a genuine new-file trigger");
+        assert!(
+            list.set_job_done_owned(id, "merge-node", second.lease_generation)
+                .await
+                .unwrap()
+        );
+        let status: i32 = sqlx::query_scalar("SELECT status FROM file_list_jobs WHERE id = $1;")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(status, FileListJobStatus::Pending as i32);
+        cleanup_test_data(&pool).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires test PostgreSQL database setup"]
+    async fn pg_running_retrigger_is_durable_fenced_and_retry_safe() {
+        let pool = setup_test_db().await;
+        cleanup_test_data(&pool).await;
+        let list = PostgresFileList::new();
+        let offset = 1_910_000_000_000_000_i64;
+
+        let id = list
+            .add_job(
+                "retrigger_org",
+                StreamType::Logs,
+                "running_retrigger",
+                offset,
+            )
+            .await
+            .unwrap();
+        let first = list
+            .get_pending_jobs(
+                "merge-node",
+                1,
+                FileListJobOrder::EnqueueOldest,
+                Some(offset),
+                Some(offset + 1),
+            )
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(first.id, id);
+
+        assert_eq!(
+            list.add_job(
+                "retrigger_org",
+                StreamType::Logs,
+                "running_retrigger",
+                offset
+            )
+            .await
+            .unwrap(),
+            id
+        );
+        let latched: (i32, String, i64, bool, bool) = sqlx::query_as(
+            "SELECT status, node, lease_generation, pending_after_run, pending_after_dump \
+             FROM file_list_jobs WHERE id = $1;",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(latched.0, FileListJobStatus::Running as i32);
+        assert_eq!(latched.1, "merge-node");
+        assert_eq!(latched.2, first.lease_generation);
+        assert!(latched.3);
+        assert!(!latched.4, "merge and dump latches are independent");
+
+        assert!(
+            !list
+                .set_job_done_owned(id, "merge-node", first.lease_generation - 1)
+                .await
+                .unwrap()
+        );
+        let latch_after_stale: bool =
+            sqlx::query_scalar("SELECT pending_after_run FROM file_list_jobs WHERE id = $1;")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(latch_after_stale);
+        assert!(
+            list.set_job_done_owned(id, "merge-node", first.lease_generation)
+                .await
+                .unwrap()
+        );
+        let requeued: (i32, String, i64, bool, bool) = sqlx::query_as(
+            "SELECT status, node, started_at, pending_after_run, pending_after_dump \
+             FROM file_list_jobs WHERE id = $1;",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(requeued.0, FileListJobStatus::Pending as i32);
+        assert!(requeued.1.is_empty());
+        assert_eq!(requeued.2, 0);
+        assert!(!requeued.3);
+        assert!(!requeued.4);
+
+        let second = list
+            .get_pending_jobs(
+                "merge-node",
+                1,
+                FileListJobOrder::EnqueueOldest,
+                Some(offset),
+                Some(offset + 1),
+            )
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(second.id, id);
+        assert_eq!(second.lease_generation, first.lease_generation + 1);
+        assert!(
+            list.set_job_done_owned(id, "merge-node", second.lease_generation)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !list
+                .set_job_done_owned(id, "merge-node", second.lease_generation)
+                .await
+                .unwrap(),
+            "a normal completion is accepted exactly once"
+        );
+        let finished: (i32, bool) =
+            sqlx::query_as("SELECT status, pending_after_run FROM file_list_jobs WHERE id = $1;")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(finished, (FileListJobStatus::Done as i32, false));
+
+        let failure_offset = offset + 1;
+        let failure_id = list
+            .add_job(
+                "retrigger_org",
+                StreamType::Traces,
+                "failed_retrigger",
+                failure_offset,
+            )
+            .await
+            .unwrap();
+        let failed_run = list
+            .get_pending_jobs(
+                "failure-node",
+                1,
+                FileListJobOrder::EnqueueOldest,
+                Some(failure_offset),
+                Some(failure_offset + 1),
+            )
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(failed_run.id, failure_id);
+        list.add_job(
+            "retrigger_org",
+            StreamType::Traces,
+            "failed_retrigger",
+            failure_offset,
+        )
+        .await
+        .unwrap();
+        assert!(
+            list.set_job_pending_owned(failure_id, "failure-node", failed_run.lease_generation,)
+                .await
+                .unwrap()
+        );
+        let preserved: (i32, bool) =
+            sqlx::query_as("SELECT status, pending_after_run FROM file_list_jobs WHERE id = $1;")
+                .bind(failure_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(preserved, (FileListJobStatus::Pending as i32, true));
+
+        let retry = list
+            .get_pending_jobs(
+                "failure-node",
+                1,
+                FileListJobOrder::EnqueueOldest,
+                Some(failure_offset),
+                Some(failure_offset + 1),
+            )
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let consumed: bool =
+            sqlx::query_scalar("SELECT pending_after_run FROM file_list_jobs WHERE id = $1;")
+                .bind(failure_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(!consumed);
+        assert!(
+            list.set_job_done_owned(failure_id, "failure-node", retry.lease_generation)
+                .await
+                .unwrap()
+        );
+        let retry_status: i32 =
+            sqlx::query_scalar("SELECT status FROM file_list_jobs WHERE id = $1;")
+                .bind(failure_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(retry_status, FileListJobStatus::Done as i32);
+
+        let old_offset = offset + 2;
+        let old_id = list
+            .add_job(
+                "retrigger_org",
+                StreamType::Logs,
+                "old_worker_retrigger",
+                old_offset,
+            )
+            .await
+            .unwrap();
+        let old_stream = format!("retrigger_org/{}/old_worker_retrigger", StreamType::Logs);
+        let legacy_add_sql = "INSERT INTO file_list_jobs (org, stream, offsets, status, node, started_at, updated_at) \
+             VALUES ($1, $2, $3, $4, '', 0, 0) \
+             ON CONFLICT (stream, offsets) DO UPDATE SET status = $4, node = '', started_at = 0 \
+             WHERE file_list_jobs.status = $5;";
+        let mut pending_insert_tx = pool.begin().await.unwrap();
+        let pending_legacy_add = sqlx::query(legacy_add_sql)
+            .bind("retrigger_org")
+            .bind(&old_stream)
+            .bind(old_offset)
+            .bind(FileListJobStatus::Pending)
+            .bind(FileListJobStatus::Done)
+            .execute(&mut *pending_insert_tx)
+            .await
+            .unwrap();
+        assert_eq!(pending_legacy_add.rows_affected(), 0);
+        let pending_unchanged: (i32, bool) =
+            sqlx::query_as("SELECT status, pending_after_run FROM file_list_jobs WHERE id = $1;")
+                .bind(old_id)
+                .fetch_one(&mut *pending_insert_tx)
+                .await
+                .unwrap();
+        assert_eq!(
+            pending_unchanged,
+            (FileListJobStatus::Pending as i32, false)
+        );
+        let claim_while_legacy_insert_is_open = list
+            .get_pending_jobs(
+                "old-node",
+                1,
+                FileListJobOrder::EnqueueOldest,
+                Some(old_offset),
+                Some(old_offset + 1),
+            )
+            .await
+            .unwrap();
+        assert!(claim_while_legacy_insert_is_open.is_empty());
+        pending_insert_tx.commit().await.unwrap();
+        let old_claim = list
+            .get_pending_jobs(
+                "old-node",
+                1,
+                FileListJobOrder::EnqueueOldest,
+                Some(old_offset),
+                Some(old_offset + 1),
+            )
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(old_claim.id, old_id);
+        let legacy_add = sqlx::query(legacy_add_sql)
+            .bind("retrigger_org")
+            .bind(&old_stream)
+            .bind(old_offset)
+            .bind(FileListJobStatus::Pending)
+            .bind(FileListJobStatus::Done)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(legacy_add.rows_affected(), 0);
+        let old_latched: (i32, String, bool) = sqlx::query_as(
+            "SELECT status, node, pending_after_run FROM file_list_jobs WHERE id = $1;",
+        )
+        .bind(old_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            old_latched,
+            (
+                FileListJobStatus::Running as i32,
+                "old-node".to_string(),
+                true
+            )
+        );
+
+        let legacy_completion_sql = format!(
+            "UPDATE file_list_jobs SET status = $1, updated_at = $2, dumped = $3, node = '' \
+             WHERE id IN ({old_id});"
+        );
+        let completed = sqlx::query(&legacy_completion_sql)
+            .bind(FileListJobStatus::Done)
+            .bind(now_micros())
+            .bind(true)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(completed.rows_affected(), 1);
+        let old_requeued: (i32, String, i64, bool) = sqlx::query_as(
+            "SELECT status, node, started_at, pending_after_run \
+             FROM file_list_jobs WHERE id = $1;",
+        )
+        .bind(old_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            old_requeued,
+            (FileListJobStatus::Pending as i32, String::new(), 0, false)
+        );
+
+        let old_rerun = list
+            .get_pending_jobs(
+                "old-node-2",
+                1,
+                FileListJobOrder::EnqueueOldest,
+                Some(old_offset),
+                Some(old_offset + 1),
+            )
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(old_rerun.id, old_id);
+        assert_eq!(old_rerun.lease_generation, old_claim.lease_generation + 1);
+        let completed_rerun = sqlx::query(&legacy_completion_sql)
+            .bind(FileListJobStatus::Done)
+            .bind(now_micros())
+            .bind(true)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(completed_rerun.rows_affected(), 1);
+        let old_finished: (i32, bool) =
+            sqlx::query_as("SELECT status, pending_after_run FROM file_list_jobs WHERE id = $1;")
+                .bind(old_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(old_finished, (FileListJobStatus::Done as i32, false));
+        let no_extra_rerun = list
+            .get_pending_jobs(
+                "old-node-3",
+                1,
+                FileListJobOrder::EnqueueOldest,
+                Some(old_offset),
+                Some(old_offset + 1),
+            )
+            .await
+            .unwrap();
+        assert!(no_extra_rerun.is_empty());
+        let dump_offset = old_offset + 1;
+        let dump_id = list
+            .add_job(
+                "retrigger_org",
+                StreamType::Logs,
+                "legacy_dump_retrigger",
+                dump_offset,
+            )
+            .await
+            .unwrap();
+        let dump_stream = format!("retrigger_org/{}/legacy_dump_retrigger", StreamType::Logs);
+        sqlx::query(
+            "UPDATE file_list_jobs \
+             SET status = $1, node = 'legacy-dump-node', started_at = 42, \
+                 updated_at = $2, dumped = false, lease_generation = lease_generation + 1 \
+             WHERE id = $3;",
+        )
+        .bind(FileListJobStatus::Done)
+        .bind(now_micros())
+        .bind(dump_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let dump_add = sqlx::query(legacy_add_sql)
+            .bind("retrigger_org")
+            .bind(&dump_stream)
+            .bind(dump_offset)
+            .bind(FileListJobStatus::Pending)
+            .bind(FileListJobStatus::Done)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(dump_add.rows_affected(), 0);
+        let owned_dump: (i32, String, i64, i64, bool, bool) = sqlx::query_as(
+            "SELECT status, node, started_at, lease_generation, \
+                    pending_after_run, pending_after_dump \
+             FROM file_list_jobs WHERE id = $1;",
+        )
+        .bind(dump_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            owned_dump,
+            (
+                FileListJobStatus::Done as i32,
+                "legacy-dump-node".to_string(),
+                42,
+                1,
+                false,
+                true
+            )
+        );
+        sqlx::query(
+            "UPDATE file_list_jobs SET dumped = true, node = '', updated_at = $1 WHERE id = $2;",
+        )
+        .bind(now_micros())
+        .bind(dump_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let dump_requeued: (i32, String, i64, bool, bool, bool) = sqlx::query_as(
+            "SELECT status, node, started_at, dumped, pending_after_run, pending_after_dump \
+             FROM file_list_jobs WHERE id = $1;",
+        )
+        .bind(dump_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            dump_requeued,
+            (
+                FileListJobStatus::Pending as i32,
+                String::new(),
+                0,
+                false,
+                false,
+                false
+            )
+        );
+        let dump_rerun = list
+            .get_pending_jobs(
+                "merge-after-dump",
+                1,
+                FileListJobOrder::EnqueueOldest,
+                Some(dump_offset),
+                Some(dump_offset + 1),
+            )
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(dump_rerun.id, dump_id);
+        assert!(
+            list.set_job_done_owned(dump_id, "merge-after-dump", dump_rerun.lease_generation)
+                .await
+                .unwrap()
+        );
+
+        let stale_offset = old_offset + 2;
+        let stale_id = list
+            .add_job(
+                "retrigger_org",
+                StreamType::Traces,
+                "legacy_stale_completion",
+                stale_offset,
+            )
+            .await
+            .unwrap();
+        let stale_stream = format!(
+            "retrigger_org/{}/legacy_stale_completion",
+            StreamType::Traces
+        );
+        let stale_claim = list
+            .get_pending_jobs(
+                "timed-out-old-node",
+                1,
+                FileListJobOrder::EnqueueOldest,
+                Some(stale_offset),
+                Some(stale_offset + 1),
+            )
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let stale_add = sqlx::query(legacy_add_sql)
+            .bind("retrigger_org")
+            .bind(&stale_stream)
+            .bind(stale_offset)
+            .bind(FileListJobStatus::Pending)
+            .bind(FileListJobStatus::Done)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(stale_add.rows_affected(), 0);
+        sqlx::query(
+            "UPDATE file_list_jobs \
+             SET status = $1, node = '', lease_generation = lease_generation + 1 \
+             WHERE id = $2;",
+        )
+        .bind(FileListJobStatus::Pending)
+        .bind(stale_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE file_list_jobs \
+             SET status = $1, updated_at = $2, dumped = true, node = '' \
+             WHERE id = $3;",
+        )
+        .bind(FileListJobStatus::Done)
+        .bind(now_micros())
+        .bind(stale_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let stale_preserved: (i32, String, i64, bool, bool) = sqlx::query_as(
+            "SELECT status, node, started_at, dumped, pending_after_run \
+             FROM file_list_jobs WHERE id = $1;",
+        )
+        .bind(stale_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            stale_preserved,
+            (
+                FileListJobStatus::Pending as i32,
+                String::new(),
+                0,
+                false,
+                false
+            )
+        );
+        let stale_rerun = list
+            .get_pending_jobs(
+                "replacement-node",
+                1,
+                FileListJobOrder::EnqueueOldest,
+                Some(stale_offset),
+                Some(stale_offset + 1),
+            )
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(stale_rerun.id, stale_id);
+        assert_eq!(
+            stale_rerun.lease_generation,
+            stale_claim.lease_generation + 2
+        );
+
+        let fresh_offset = old_offset + 3;
+        let fresh_stream = format!("retrigger_org/{}/ordinary_legacy_insert", StreamType::Logs);
+        let ordinary_insert = sqlx::query(legacy_add_sql)
+            .bind("retrigger_org")
+            .bind(&fresh_stream)
+            .bind(fresh_offset)
+            .bind(FileListJobStatus::Pending)
+            .bind(FileListJobStatus::Done)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(ordinary_insert.rows_affected(), 1);
+        let ordinary_row: (i32, bool) = sqlx::query_as(
+            "SELECT status, pending_after_run FROM file_list_jobs \
+             WHERE stream = $1 AND offsets = $2;",
+        )
+        .bind(&fresh_stream)
+        .bind(fresh_offset)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(ordinary_row, (FileListJobStatus::Pending as i32, false));
+        cleanup_test_data(&pool).await;
     }
 
     #[tokio::test]
@@ -3853,6 +6014,7 @@ mod tests {
                 id: 0,
                 account: "account1".to_string(),
                 file: "org1/stream1/logs/2021/01/01/pg_deleted1.parquet".to_string(),
+                index_generation: 0,
                 flattened: false,
                 index_file: false,
             },
@@ -3860,6 +6022,7 @@ mod tests {
                 id: 0,
                 account: "account1".to_string(),
                 file: "org1/stream1/logs/2021/01/01/pg_deleted2.parquet".to_string(),
+                index_generation: 0,
                 flattened: true,
                 index_file: true,
             },
@@ -3934,24 +6097,6 @@ mod tests {
 
         let result = postgres_list.get(file_key).await;
         assert!(result.is_err()); // Should return error for missing file
-    }
-
-    #[tokio::test]
-    #[ignore = "Requires test PostgreSQL database setup"]
-    async fn test_update_flattened() {
-        let pool = setup_test_db().await;
-        cleanup_test_data(&pool).await;
-
-        let postgres_list = PostgresFileList::new();
-        let meta = create_test_file_meta();
-        let file_key = "test_org/test_stream/logs/2021/01/01/pg_flatten_test.parquet";
-
-        // Add file first
-        let _ = postgres_list.add("test_account", file_key, &meta).await;
-
-        // Update flattened status
-        let _result = postgres_list.update_flattened(file_key, true).await;
-        // assert!(result.is_ok());
     }
 
     #[tokio::test]
@@ -4093,6 +6238,57 @@ mod tests {
             .inner_batch_process("file_list", &empty_files)
             .await;
         assert!(result.is_ok());
+    }
+
+    /// The malformed-SQL regression at the builder level: a degenerate add
+    /// item must reject the WHOLE batch — deterministically, before any SQL
+    /// or DB connection — never be skipped inside `push_values` (the skip
+    /// emitted an empty `()` VALUES tuple: "syntax error at or near )", and
+    /// with valid SQL it would have deleted the merge inputs while dropping
+    /// the output row). These run without a database: the rejection happens
+    /// before the pool is touched.
+    #[tokio::test]
+    async fn test_inner_batch_process_rejects_degenerate_add_before_sql() {
+        let postgres_list = PostgresFileList::new();
+
+        // the live shape: the merge output row with min_ts = 0
+        let mut poisoned = create_test_file_key(
+            "acc",
+            "files/default/logs/default/2026/07/24/10/7486616.vix",
+            false,
+        );
+        poisoned.meta.min_ts = 0;
+
+        let err = postgres_list
+            .inner_batch_process("file_list", std::slice::from_ref(&poisoned))
+            .await
+            .expect_err("degenerate meta must fail the batch");
+        assert!(
+            matches!(err, Error::InvalidFileMeta(_)),
+            "expected InvalidFileMeta, got: {err:?}"
+        );
+        assert!(err.is_deterministic_db_error());
+
+        // a healthy sibling does not rescue the batch: all-or-nothing
+        let healthy = create_test_file_key(
+            "acc",
+            "files/default/logs/default/2026/07/24/10/7486617.vix",
+            false,
+        );
+        let err = postgres_list
+            .inner_batch_process("file_list", &[healthy, poisoned])
+            .await
+            .expect_err("a mixed batch must fail as a whole");
+        assert!(matches!(err, Error::InvalidFileMeta(_)));
+
+        // an unparseable add key is equally deterministic
+        let bad_key = create_test_file_key("acc", "not-a-file-key", false);
+        let err = postgres_list
+            .inner_batch_process("file_list", &[bad_key])
+            .await
+            .expect_err("unparseable key must fail the batch");
+        assert!(matches!(err, Error::InvalidFileMeta(_)));
+        assert!(err.is_deterministic_db_error());
     }
 
     #[tokio::test]
@@ -4431,7 +6627,6 @@ mod tests {
                 "pg_query_stream",
                 PartitionTimeLevel::Daily,
                 time_range,
-                None,
             )
             .await;
 
@@ -4506,5 +6701,288 @@ mod tests {
         // Empty / invalid falls back to midnight UTC.
         assert_eq!(maintenance_hour(""), 0);
         assert_eq!(maintenance_hour("foo,bar"), 0);
+    }
+
+    /// The fragmented-hour discovery and the online creation of the pending
+    /// index against a partitioned table shape (daily range partitions), in
+    /// a schema of its own.
+    #[tokio::test]
+    #[ignore = "Requires test PostgreSQL database setup"]
+    async fn pg_bloom_discovery_on_partitions() {
+        use std::str::FromStr;
+        const SCHEMA: &str = "bloom_discovery_test";
+        let database_url = std::env::var("TEST_POSTGRES_URL").unwrap_or_else(|_| {
+            "postgresql://postgres:password@localhost:5432/openobserve_test".to_string()
+        });
+        let options = sqlx::postgres::PgConnectOptions::from_str(&database_url)
+            .expect("parse TEST_POSTGRES_URL")
+            .options([("search_path", SCHEMA)]);
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(options)
+            .await
+            .expect("connect to test PostgreSQL database");
+        let run = async |sql: &str| {
+            sqlx::query(sql)
+                .execute(&pool)
+                .await
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        };
+        run(&format!("DROP SCHEMA IF EXISTS {SCHEMA} CASCADE")).await;
+        run(&format!("CREATE SCHEMA {SCHEMA}")).await;
+        run(&file_list_partition_ddl("file_list")).await;
+        let days = ["2026/11/20", "2026/11/21", "2026/11/22", "2026/11/23"];
+        for (i, day) in days[..3].iter().enumerate() {
+            run(&format!(
+                "CREATE TABLE file_list_p_{i} PARTITION OF file_list FOR VALUES FROM ('{day}/00') TO ('{}/00')",
+                days[i + 1]
+            ))
+            .await;
+        }
+        for ddl in file_list_partition_index_ddl("file_list") {
+            run(&ddl).await;
+        }
+        // (hour, version, files of that version)
+        let mut rows: Vec<(&str, i64, usize)> = Vec::new();
+        // four one-file versions: candidate
+        rows.extend((1..=4).map(|v| ("2026/11/20/05", 100 + v, 1)));
+        // three large versions and ONE small one: a visit would write the
+        // small version back alone and leave four versions, so not a candidate
+        rows.extend((1..=3).map(|v| ("2026/11/21/05", 200 + v, 3)));
+        rows.push(("2026/11/21/05", 204, 1));
+        // two large and TWO small versions: candidate
+        rows.extend((1..=2).map(|v| ("2026/11/21/06", 300 + v, 3)));
+        rows.extend((3..=4).map(|v| ("2026/11/21/06", 300 + v, 2)));
+        // at the cap: not a candidate
+        rows.extend((1..=3).map(|v| ("2026/11/21/07", 400 + v, 1)));
+        // fragmented, but not settled yet
+        rows.extend((1..=4).map(|v| ("2026/11/22/05", 500 + v, 1)));
+        // pending files are not versions
+        rows.push(("2026/11/21/07", 0, 2));
+        rows.push(("2026/11/20/06", 0, 1));
+        for (hour, version, files) in rows {
+            for n in 0..files {
+                sqlx::query(
+                    "INSERT INTO file_list (account, org, stream, date, file, min_ts, max_ts, records, original_size, compressed_size, index_size, bloom_ver, updated_at) \
+                     VALUES ('acct', 'org', 'org/logs/s', $1, $2, 1, 2, 3, 100, 10, 5, $3, 7)",
+                )
+                .bind(hour)
+                .bind(format!("{version}_{n}.vix"))
+                .bind(version)
+                .execute(&pool)
+                .await
+                .expect("insert file");
+            }
+        }
+        let hours = |buckets: Vec<(String, String)>| {
+            buckets
+                .into_iter()
+                .map(|(stream, date)| {
+                    assert_eq!(stream, "org/logs/s");
+                    date
+                })
+                .collect::<Vec<_>>()
+        };
+        let candidates = bloom_fragmented_buckets(&pool, "2026/11/22/00", 3, 2, 10)
+            .await
+            .expect("fragmented hours");
+        assert_eq!(hours(candidates), ["2026/11/21/06", "2026/11/20/05"]);
+        let newest = bloom_fragmented_buckets(&pool, "2026/11/22/00", 3, 2, 1)
+            .await
+            .expect("fragmented hours, limit 1");
+        assert_eq!(hours(newest), ["2026/11/21/06"]);
+        // the aggregation setting does not outlive the statement's transaction
+        let setting: String = sqlx::query_scalar("SHOW enable_partitionwise_aggregate")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(setting, "off");
+
+        // (partitions with an attached pending index, validity of the parent index)
+        let index_state = async || {
+            let attached: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_inherits WHERE inhparent = to_regclass($1)",
+            )
+            .bind(BLOOM_PENDING_INDEX)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            (
+                attached,
+                index_is_valid(&pool, BLOOM_PENDING_INDEX).await.unwrap(),
+            )
+        };
+        // a table created by this version has the index on every partition
+        assert_eq!(index_state().await, (3, Some(true)));
+        assert_eq!(ensure_bloom_pending_index(&pool).await.unwrap(), 0);
+
+        // a table created by an older version: no such index at all
+        run(&format!("DROP INDEX {BLOOM_PENDING_INDEX}")).await;
+        assert_eq!(index_state().await, (0, None));
+        assert_eq!(ensure_bloom_pending_index(&pool).await.unwrap(), 3);
+        assert_eq!(index_state().await, (3, Some(true)));
+        assert_eq!(ensure_bloom_pending_index(&pool).await.unwrap(), 0);
+        // a partition created afterwards is indexed by the declaration
+        run(
+            "CREATE TABLE file_list_p_3 PARTITION OF file_list FOR VALUES FROM ('2026/11/23/00') TO ('2026/11/24/00')",
+        )
+        .await;
+        assert_eq!(index_state().await, (4, Some(true)));
+
+        // a run that stopped after the declaration and one partition, with
+        // the build of the next partition left invalid
+        run(&format!("DROP INDEX {BLOOM_PENDING_INDEX}")).await;
+        run(&format!(
+            "CREATE INDEX {BLOOM_PENDING_INDEX} ON ONLY file_list {BLOOM_PENDING_INDEX_DEF}"
+        ))
+        .await;
+        run(&format!(
+            "CREATE INDEX file_list_p_0_bloom_pending_idx ON file_list_p_0 {BLOOM_PENDING_INDEX_DEF}"
+        ))
+        .await;
+        run(&format!(
+            "ALTER INDEX {BLOOM_PENDING_INDEX} ATTACH PARTITION file_list_p_0_bloom_pending_idx"
+        ))
+        .await;
+        run(&format!(
+            "CREATE INDEX file_list_p_1_bloom_pending_idx ON file_list_p_1 {BLOOM_PENDING_INDEX_DEF}"
+        ))
+        .await;
+        run("UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'file_list_p_1_bloom_pending_idx'::regclass").await;
+        assert_eq!(index_state().await, (1, Some(false)));
+        assert_eq!(ensure_bloom_pending_index(&pool).await.unwrap(), 3);
+        assert_eq!(index_state().await, (4, Some(true)));
+        assert_eq!(
+            index_is_valid(&pool, "file_list_p_1_bloom_pending_idx")
+                .await
+                .unwrap(),
+            Some(true)
+        );
+
+        // the index holds exactly the rows the pending scans look for
+        let definition: String = sqlx::query_scalar("SELECT pg_get_indexdef(to_regclass($1))")
+            .bind(BLOOM_PENDING_INDEX)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(
+            definition.contains("(date, stream) INCLUDE (updated_at)")
+                && definition.contains("index_size > 0")
+                && definition.contains("bloom_ver = 0"),
+            "{definition}"
+        );
+        run(&format!("DROP SCHEMA {SCHEMA} CASCADE")).await;
+    }
+
+    /// `query_records_by_ids` against a partitioned table shape (daily
+    /// range partitions, per-partition id index) in a schema of its own,
+    /// because the shared harness table above is unpartitioned.
+    #[tokio::test]
+    #[ignore = "Requires test PostgreSQL database setup"]
+    async fn pg_query_records_by_ids_spans_partitions_and_batches() {
+        use std::str::FromStr;
+
+        const SCHEMA: &str = "query_by_ids_test";
+        let database_url = std::env::var("TEST_POSTGRES_URL").unwrap_or_else(|_| {
+            "postgresql://postgres:password@localhost:5432/openobserve_test".to_string()
+        });
+        let options = sqlx::postgres::PgConnectOptions::from_str(&database_url)
+            .expect("parse TEST_POSTGRES_URL")
+            .options([("search_path", SCHEMA)]);
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(options)
+            .await
+            .expect("connect to test PostgreSQL database");
+        for ddl in [
+            format!("DROP SCHEMA IF EXISTS {SCHEMA} CASCADE"),
+            format!("CREATE SCHEMA {SCHEMA}"),
+            file_list_partition_ddl("file_list"),
+        ] {
+            sqlx::query(&ddl)
+                .execute(&pool)
+                .await
+                .expect("create table");
+        }
+        let days = ["2026/11/20", "2026/11/21", "2026/11/22"];
+        for (i, day) in days.iter().enumerate() {
+            let next = days.get(i + 1).copied().unwrap_or("2026/11/23");
+            sqlx::query(&format!(
+                "CREATE TABLE file_list_p_{i} PARTITION OF file_list FOR VALUES FROM ('{day}/00') TO ('{next}/00')"
+            ))
+            .execute(&pool)
+            .await
+            .expect("create partition");
+        }
+        for ddl in file_list_partition_index_ddl("file_list") {
+            sqlx::query(&ddl)
+                .execute(&pool)
+                .await
+                .expect("create index");
+        }
+
+        // three files per day; ids come from the shared identity sequence
+        let mut ids_by_day: Vec<Vec<i64>> = Vec::new();
+        for (d, day) in days.iter().enumerate() {
+            let mut ids = Vec::new();
+            for n in 0..3i64 {
+                let id: i64 = sqlx::query_scalar(
+                    "INSERT INTO file_list (account, org, stream, date, file, min_ts, max_ts, records, original_size, compressed_size, index_size, bloom_ver, updated_at) \
+                     VALUES ('acct', 'org', 'org/logs/s', $1, $2, 1, 2, $3, 100, 10, 5, $4, 0) RETURNING id",
+                )
+                .bind(format!("{day}/{:02}", n + 5))
+                .bind(format!("f{d}{n}.vix"))
+                .bind(n + 1)
+                .bind(1000 + n)
+                .fetch_one(&pool)
+                .await
+                .expect("insert file");
+                ids.push(id);
+            }
+            ids_by_day.push(ids);
+        }
+        let all: Vec<i64> = ids_by_day.iter().flatten().copied().collect();
+        let sorted_ids = |records: &[FileRecord]| {
+            let mut ids: Vec<i64> = records.iter().map(|r| r.id).collect();
+            ids.sort_unstable();
+            ids
+        };
+
+        // every partition in range, more than one statement, unknown ids ignored
+        let mut wanted = all.clone();
+        wanted.extend([i64::MAX, 0]);
+        let whole = ("2026/11/20/00".to_string(), "2026/11/23/00".to_string());
+        let records = query_records_by_ids(&pool, &wanted, Some(&whole), 4)
+            .await
+            .expect("query all days");
+        assert_eq!(sorted_ids(&records), all);
+        let first = records
+            .iter()
+            .find(|r| r.id == ids_by_day[0][0])
+            .expect("first inserted row");
+        assert_eq!(
+            (first.date.as_str(), first.file.as_str(), first.records),
+            ("2026/11/20/05", "f00.vix", 1)
+        );
+        assert_eq!(first.bloom_ver, 1000);
+        assert_eq!(first.stream, "org/logs/s");
+
+        // the date range bounds the result: rows of other days are not returned
+        let middle = ("2026/11/21/00".to_string(), "2026/11/22/00".to_string());
+        let records = query_records_by_ids(&pool, &all, Some(&middle), QUERY_BY_IDS_BATCH_SIZE)
+            .await
+            .expect("query one day");
+        assert_eq!(sorted_ids(&records), ids_by_day[1]);
+
+        // no date range: every partition is searched
+        let records = query_records_by_ids(&pool, &all, None, QUERY_BY_IDS_BATCH_SIZE)
+            .await
+            .expect("query without a date range");
+        assert_eq!(sorted_ids(&records), all);
+
+        sqlx::query(&format!("DROP SCHEMA {SCHEMA} CASCADE"))
+            .execute(&pool)
+            .await
+            .expect("drop schema");
     }
 }

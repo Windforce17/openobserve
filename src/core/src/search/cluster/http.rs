@@ -37,7 +37,11 @@ use proto::cluster_rpc::SearchQuery;
 use vector_enrichment::TableRegistry;
 
 use crate::service::search::{
-    SearchResult, cluster::flight, sql::Sql, utils::is_default_query_limit_exceeded,
+    SearchResult,
+    cluster::flight,
+    datafusion::source_synthesis::{expand_star_source_hits, record_batches_to_star_hits},
+    sql::Sql,
+    utils::is_default_query_limit_exceeded,
 };
 
 #[tracing::instrument(name = "service:search:cluster", skip_all)]
@@ -47,15 +51,12 @@ pub async fn search(
     _req_regions: Vec<String>,
     _req_clusters: Vec<String>,
     _need_super_cluster: bool,
+    sql: Arc<Sql>,
 ) -> Result<search::Response> {
     let start = std::time::Instant::now();
     let trace_id = req.trace_id.clone();
     let query_type = query.query_type.to_lowercase();
     let track_total_hits = query.track_total_hits;
-
-    // handle request time range
-    let meta = Sql::new_from_req(&req, &query).await?;
-    let sql = Arc::new(meta);
 
     // set this value to null & use it later on results ,
     // this being to avoid performance impact of query fn being applied during query
@@ -71,7 +72,7 @@ pub async fn search(
         _req_regions,
         _req_clusters,
         _need_super_cluster,
-        Some(sql.clone()),
+        sql.clone(),
     )
     .await;
 
@@ -90,14 +91,45 @@ pub async fn search(
     if !merge_batches.is_empty() {
         let schema = merge_batches[0].schema();
         let batches_query_ref: Vec<&RecordBatch> = merge_batches.iter().collect();
-        let mut json_rows = record_batches_to_json_rows(&batches_query_ref)
-            .map_err(|e| Error::ErrorCode(ErrorCodes::ServerInternalError(e.to_string())))?;
-
-        // Check if query limit exceeded, if so truncate and do not truncate if query is a limit
-        // query
-        let default_query_limit = config::get_config().limit.query_default_limit as usize;
-        if is_default_query_limit_exceeded(json_rows.len(), &sql) {
-            json_rows.truncate(default_query_limit);
+        let star_query = sql
+            .schemas
+            .values()
+            .any(|schema| schema.contains_field(vortex_index::SOURCE_COL_NAME));
+        let cfg = config::get_config();
+        let default_query_limit = cfg.limit.query_default_limit as usize;
+        let (json_rows, star_stats) = if star_query && cfg.limit.query_star_direct_hits {
+            let num_rows = merge_batches.iter().try_fold(0usize, |total, batch| {
+                total.checked_add(batch.num_rows()).ok_or_else(|| {
+                    Error::ErrorCode(ErrorCodes::ServerInternalError(
+                        "Search result row count overflow".to_string(),
+                    ))
+                })
+            })?;
+            let max_rows =
+                is_default_query_limit_exceeded(num_rows, &sql).then_some(default_query_limit);
+            record_batches_to_star_hits(&batches_query_ref, max_rows)
+                .map_err(|e| Error::ErrorCode(ErrorCodes::ServerInternalError(e.to_string())))?
+        } else {
+            let mut json_rows = record_batches_to_json_rows(&batches_query_ref)
+                .map_err(|e| Error::ErrorCode(ErrorCodes::ServerInternalError(e.to_string())))?;
+            if is_default_query_limit_exceeded(json_rows.len(), &sql) {
+                json_rows.truncate(default_query_limit);
+            }
+            let stats = expand_star_source_hits(&mut json_rows, star_query);
+            (json_rows, stats)
+        };
+        drop(batches_query_ref);
+        drop(merge_batches);
+        if star_stats.degraded() > 0 {
+            log::warn!(
+                "[trace_id {trace_id}] http->search: {} of {} star hits could not be materialized from _source (missing {}, non-string {}, unparsable {}, first parse error: {}); returned their physical columns only",
+                star_stats.degraded(),
+                json_rows.len(),
+                star_stats.missing_source,
+                star_stats.non_string_source,
+                star_stats.unparsable_source,
+                star_stats.first_parse_error.as_deref().unwrap_or("none"),
+            );
         }
 
         let mut sources: Vec<json::Value> = if query_fn.is_empty() {
@@ -153,17 +185,13 @@ pub async fn search(
                             log::error!("[trace_id {trace_id}] Error applying vrl function: {e}");
                         }
 
-                        ret_val
-                            .as_array()
-                            .ok_or(Error::Message("Expected array".to_string()))?
-                            .iter()
-                            .filter_map(|v| {
-                                if !v.is_null() && v.is_object() {
-                                    flatten::flatten(v.clone()).ok()
-                                } else {
-                                    None
-                                }
-                            })
+                        let json::Value::Array(values) = ret_val else {
+                            return Err(Error::Message("Expected array".to_string()));
+                        };
+                        values
+                            .into_iter()
+                            .filter(|v| v.is_object())
+                            .filter_map(|v| flatten::flatten(v).ok())
                             .collect::<Vec<_>>()
                     } else {
                         let mut error = "".to_string();
@@ -241,17 +269,15 @@ pub async fn search(
         if use_query_fn {
             for source in sources {
                 if source.is_object() {
-                    result.add_hit(
-                        &flatten::flatten(source).map_err(|e| Error::Message(e.to_string()))?,
-                    );
+                    result
+                        .hits
+                        .push(flatten::flatten(source).map_err(|e| Error::Message(e.to_string()))?);
                 } else {
-                    result.add_hit(&source);
+                    result.hits.push(source);
                 }
             }
         } else {
-            for source in sources {
-                result.add_hit(&source);
-            }
+            result.hits = sources;
         }
     }
 
@@ -327,20 +353,13 @@ pub async fn search(
 // NOTE: careful use it, before enter it, should add trace_id to query_manager
 pub async fn search_inner(
     req: Request,
-    query: SearchQuery,
+    _query: SearchQuery,
     _req_regions: Vec<String>,
     _req_clusters: Vec<String>,
     _need_super_cluster: bool,
-    sql: Option<Arc<Sql>>,
+    sql: Arc<Sql>,
 ) -> Result<SearchResult> {
     let trace_id = req.trace_id.clone();
-    let sql = match sql {
-        Some(s) => s,
-        None => {
-            let meta = Sql::new_from_req(&req, &query).await?;
-            Arc::new(meta)
-        }
-    };
 
     #[cfg(feature = "enterprise")]
     let local_cluster_search = _req_regions == vec!["local"]
@@ -359,7 +378,7 @@ pub async fn search_inner(
             &trace_id,
             sql.clone(),
             req,
-            query,
+            _query,
             _req_regions,
             _req_clusters,
         )

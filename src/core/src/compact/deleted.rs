@@ -13,10 +13,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use config::{
-    meta::stream::{FileKey, FileMeta},
-    utils::inverted_index::to_tantivy_name,
-};
+use config::meta::stream::{FileKey, FileListDeleted, FileMeta};
+use futures::{StreamExt, stream};
 use infra::{file_list as infra_file_list, storage};
 
 // Batch size for deleting files from file_list_deleted table
@@ -27,108 +25,57 @@ pub async fn delete(org_id: &str, time_max: i64) -> Result<i64, anyhow::Error> {
     if files.is_empty() {
         return Ok(0);
     }
-    let files_num = files.len() as i64;
+    let concurrency = config::get_config().limit.cpu_num.max(1);
+    let deleted = stream::iter(files.into_iter().map(delete_one))
+        .buffer_unordered(concurrency)
+        .filter_map(std::future::ready)
+        .collect::<Vec<_>>()
+        .await;
 
-    // delete files from storage
-    if let Err(e) = storage::del(
-        files
-            .iter()
-            .filter_map(|file| {
-                if !ingester::is_wal_file(&file.file) {
-                    Some((file.account.as_str(), file.file.as_str()))
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>(),
-    )
-    .await
-    {
-        // maybe the file already deleted, so we just skip the `not found` error
-        if !e.to_string().to_lowercase().contains("not found") {
-            log::error!("[COMPACTOR] delete files from storage failed: {e}");
-            return Err(e.into());
-        }
+    if deleted.is_empty() {
+        return Ok(0);
     }
-
-    // delete related inverted index puffin files
-    let inverted_index_files = files
-        .iter()
-        .filter_map(|file| {
-            if file.index_file {
-                to_tantivy_name(&file.file).map(|f| (file.account.to_string(), f))
-            } else {
-                None
-            }
-        })
-        .collect::<Vec<_>>();
-    if !inverted_index_files.is_empty()
-        && let Err(e) = storage::del(
-            inverted_index_files
-                .iter()
-                .map(|file| (file.0.as_str(), file.1.as_str()))
-                .collect::<Vec<_>>(),
-        )
-        .await
-    {
-        // maybe the file already deleted or there's not related index files,
-        // so we just skip the `not found` error
-        if !e.to_string().to_lowercase().contains("not found") {
-            log::error!("[COMPACTOR] delete files from storage failed: {e}");
-            return Err(e.into());
-        }
-    }
-
-    // delete flattened files from storage
-    let flattened_files = files
-        .iter()
-        .filter_map(|file| {
-            if file.flattened {
-                Some((
-                    file.account.to_string(),
-                    super::flatten::generate_flatten_file_key(&file.file),
-                ))
-            } else {
-                None
-            }
-        })
-        .collect::<Vec<_>>();
-    if !flattened_files.is_empty()
-        && let Err(e) = storage::del(
-            flattened_files
-                .iter()
-                .map(|file| (file.0.as_str(), file.1.as_str()))
-                .collect::<Vec<_>>(),
-        )
-        .await
-    {
-        // maybe the file already deleted, so we just skip the `not found` error
-        if !e.to_string().to_lowercase().contains("not found") {
-            log::error!("[COMPACTOR] delete files from storage failed: {e}");
-            return Err(e.into());
-        }
-    }
-
-    // delete files from file_list_deleted table
-    if let Err(e) = infra_file_list::batch_remove_deleted(
-        &files
-            .iter()
-            .map(|file| {
-                FileKey::new(
-                    file.id,
-                    file.account.clone(),
-                    file.file.clone(),
-                    FileMeta::default(),
-                    false,
-                )
-            })
-            .collect::<Vec<_>>(),
-    )
-    .await
-    {
+    if let Err(e) = infra_file_list::batch_remove_deleted(&deleted).await {
         log::error!("[COMPACTOR] delete files from table failed: {e}");
         return Err(e.into());
     }
 
-    Ok(files_num)
+    Ok(deleted.len() as i64)
+}
+
+async fn delete_one(file: FileListDeleted) -> Option<FileKey> {
+    let storage_deleted = if ingester::is_wal_file(&file.file) {
+        true
+    } else {
+        match storage::delete(&file.account, &file.file).await {
+            Ok(()) => {
+                if let Some(sidecar) = config::vix_sidecar_key(&file.file, file.index_generation) {
+                    match storage::delete(&file.account, &sidecar).await {
+                        Ok(()) => true,
+                        Err(e) => {
+                            log::error!(
+                                "[COMPACTOR] delete sidecar {sidecar} failed; retaining \
+                                 deletion row for retry: {e}"
+                            );
+                            false
+                        }
+                    }
+                } else {
+                    true
+                }
+            }
+            Err(e) => {
+                log::error!(
+                    "[COMPACTOR] delete object {} failed; retaining deletion row for retry: {e}",
+                    file.file
+                );
+                false
+            }
+        }
+    };
+    storage_deleted.then(|| completed_row(file))
+}
+
+fn completed_row(file: FileListDeleted) -> FileKey {
+    FileKey::new(file.id, file.account, file.file, FileMeta::default(), false)
 }

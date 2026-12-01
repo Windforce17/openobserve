@@ -31,13 +31,10 @@ use datafusion::{
     physical_plan::execute_stream,
 };
 use futures::TryStreamExt;
-#[cfg(all(feature = "enterprise", feature = "vortex"))]
-use o2_enterprise::enterprise::search::vortex::{Utf8Compressor, VORTEX_RUNTIME};
-#[cfg(all(feature = "enterprise", feature = "vortex"))]
 use vortex::{
     VortexSessionDefault,
-    array::{ArrayRef, arrow::FromArrowArray},
-    dtype::{DType, arrow::FromArrowType},
+    array::ArrayRef,
+    arrow::ArrowSessionExt,
     file::{VortexWriteOptions, WriteStrategyBuilder},
     io::session::RuntimeSessionExt,
     session::VortexSession,
@@ -47,9 +44,16 @@ use crate::datafusion::{
     exec::DataFusionContextBuilder,
     merge::{MergeParquetResult, append_metadata},
     table_provider::uniontable::NewUnionTable,
+    vortex_support::{Utf8Compressor, VORTEX_RUNTIME, legacy_write_session},
 };
 
 const TIMESTAMP_ALIAS: &str = "_timestamp_alias";
+fn downsampling_context_builder() -> DataFusionContextBuilder<'static> {
+    DataFusionContextBuilder::new()
+        .trace_id("merge_parquet_files_with_downsampling")
+        .sorted_by_time(true)
+        .shared_merge_pool(true)
+}
 
 pub async fn merge_parquet_files_with_downsampling(
     schema: Arc<Schema>,
@@ -66,10 +70,8 @@ pub async fn merge_parquet_files_with_downsampling(
     log::debug!("merge_parquet_files_with_downsampling sql: {sql}");
 
     // create datafusion context
-    let ctx = DataFusionContextBuilder::new()
-        .trace_id("merge_parquet_files_with_downsampling")
-        .sorted_by_time(true)
-        .build(get_config().limit.datafusion_min_partition_num)
+    let ctx = downsampling_context_builder()
+        .build(cfg.limit.datafusion_min_partition_num)
         .await?;
     // register union table
     let union_table = Arc::new(NewUnionTable::new(schema.clone(), tables));
@@ -112,15 +114,8 @@ pub async fn merge_parquet_files_with_downsampling(
         FileFormat::Parquet => {
             write_downsampled_parquet(rx, &schema, bloom_filter_fields, metadata, &cfg).await?
         }
-        #[cfg(all(feature = "enterprise", feature = "vortex"))]
         FileFormat::Vortex => {
             write_downsampled_vortex(rx, schema.clone(), cfg.compact.max_file_size as i64).await?
-        }
-        #[cfg(not(all(feature = "enterprise", feature = "vortex")))]
-        FileFormat::Vortex => {
-            return Err(DataFusionError::Execution(
-                "Vortex file format requires enterprise and vortex features".to_string(),
-            ));
         }
     };
 
@@ -206,7 +201,6 @@ async fn write_downsampled_parquet(
     Ok((bufs, file_metas))
 }
 
-#[cfg(all(feature = "enterprise", feature = "vortex"))]
 async fn write_downsampled_vortex(
     mut rx: tokio::sync::mpsc::Receiver<RecordBatch>,
     schema: Arc<datafusion::arrow::datatypes::Schema>,
@@ -222,12 +216,18 @@ async fn write_downsampled_vortex(
             let mut file_meta = FileMeta::default();
             let mut last_min_ts = 0;
 
-            let session = VortexSession::default().with_tokio();
-            let dtype = DType::from_arrow(schema.as_ref());
+            let session = legacy_write_session(
+                VortexSession::default()
+                    .with_handle(vortex_index::shared_vortex_execution_handle()?),
+            )?;
+            let dtype = session
+                .arrow()
+                .from_arrow_schema(schema.as_ref())
+                .map_err(|e| DataFusionError::Execution(format!("Vortex schema import: {e}")))?;
 
             // Helper to create write options - need to recreate for each writer
-            let strategy = WriteStrategyBuilder::default()
-                .with_compressor(Utf8Compressor::default())
+            let strategy = WriteStrategyBuilder::from_session(&session)
+                .with_compressor(Utf8Compressor::from_session(&session))
                 .build();
 
             let write_options =
@@ -266,11 +266,14 @@ async fn write_downsampled_vortex(
                 last_min_ts = get_min_timestamp(&batch_result);
 
                 // Write batch to current file (convert to Vortex array)
-                let array: ArrayRef = ArrayRef::from_arrow(batch_result, false).map_err(|e| {
-                    DataFusionError::Execution(format!(
-                        "Failed to convert arrow array to vortex array: {e}"
-                    ))
-                })?;
+                let array: ArrayRef = session
+                    .arrow()
+                    .from_arrow_record_batch(batch_result, schema.as_ref())
+                    .map_err(|e| {
+                        DataFusionError::Execution(format!(
+                            "Failed to convert arrow array to vortex array: {e}"
+                        ))
+                    })?;
                 writer.push(array).await?;
             }
 
@@ -412,6 +415,11 @@ mod tests {
             ],
         )
         .unwrap()
+    }
+
+    #[test]
+    fn downsampling_context_uses_shared_merge_pool() {
+        assert!(downsampling_context_builder().uses_shared_merge_pool());
     }
 
     #[test]
