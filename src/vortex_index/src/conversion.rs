@@ -2570,4 +2570,262 @@ mod tests {
             assert_eq!(operation.live.load(Ordering::SeqCst), 0);
         }
     }
+
+    fn build_disjoint_timestamp_vix(chunks: usize, rows_per_chunk: usize, payload_len: usize) -> bytes::Bytes {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("_timestamp", DataType::Int64, false),
+            Field::new("service_name", DataType::Utf8, false),
+            Field::new("body", DataType::Utf8, false),
+        ]));
+        let mut writer = crate::VixWriter::new(
+            &schema,
+            crate::VixWriterOptions {
+                row_group_size: rows_per_chunk,
+                ..Default::default()
+            },
+            false,
+        );
+        const VOCAB: &[&str] = &[
+            "request_id", "trace_span", "http_status", "upstream_ms", "region_ap",
+            "worker_pool", "sandbox_vm", "cache_hit", "retry_count", "auth_token",
+            "grpc_stream", "tls_cipher", "payload_len", "queue_depth", "tenant_org",
+            "webhook_evt",
+        ];
+        let make_payload = |seed: u64, target_len: usize| -> String {
+            let mut s = String::with_capacity(target_len + 64);
+            let mut x = seed ^ 0x9e37_79b9_7f4a_7c15;
+            while s.len() < target_len {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let w = VOCAB[((x >> 32) as usize) % VOCAB.len()];
+                let v = (x >> 16) as u32;
+                use std::fmt::Write;
+                let _ = write!(s, "{w}={v:08x} ");
+            }
+            s
+        };
+        for c in 0..chunks {
+            // Alternate chunks between in-window (even: 2_000_000+) and out-of-window
+            // (odd: 1_000_000+) so a timestamp window produces multiple disjoint ranges
+            // -> triggers RowSelection::VortexRange in docs.rs!
+            let base_ts = if c % 2 == 0 {
+                2_000_000_000i64 + (c as i64) * 100_000
+            } else {
+                1_000_000_000i64 + (c as i64) * 100_000
+            };
+            let ts: Vec<i64> = (0..rows_per_chunk).map(|r| base_ts + r as i64).collect();
+            let svc: Vec<String> = (0..rows_per_chunk)
+                .map(|r| format!("svc-c{c}-r{}", r % 16))
+                .collect();
+            let mut body = Vec::with_capacity(rows_per_chunk);
+            let mut source = Vec::with_capacity(rows_per_chunk);
+            for r in 0..rows_per_chunk {
+                let p = make_payload(((c as u64) << 20) | (r as u64), payload_len);
+                source.push(format!("{{\"chunk\":{c},\"row\":{r},\"body\":\"{p}\"}}"));
+                body.push(p);
+            }
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(arrow::array::Int64Array::from(ts)),
+                    Arc::new(StringArray::from(svc)),
+                    Arc::new(StringArray::from(body)),
+                ],
+            )
+            .unwrap();
+            writer
+                .push_batch_with_source(&batch, &StringArray::from(source), None)
+                .unwrap();
+        }
+        let (data, _) = writer.finish().unwrap();
+        data.into()
+    }
+
+    #[test]
+    fn vortex_range_pruned_scan_uses_ordered_conversion_and_matches_serial() {
+        let data = build_disjoint_timestamp_vix(8, 256, 64);
+        let ts_window = Some((1_900_000_000i64, 3_000_000_000i64));
+        let cols: Vec<String> = ["_timestamp", "service_name", "body"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+        // Serial baseline (no conversion operation)
+        let mut serial_ts = Vec::new();
+        let docs = crate::VixDocs::open(data.clone()).unwrap();
+        docs.scan_docs_selection_opts(Some(&cols), None, ts_window, &[], None, 0, &mut |b| {
+            let col = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::Int64Array>()
+                .unwrap();
+            serial_ts.extend(col.values().iter().copied());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(serial_ts.len(), 4 * 256);
+
+        // With conversion operation active: RowSelection::VortexRange MUST dispatch
+        // through convert_chunks_ordered instead of falling back to serial conversion.
+        let operation = Arc::new(Operation {
+            budget: Arc::new(ScanCpuBudget::new(
+                NonZeroUsize::new(4).unwrap(),
+                NonZeroUsize::new(16 * 1024 * 1024).unwrap(),
+            )),
+            cancelled: AtomicBool::new(false),
+            live: Arc::new(AtomicUsize::new(0)),
+            reservations_left: AtomicUsize::new(usize::MAX),
+            output_owners: Mutex::new(Vec::new()),
+        });
+        let mut conv_ts = Vec::new();
+        crate::source::with_read_operation(operation.clone(), || {
+            let docs = crate::VixDocs::open(data.clone()).unwrap();
+            docs.scan_docs_selection_opts(Some(&cols), None, ts_window, &[], None, 0, &mut |b| {
+                let col = b
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int64Array>()
+                    .unwrap();
+                conv_ts.extend(col.values().iter().copied());
+                Ok(())
+            })
+        })
+        .unwrap();
+
+        let snap = operation.budget.snapshot();
+        assert!(
+            snap.submitted > 0 && snap.completed == snap.submitted,
+            "expected VortexRange to use convert_chunks_ordered, got {snap:?}"
+        );
+        assert_eq!(conv_ts, serial_ts, "ordered conversion rows must match serial exactly");
+        operation.output_owners.lock().clear();
+        assert_eq!(operation.live.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn pipelined_decode_threads_propagates_cancellation_and_drains_cleanly() {
+        let data = build_disjoint_timestamp_vix(12, 256, 64);
+        let cols: Vec<String> = ["_timestamp", "service_name", "body", "_source"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let operation = Operation::new(4 * 1024 * 1024);
+        let mut seen = 0usize;
+        let err = crate::source::with_read_operation(operation.clone(), || {
+            let docs = crate::VixDocs::open(data.clone()).unwrap();
+            docs.scan_docs_selection_opts(Some(&cols), None, None, &[], None, 4, &mut |_b| {
+                seen += 1;
+                operation.cancelled.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().to_lowercase().contains("cancel"),
+            "expected cancellation error, got {err:#}"
+        );
+        assert_eq!(seen, 1, "must stop delivering batches immediately after cancellation");
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_fix3_vortex_range_and_decode_threads() {
+        use std::time::Instant;
+
+        // 64 chunks x 4,096 rows = 262,144 rows (~61 MiB compressed) with varied log payloads
+        let data = build_disjoint_timestamp_vix(64, 4096, 384);
+        let ts_window = Some((1_900_000_000i64, 3_000_000_000i64));
+        let cols_native: Vec<String> = ["_timestamp", "service_name", "body"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let cols_star: Vec<String> = ["_timestamp", "service_name", "body", "_source"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        const RUNS: usize = 3;
+
+        eprintln!(
+            "=== BENCH Fix 3 (compressed_vix={:.2} MiB, 64 chunks x 4096 rows, runs={RUNS}) ===",
+            data.len() as f64 / (1024.0 * 1024.0)
+        );
+
+        // Path A: VortexRange (16 disjoint surviving chunks) — serial vs convert_chunks_ordered (4 workers)
+        let mut serial_rows = 0usize;
+        let t0 = Instant::now();
+        for _ in 0..RUNS {
+            serial_rows = 0;
+            let docs = crate::VixDocs::open(data.clone()).unwrap();
+            docs.scan_docs_selection_opts(Some(&cols_native), None, ts_window, &[], None, 0, &mut |b| {
+                serial_rows += b.num_rows();
+                Ok(())
+            })
+            .unwrap();
+        }
+        let serial_ms = t0.elapsed().as_secs_f64() * 1000.0 / RUNS as f64;
+
+        let mut conv_rows = 0usize;
+        let mut last_snap = None;
+        let t1 = Instant::now();
+        for _ in 0..RUNS {
+            conv_rows = 0;
+            let op = Arc::new(Operation {
+                budget: Arc::new(ScanCpuBudget::new(
+                    NonZeroUsize::new(4).unwrap(),
+                    NonZeroUsize::new(256 * 1024 * 1024).unwrap(),
+                )),
+                cancelled: AtomicBool::new(false),
+                live: Arc::new(AtomicUsize::new(0)),
+                reservations_left: AtomicUsize::new(usize::MAX),
+                output_owners: Mutex::new(Vec::new()),
+            });
+            crate::source::with_read_operation(op.clone(), || {
+                let docs = crate::VixDocs::open(data.clone()).unwrap();
+                docs.scan_docs_selection_opts(Some(&cols_native), None, ts_window, &[], None, 0, &mut |b| {
+                    conv_rows += b.num_rows();
+                    Ok(())
+                })
+            })
+            .unwrap();
+            last_snap = Some(op.budget.snapshot());
+            op.output_owners.lock().clear();
+        }
+        let conv_ms = t1.elapsed().as_secs_f64() * 1000.0 / RUNS as f64;
+        assert_eq!(serial_rows, conv_rows);
+        eprintln!(
+            "[Fix3-A VortexRange native cols] serial={:.2}ms | convert_chunks_ordered(w=4)={:.2}ms (snap={:?}) | rows={} | speedup={:.2}x",
+            serial_ms, conv_ms, last_snap.unwrap(), conv_rows, serial_ms / conv_ms.max(0.001)
+        );
+
+        // Path B: SELECT * (_source projected, conversion disabled) — decode_threads=0 vs auto_decode_threads=4
+        let mut star_serial_rows = 0usize;
+        let t2 = Instant::now();
+        for _ in 0..RUNS {
+            star_serial_rows = 0;
+            let docs = crate::VixDocs::open(data.clone()).unwrap();
+            docs.scan_docs_selection_opts(Some(&cols_star), None, None, &[], None, 0, &mut |b| {
+                star_serial_rows += b.num_rows();
+                Ok(())
+            })
+            .unwrap();
+        }
+        let star_serial_ms = t2.elapsed().as_secs_f64() * 1000.0 / RUNS as f64;
+
+        let mut star_mt_rows = 0usize;
+        let t3 = Instant::now();
+        for _ in 0..RUNS {
+            star_mt_rows = 0;
+            let docs = crate::VixDocs::open(data.clone()).unwrap();
+            docs.scan_docs_selection_opts(Some(&cols_star), None, None, &[], None, 4, &mut |b| {
+                star_mt_rows += b.num_rows();
+                Ok(())
+            })
+            .unwrap();
+        }
+        let star_mt_ms = t3.elapsed().as_secs_f64() * 1000.0 / RUNS as f64;
+        assert_eq!(star_serial_rows, star_mt_rows);
+        eprintln!(
+            "[Fix3-B SELECT * (_source) full scan] decode_threads=0: {:.2}ms | auto_decode_threads=4: {:.2}ms | rows={} | speedup={:.2}x",
+            star_serial_ms, star_mt_ms, star_mt_rows, star_serial_ms / star_mt_ms.max(0.001)
+        );
+    }
 }

@@ -3220,7 +3220,7 @@ pub(crate) fn scan_blob_streaming(
     // file's chunks decode in parallel (we parallelize across files;
     // a single 4GB merged file used to decode on one core). Mirrors the
     // write path's pool. 0/1 keeps the single-thread shape.
-    let pool = if decode_threads > 1 {
+    let mut pool = if decode_threads > 1 {
         Some(
             crate::runtime_reclaim::configure_runtime(tokio::runtime::Builder::new_multi_thread())
                 .worker_threads(decode_threads)
@@ -3248,14 +3248,23 @@ pub(crate) fn scan_blob_streaming(
     let vxf = open_blob(&runtime, &session, blob)?;
     let conversion_operation = crate::source::current_read_operation().filter(|operation| {
         decode_threads <= 1
-            && matches!(&selection, RowSelection::All | RowSelection::Range(_))
+            && matches!(
+                &selection,
+                RowSelection::All | RowSelection::Range(_) | RowSelection::VortexRange(..)
+            )
             && operation.supports_conversion()
             && operation.scan_options().conversion.is_some()
     });
     // The rows an index selected: their chunks decode several at once when
     // the operation brings an admission for it, serially otherwise.
     let selection_decode = crate::source::current_read_operation()
-        .filter(|_| decode_threads <= 1 && matches!(&selection, RowSelection::Vortex(_)))
+        .filter(|_| {
+            decode_threads <= 1
+                && matches!(
+                    &selection,
+                    RowSelection::Vortex(_) | RowSelection::VortexRange(..)
+                )
+        })
         .and_then(|operation| {
             let budget = operation.scan_options().selection_decode?;
             Some((operation, budget))
@@ -3311,6 +3320,64 @@ pub(crate) fn scan_blob_streaming(
             Arc::new(move |array| vortex_to_record_batch(&session, array, &data_type))
         };
         crate::conversion::decode_chunks_ordered(chunks, operation, budget, decode, on_batch)?;
+    } else if let Some(pool) = pool.take() {
+        // Pipeline `vortex_to_record_batch` (which performs Zstd/FSST decompression
+        // and Arrow canonicalization) across `decode_threads` bounded worker tasks
+        // while emitting batches in strict chunk order.
+        let op_ctx = crate::source::current_read_operation();
+        let mem_ctx = crate::source::current_reader_memory_if_present();
+        let mut in_flight: std::collections::VecDeque<
+            tokio::task::JoinHandle<Result<RecordBatch>>,
+        > = std::collections::VecDeque::with_capacity(decode_threads);
+        let pipeline_result: Result<()> = (|| {
+            loop {
+                while in_flight.len() < decode_threads {
+                    crate::check_read_cancelled()?;
+                    match chunks.next() {
+                        Some(Ok(array)) => {
+                            let session = session.clone();
+                            let data_type = data_type.clone();
+                            let op = op_ctx.clone();
+                            let mem = mem_ctx.clone();
+                            in_flight.push_back(pool.spawn_blocking(move || {
+                                let _mem_scope = mem.map(crate::source::enter_reader_memory);
+                                match op {
+                                    Some(op) => crate::source::with_read_operation(op, || {
+                                        vortex_to_record_batch(&session, array, &data_type)
+                                    }),
+                                    None => vortex_to_record_batch(&session, array, &data_type),
+                                }
+                            }));
+                        }
+                        Some(Err(e)) => return Err(e.into()),
+                        None => break,
+                    }
+                }
+                let Some(handle) = in_flight.pop_front() else {
+                    break;
+                };
+                let batch = pool.block_on(handle).map_err(|e| {
+                    VixError::Malformed(format!("vix decode worker failed: {e}"))
+                })??;
+                crate::check_read_cancelled()?;
+                on_batch(batch)?;
+            }
+            Ok(())
+        })();
+        if pipeline_result.is_err() {
+            // Abort queued workers and wait for already-started ones to observe
+            // cancellation and exit before returning to the caller.
+            for handle in &in_flight {
+                handle.abort();
+            }
+            for handle in in_flight {
+                let _ = pool.block_on(handle);
+            }
+        }
+        drop(chunks);
+        drop(pool_runtime);
+        pool.shutdown_background();
+        pipeline_result?;
     } else {
         loop {
             crate::check_read_cancelled()?;

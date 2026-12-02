@@ -1621,9 +1621,12 @@ impl VixCoreOpener {
                                     .is_ok_and(|stored| stored.data_type() == field.data_type())
                                     && !matches!(field.name().as_str(), SOURCE_COL_NAME | config::ORIGINAL_DATA_COL_NAME)
                             });
-                        if wants_ranged && selection.is_none() && pure_native_projection
+                        let conversion_enabled = wants_ranged && selection.is_none() && pure_native_projection
                             && (!emit_ts_desc || docs.row_order().is_ts_desc())
                             && config::get_config().common.vix_scan_decode_threads <= 1
+                            && conversion_width.is_some()
+                            && conversion_bytes.is_some();
+                        if conversion_enabled
                             && let (Some(width), Some(bytes)) = (conversion_width, conversion_bytes)
                         {
                             let budget = Arc::new(vortex_index::ScanCpuBudget::new(width, bytes));
@@ -1631,6 +1634,20 @@ impl VixCoreOpener {
                                 operation.partition, &operation.location);
                             operation.options.lock().conversion = Some(budget);
                         }
+                        // When a few-file large full scan cannot use the shared conversion
+                        // pool (e.g. SELECT * projecting `_source` or schema cast), auto-assign
+                        // Vortex's multi-thread decode pool instead of running single-threaded.
+                        const AUTO_DECODE_MIN_FILE_BYTES: u64 = 32 * 1024 * 1024;
+                        let auto_decode_threads = if !conversion_enabled
+                            && selection.is_none()
+                            && (!emit_ts_desc || docs.row_order().is_ts_desc())
+                            && config::get_config().common.vix_scan_decode_threads == 0
+                            && file.object_meta.size >= AUTO_DECODE_MIN_FILE_BYTES
+                        {
+                            conversion_width.map_or(0, NonZeroUsize::get)
+                        } else {
+                            0
+                        };
                         let mut send = |batch: RecordBatch| {
                             let started = Instant::now();
                             let result = tx.blocking_send(Ok(batch))
@@ -1675,13 +1692,14 @@ impl VixCoreOpener {
                                 operation.partition, &operation.location);
                             operation.options.lock().selection_decode = Some(budget);
                         }
-                        scan_core_docs(
+                        scan_core_docs_with_decode_threads(
                             docs,
                             &projected_schema,
                             selection,
                             timestamp_filter,
                             &column_bounds,
                             batch_size,
+                            auto_decode_threads,
                             Some(&operation),
                             &mut send,
                         )
@@ -1835,6 +1853,7 @@ fn scan_core_file(
 /// Blocking scan of one opened docs blob: read the needed physical columns
 /// (row selection + `_timestamp` range pushed down) and materialize the
 /// requested logical columns batch by batch.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn scan_core_docs(
     docs: VixDocs,
@@ -1843,6 +1862,31 @@ fn scan_core_docs(
     timestamp_filter: Option<(i64, i64)>,
     column_bounds: &[ColumnBound],
     batch_size: usize,
+    operation: Option<&CoreScanOperation>,
+    on_batch: &mut dyn FnMut(RecordBatch) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    scan_core_docs_with_decode_threads(
+        docs,
+        projected_schema,
+        selection,
+        timestamp_filter,
+        column_bounds,
+        batch_size,
+        0,
+        operation,
+        on_batch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_core_docs_with_decode_threads(
+    docs: VixDocs,
+    projected_schema: &SchemaRef,
+    selection: Option<&RowIdBitmap>,
+    timestamp_filter: Option<(i64, i64)>,
+    column_bounds: &[ColumnBound],
+    batch_size: usize,
+    auto_decode_threads: usize,
     operation: Option<&CoreScanOperation>,
     on_batch: &mut dyn FnMut(RecordBatch) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
@@ -1858,7 +1902,12 @@ fn scan_core_docs(
     // (index row selections) stay single-threaded — they touch few chunks
     // and run many files concurrently already
     let decode_threads = if rows.is_none() {
-        config::get_config().common.vix_scan_decode_threads
+        let configured = config::get_config().common.vix_scan_decode_threads;
+        if configured > 0 {
+            configured
+        } else {
+            auto_decode_threads
+        }
     } else {
         0
     };

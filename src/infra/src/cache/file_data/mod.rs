@@ -168,7 +168,7 @@ impl RangeReadahead {
 /// the page cache, one hint per `piece` bytes; each call submits its
 /// device reads and returns without waiting for them. Returns the error
 /// of the first rejected hint.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn advise_willneed(
     fd: std::os::fd::RawFd,
     offset: u64,
@@ -195,6 +195,16 @@ fn advise_willneed(
         }
         done += length;
     }
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn advise_willneed(
+    _fd: std::os::fd::RawFd,
+    _offset: u64,
+    _len: usize,
+    _piece: usize,
+) -> std::io::Result<()> {
     Ok(())
 }
 

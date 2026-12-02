@@ -209,37 +209,32 @@ pub async fn query_by_ids(
     }
 
     // 4. set the local cache
-    if !cfg.common.local_mode {
-        let db_files = db_files.clone();
-        let trace_id = trace_id.to_string();
-        tokio::task::spawn(async move {
-            let start = std::time::Instant::now();
-            if let Err(e) = infra_file_list::LOCAL_CACHE
-                .batch_add_with_id(&db_files)
-                .await
-            {
-                log::error!("[trace_id {trace_id}] file_list set cache failed for db files: {e}");
-            }
-
-            log::info!(
-                "{}",
-                search_inspector_fields(
-                    format!(
-                        "[trace_id {trace_id}] file_list set cached_ids: {}, took: {} ms",
-                        db_files.len(),
-                        start.elapsed().as_millis()
-                    ),
-                    SearchInspectorFieldsBuilder::new()
-                        .trace_id(trace_id.to_string())
-                        .node_name(LOCAL_NODE.name.clone())
-                        .component("file_list set cached_ids".to_string())
-                        .search_role("follower".to_string())
-                        .duration(start.elapsed().as_millis() as usize)
-                        .desc(format!("set cached_ids: {}", db_files.len()))
-                        .build()
-                )
-            );
-        });
+    if !cfg.common.local_mode && !db_files.is_empty() {
+        let start = std::time::Instant::now();
+        if let Err(e) = infra_file_list::LOCAL_CACHE
+            .batch_add_with_id(&db_files)
+            .await
+        {
+            log::error!("[trace_id {trace_id}] file_list set cache failed for db files: {e}");
+        }
+        log::info!(
+            "{}",
+            search_inspector_fields(
+                format!(
+                    "[trace_id {trace_id}] file_list set cached_ids: {}, took: {} ms",
+                    db_files.len(),
+                    start.elapsed().as_millis()
+                ),
+                SearchInspectorFieldsBuilder::new()
+                    .trace_id(trace_id.to_string())
+                    .node_name(LOCAL_NODE.name.clone())
+                    .component("file_list set cached_ids".to_string())
+                    .search_role("follower".to_string())
+                    .duration(start.elapsed().as_millis() as usize)
+                    .desc(format!("set cached_ids: {}", db_files.len()))
+                    .build()
+            )
+        );
     }
 
     // 5. merge the results

@@ -2600,17 +2600,6 @@ fn evaluate_vix_index_with_empty_topn(
     let aggregate = idx_optimize_rule
         .as_ref()
         .is_some_and(|mode| !matches!(mode, IndexOptimizeMode::SimpleSelect(..)));
-    // Oversized raw values are omitted without marking the field partial.
-    // Refuse before query conversion: even an apparently empty posting result
-    // would otherwise remove a file containing matching oversized values.
-    if stats_eq.is_none()
-        && condition
-            .get_schema_fields(&[])
-            .iter()
-            .any(|field| reader.field_oversize_skips(field) != 0)
-    {
-        return Ok(RawVixResult::PartialFields);
-    }
     if aggregate {
         let group_fields: &[String] = match idx_optimize_rule.as_ref() {
             Some(IndexOptimizeMode::SimpleTopN(fields, ..)) => fields,
@@ -2639,24 +2628,44 @@ fn evaluate_vix_index_with_empty_topn(
         return Ok(RawVixResult::PartialFields);
     }
 
-    // New OR/LIKE candidates require stored-type and writer-coverage proof.
-    // Keep legacy equality/IN behavior unchanged and fail open before evaluation.
-    if !crate::index::pruning::file_candidates_safe(condition, reader)
-        .map_err(|e| e.context(format!("[trace_id {trace_id}] OR/LIKE coverage check")))?
-    {
-        return Ok(RawVixResult::PartialFields);
-    }
+    // Evaluate oversize-skip and OR/LIKE stored-type safety at CONJUNCT
+    // granularity: unsafe conjuncts skip and force DataFusion filter-back, while
+    // safe sibling conjuncts in the top-level AND still prune files and rows.
+    // Only bail the whole file (PartialFields) when zero conjuncts remain safe.
+    let safe_conjuncts: Vec<bool> = if stats_eq.is_some() {
+        vec![true; condition.conditions.len()]
+    } else {
+        let docs = reader.detached_docs();
+        let mut safe = Vec::with_capacity(condition.conditions.len());
+        for conjunct in &condition.conditions {
+            let has_oversize = conjunct
+                .get_schema_fields(&[])
+                .iter()
+                .any(|field| reader.field_oversize_skips(field) != 0);
+            let ok = !has_oversize
+                && crate::index::pruning::conjunct_candidates_safe(conjunct, reader, &docs)
+                    .map_err(|e| {
+                        e.context(format!("[trace_id {trace_id}] OR/LIKE coverage check"))
+                    })?;
+            safe.push(ok);
+        }
+        if !condition.conditions.is_empty() && safe.iter().all(|&ok| !ok) {
+            return Ok(RawVixResult::PartialFields);
+        }
+        safe
+    };
 
     // build the per-file query. Fields the file carries without raw-value
     // term capability skip their condition (has_skipped => add filter
     // back); fields NO document carries evaluate to the exact empty result
     // (the file is eliminated, not scanned). match_all values tokenize with
     // the canonical index tokenizer (the writer's).
-    let (query, verdicts) = match condition.to_vix_query_detailed(
+    let (query, verdicts) = match condition.to_vix_query_detailed_with_guard(
         trace_id,
         &|field| field_capability(reader, field),
         &index_match_all_tokens,
         fulltext_servable,
+        &|idx| safe_conjuncts.get(idx).copied().unwrap_or(true),
     ) {
         Ok(built) => built,
         // M16 §4: the whole condition is ONE skipped conjunct

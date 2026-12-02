@@ -566,14 +566,18 @@ fn is_expr_valid_for_index(expr: &Arc<dyn PhysicalExpr>, index_fields: &IndexFie
         // str_match/equality/IS-NOT-NULL condition. ILIKE case-folds
         // differently from the index's lowercase-contains, and a NOT LIKE
         // bitmap matches nearly every row — both stay on the scan path.
-        return !expr.negated()
+        if !expr.negated()
             && !expr.case_insensitive()
             && is_column(expr.expr())
             && index_fields
                 .get(get_column_name(expr.expr()))
                 .is_some_and(|dt| numeric_kind_of(dt).is_none())
             && try_physical_value(expr.pattern())
-                .is_some_and(|pattern| like_pattern_shape(&pattern).is_some());
+                .is_some_and(|pattern| like_pattern_shape(&pattern).is_some())
+        {
+            return true;
+        }
+        return crate::index::index_like_superset(expr, index_fields).is_some();
     } else if let Some(expr) = expr.downcast_ref::<IsNotNullExpr>() {
         // `field IS NOT NULL` maps to the core-file key-existence terms,
         // which exist for columns of every type
@@ -583,6 +587,11 @@ fn is_expr_valid_for_index(expr: &Arc<dyn PhysicalExpr>, index_fields: &IndexFie
         // null values from _source and key terms) — same coverage
         return is_column(expr.arg()) && index_fields.contains_key(get_column_name(expr.arg()));
     } else if let Some(expr) = expr.downcast_ref::<NotExpr>() {
+        // Never negate any subtree containing a superset-only LIKE: inverting a
+        // superset yields a subset and would drop matching rows.
+        if expr_contains_superset_like(expr.arg(), index_fields) {
+            return false;
+        }
         return is_expr_valid_for_index(expr.arg(), index_fields);
     } else if is_column(expr) {
         // DataFusion simplifies `bool_field = true` to the BARE column (and
@@ -595,6 +604,23 @@ fn is_expr_valid_for_index(expr: &Arc<dyn PhysicalExpr>, index_fields: &IndexFie
         return false;
     }
     true
+}
+
+fn expr_contains_superset_like(expr: &Arc<dyn PhysicalExpr>, index_fields: &IndexFields) -> bool {
+    if let Some(like) = expr.downcast_ref::<LikeExpr>() {
+        return crate::index::index_like_prefix(like, index_fields).is_none()
+            && !try_physical_value(like.pattern())
+                .is_some_and(|pattern| like_pattern_shape(&pattern).is_some())
+            && crate::index::index_like_superset(like, index_fields).is_some();
+    }
+    if let Some(bin) = expr.downcast_ref::<BinaryExpr>() {
+        return expr_contains_superset_like(bin.left(), index_fields)
+            || expr_contains_superset_like(bin.right(), index_fields);
+    }
+    if let Some(not) = expr.downcast_ref::<NotExpr>() {
+        return expr_contains_superset_like(not.arg(), index_fields);
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1104,12 +1130,55 @@ mod tests {
                 true,
                 Some(Condition::Prefix("name".to_string(), "err".to_string())),
             ),
-            // Suffix/interior wildcards still fail open.
-            (like(false, false, "name", "%err"), false, None),
+            // Suffix/interior/underscore/escaped LIKE with >=3-char literal segment
+            // extracts as Condition::Like (superset-only, DataFusion filter retained).
+            (
+                like(false, false, "name", "%err"),
+                true,
+                Some(Condition::Like("name".to_string(), "%err".to_string())),
+            ),
+            (
+                like(false, false, "name", "%sub_1UcJYQHkfKp4fCS9NtjzqeNf%"),
+                true,
+                Some(Condition::Like(
+                    "name".to_string(),
+                    "%sub_1UcJYQHkfKp4fCS9NtjzqeNf%".to_string(),
+                )),
+            ),
+            (
+                like(false, false, "name", "%ipcheck-ufkf7d5t%scheduled%"),
+                true,
+                Some(Condition::Like(
+                    "name".to_string(),
+                    "%ipcheck-ufkf7d5t%scheduled%".to_string(),
+                )),
+            ),
+            (
+                like(false, false, "name", "%foo\\%bar%"),
+                true,
+                Some(Condition::Like(
+                    "name".to_string(),
+                    "%foo\\%bar%".to_string(),
+                )),
+            ),
+            // Patterns whose literal segments have no >=3-char token stay fail-open.
             (like(false, false, "name", "%a%b%"), false, None),
-            // `_` and `\` escapes make the pattern more than a substring
             (like(false, false, "name", "%a_b%"), false, None),
             (like(false, false, "name", "%a\\%b%"), false, None),
+            // Never invert a superset LIKE directly or nested inside NOT(...)
+            (
+                not(like(false, false, "name", "%sub_1UcJ%")),
+                false,
+                None,
+            ),
+            (
+                not(and(
+                    eq(column("name"), literal("x")),
+                    like(false, false, "name", "%sub_1UcJ%"),
+                )),
+                false,
+                None,
+            ),
             // NOT LIKE / ILIKE stay on the scan path
             (like(true, false, "name", "%err%"), false, None),
             (like(false, true, "name", "%err%"), false, None),

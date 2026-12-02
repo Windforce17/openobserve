@@ -533,6 +533,7 @@ fn residual_supported_shape(condition: &Condition) -> bool {
         | Condition::NotEqual(..)
         | Condition::StrMatch(..)
         | Condition::Prefix(..)
+        | Condition::Like(..)
         | Condition::In(..)
         | Condition::IsNull(_)
         | Condition::IsNotNull(_)
