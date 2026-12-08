@@ -3659,7 +3659,7 @@ pub struct Compact {
     pub auto_merge_concurrency: bool,
     #[env_config(
         name = "ZO_COMPACT_LEASE_GENERATION_ENABLED",
-        default = false,
+        default = true,
         help = "Enable generation-fenced compactor merge and dump job claims after every node in the fleet has been upgraded."
     )]
     pub lease_generation_enabled: bool,
@@ -7681,6 +7681,7 @@ mod tests {
         assert!(cfg.disk_cache.block_enabled);
         assert_eq!(cfg.disk_cache.block_size, 16_384);
         assert!(cfg.common.feature_query_shared_percentiles);
+        assert!(cfg.compact.lease_generation_enabled);
 
         // Auto vix_eval_max_bytes scales up to 2 GiB on large hosts while
         // staying bounded by memory/8 on small containers.
