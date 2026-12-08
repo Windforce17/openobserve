@@ -1360,7 +1360,7 @@ pub struct Common {
     pub feature_query_remove_filter_with_index: bool,
     #[env_config(name = "ZO_FEATURE_QUERY_STREAMING_AGGS", default = true)]
     pub feature_query_streaming_aggs: bool,
-    #[env_config(name = "ZO_FEATURE_QUERY_SHARED_PERCENTILES", default = false)]
+    #[env_config(name = "ZO_FEATURE_QUERY_SHARED_PERCENTILES", default = true)]
     pub feature_query_shared_percentiles: bool,
     #[env_config(name = "ZO_FEATURE_JOIN_MATCH_ONE_ENABLED", default = false)]
     pub feature_join_match_one_enabled: bool,
@@ -2034,7 +2034,7 @@ pub struct Common {
     pub vix_bloom_fpp: f64,
     #[env_config(
         name = "ZO_VIX_FETCH_CONCURRENCY",
-        default = 16,
+        default = 1536,
         help = "Global cap on in-flight .vix range fetches per process. Queue wait does NOT \
                 count toward the active fetch's ZO_VIX_FETCH_TIMEOUT, so wide eval fan-out \
                 cannot manufacture spurious timeouts (whose fallback converts \
@@ -2063,7 +2063,7 @@ pub struct Common {
                 (ZO_VIX_SEARCH_CONCURRENCY) and charge the pool as they grow, so size it at \
                 concurrency x the per-evaluation peak (~16MiB per slot); a pool that stays \
                 full for 500ms hands the file to the scan branch (pool_exhausted). \
-                0 = min(memory/8, 1GiB), with a 64MiB floor capped at actual memory. \
+                0 = min(memory/8, 2GiB), with a 64MiB floor capped at actual memory. \
                 Positive values are exact bytes, not MiB."
     )]
     pub vix_eval_max_bytes: usize,
@@ -2290,7 +2290,7 @@ pub struct Common {
     pub vix_docs_chunk_bytes: usize,
     #[env_config(
         name = "ZO_VIX_DATA_FORMAT_VERSION",
-        default = 3,
+        default = 4,
         help = "Data object format version for new core .vix files: 3 = Vortex docs blob \
                 (BtrBlocks compact), 4 = v4 bandwidth-first columnar pages (BitPacker4x + \
                 zstd-1) + 64-row zstd-1/dict micro-block _source store + 1-RTT meta_v4. \
@@ -2300,7 +2300,7 @@ pub struct Common {
     pub vix_data_format_version: usize,
     #[env_config(
         name = "ZO_VIX_INDEX_FORMAT_VERSION",
-        default = 1,
+        default = 2,
         help = "Index sidecar (.vxi) format version for new/compacted/healed sidecars: \
                 1 = legacy Vortex terms + uncompressed dict_blocks + plist_v1 (layout_gen=1/2), \
                 2 = zero-Vortex BitPacker4x doc_count + 8B tagged slots + zstd-1 dict_blocks_v2 \
@@ -2311,7 +2311,7 @@ pub struct Common {
     pub vix_index_format_version: usize,
     #[env_config(
         name = "ZO_VIX_V4_META_VERSION",
-        default = 1,
+        default = 2,
         help = "Metadata layout version inside Format Version 4 (.vix) data objects: \
                 1 = inline v1 meta_v4 (compatible with .231-.234 readers), \
                 2 = compact v2 meta_v4 (zstd-1 top directory + inlined _timestamp page table + \
@@ -2770,13 +2770,13 @@ pub struct Limit {
     pub query_max_concurrency: usize,
     #[env_config(
         name = "ZO_VIX_EAGER_TAIL_BYTES",
-        default = 262144,
+        default = 524288,
         help = "Eager tail fetch size for ranged .vix sidecar opens (bytes; 0 = built-in 128 KiB, the data object's fixed probe). Index blobs cluster at the file's end, so a tail covering them turns a cold open + term eval into one ranged GET on small files."
     )]
     pub vix_eager_tail_bytes: u64,
     #[env_config(
         name = "ZO_VIX_SIDECAR_TAIL_ZSTD",
-        default = false,
+        default = true,
         help = "Write .vxi sidecars with a zstd-compressed puffin footer payload and a zstd-stored dict block index (layout_gen=2): a cold open's one eager-tail read then covers footer + dict on far more files. READERS PREDATING THE COMPRESSED FOOTER REJECT SUCH SIDECARS AT OPEN — enable only after every querier, compactor and ingester runs a build that parses it."
     )]
     pub vix_sidecar_tail_zstd: bool,
@@ -2794,7 +2794,7 @@ pub struct Limit {
     pub vix_sidecar_meta_only: bool,
     #[env_config(
         name = "ZO_VIX_SIDECAR_FIRST_OPEN",
-        default = false,
+        default = true,
         help = "Ranged .vix opens with a sidecar fetch the sidecar tail ONLY and synthesize the data object's container from the sidecar's embedded data footer (data_footer_v1): a cold index miss costs one GET instead of two. Sidecars written before the property existed fall back to the data-tail fetch (a second round trip)."
     )]
     pub vix_sidecar_first_open: bool,
@@ -2883,7 +2883,7 @@ pub struct Limit {
                 across concurrent queries, at least 8 per query). Per-file work is dominated \
                 by small IO waits, so this may exceed the core count. The only admission \
                 limit: memory is charged to ZO_VIX_EVAL_MAX_BYTES as evaluations run. 0 = 4x \
-                CPU cores, capped at 64."
+                16x CPU cores, clamped to [64, 256]."
     )]
     pub vix_search_concurrency: usize,
     #[env_config(
@@ -4103,7 +4103,7 @@ pub struct DiskCache {
     /// to block-aligned sparse files, so a query caches only the bytes it
     /// touched instead of the whole object (a `.vix` scan touches 2-3% of
     /// a data file, an index evaluation ~2% of a sidecar).
-    #[env_config(name = "ZO_DISK_CACHE_BLOCK_ENABLED", default = false)]
+    #[env_config(name = "ZO_DISK_CACHE_BLOCK_ENABLED", default = true)]
     pub block_enabled: bool,
     /// Empty inherits the whole-file setting; an override affects only the
     /// block tier. Valid overrides are lru, time_lru and fifo.
@@ -4114,10 +4114,10 @@ pub struct DiskCache {
     /// prod files (cold open + index eval + narrow projection), bytes moved
     /// vs the uncached fetch: 16 KiB 1.01-1.03x, 64 KiB 1.07-1.22x,
     /// 256 KiB 1.3-2.0x; the whole-file tier moves 30-55x.
-    #[env_config(name = "ZO_DISK_CACHE_BLOCK_SIZE", default = 65536)]
+    #[env_config(name = "ZO_DISK_CACHE_BLOCK_SIZE", default = 16384)]
     pub block_size: usize,
     /// MB, carved out of ZO_DISK_CACHE_MAX_SIZE when the tier is enabled;
-    /// 0 = 25% of it.
+    /// 0 = up to 75% of it (leaving room for segment & whole-file caches).
     #[env_config(name = "ZO_DISK_CACHE_BLOCK_MAX_SIZE", default = 0)]
     pub block_max_size: usize,
     /// Percentage of each bucket reclaimed by a capacity eviction, 1..=50.
@@ -4802,7 +4802,7 @@ fn check_limit_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
     // per-file vix index evaluation is a handful of small IO waits plus
     // microseconds of CPU: overlap well beyond the core count by default
     if cfg.limit.vix_search_concurrency == 0 {
-        cfg.limit.vix_search_concurrency = (cpu_num * 4).min(64);
+        cfg.limit.vix_search_concurrency = (cpu_num * 16).clamp(64, 256);
     }
     cfg.limit.vix_search_concurrency = max(1, cfg.limit.vix_search_concurrency);
 
@@ -5412,7 +5412,7 @@ fn normalize_vix_byte_budgets(cfg: &mut Config, memory: usize) {
         cfg.common.vix_fetch_max_bytes = automatic(16, 16 << 20, 256 << 20);
     }
     if cfg.common.vix_eval_max_bytes == 0 {
-        cfg.common.vix_eval_max_bytes = automatic(8, 64 << 20, 1 << 30);
+        cfg.common.vix_eval_max_bytes = automatic(8, 64 << 20, 2 << 30);
     }
     if cfg.common.cache_latest_files_download_max_bytes == 0 {
         cfg.common.cache_latest_files_download_max_bytes = automatic(8, 64 << 20, 1 << 30);
@@ -5685,11 +5685,24 @@ fn check_disk_cache_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
             ));
         }
         if cfg.disk_cache.block_max_size == 0 {
-            cfg.disk_cache.block_max_size = cfg.disk_cache.max_size / 4; // 25%
+            // Ranged reads rely primarily on the block tier; allocate up to 75%
+            // while preserving space for any explicit segment cache plus >= 20%
+            // whole-file headroom so derived budgets never conflict.
+            let seg_bytes = cfg
+                .disk_cache
+                .segment_max_size
+                .saturating_mul(1024 * 1024);
+            let reserve = seg_bytes.saturating_add(cfg.disk_cache.max_size / 5);
+            let target = cfg.disk_cache.max_size * 3 / 4;
+            cfg.disk_cache.block_max_size = if cfg.disk_cache.max_size > reserve {
+                target.min(cfg.disk_cache.max_size - reserve)
+            } else {
+                cfg.disk_cache.max_size / 4
+            };
         } else {
             cfg.disk_cache.block_max_size *= 1024 * 1024;
         }
-        if cfg.disk_cache.block_max_size >= cfg.disk_cache.max_size {
+        if cfg.disk_cache.max_size > 0 && cfg.disk_cache.block_max_size >= cfg.disk_cache.max_size {
             return Err(anyhow::anyhow!(
                 "ZO_DISK_CACHE_BLOCK_MAX_SIZE ({} MB) must be smaller than the disk cache size ({} MB)",
                 cfg.disk_cache.block_max_size / 1024 / 1024,
@@ -6581,14 +6594,14 @@ mod tests {
 
         let mut cfg = base();
         check_disk_cache_config(&mut cfg).unwrap();
-        assert_eq!(cfg.disk_cache.block_max_size, 256 * mib / 4, "25 % default");
-        assert_eq!(cfg.disk_cache.max_size, 768 * mib / 4);
+        assert_eq!(cfg.disk_cache.block_max_size, 768 * mib / 4, "75 % default");
+        assert_eq!(cfg.disk_cache.max_size, 256 * mib / 4);
         assert_eq!(
             cfg.disk_cache.skip_size,
-            768 * mib / 2,
+            256 * mib / 2,
             "derived from the remainder"
         );
-        assert_eq!(cfg.disk_cache.release_size, 768 * mib / 10 / 4);
+        assert_eq!(cfg.disk_cache.release_size, 256 * mib / 10 / 4);
         assert_eq!(
             cfg.disk_cache.block_fill_queue_size,
             256 * mib,
@@ -7640,19 +7653,43 @@ mod tests {
 
     #[test]
     fn test_check_limit_config_vix_search_concurrency() {
-        // default (0) resolves to 4x cpu cores, capped at 64
+        // default (0) resolves to 16x cpu cores, clamped to [64, 256]
         let mut cfg = Config::default();
         cfg.limit.vix_search_concurrency = 0;
         check_limit_config(&mut cfg).unwrap();
         assert_eq!(
             cfg.limit.vix_search_concurrency,
-            (cfg.limit.cpu_num * 4).min(64)
+            (cfg.limit.cpu_num * 16).clamp(64, 256)
         );
         // explicit values are respected (floored at 1)
         let mut cfg = Config::default();
         cfg.limit.vix_search_concurrency = 7;
         check_limit_config(&mut cfg).unwrap();
         assert_eq!(cfg.limit.vix_search_concurrency, 7);
+    }
+
+    #[test]
+    fn test_v4_performance_defaults_out_of_the_box() {
+        let cfg = Config::init().unwrap();
+        assert_eq!(cfg.common.vix_data_format_version, 4);
+        assert_eq!(cfg.common.vix_v4_meta_version, 2);
+        assert_eq!(cfg.common.vix_index_format_version, 2);
+        assert!(cfg.limit.vix_sidecar_first_open);
+        assert!(cfg.limit.vix_sidecar_tail_zstd);
+        assert_eq!(cfg.common.vix_fetch_concurrency, 1536);
+        assert_eq!(cfg.limit.vix_eager_tail_bytes, 524_288);
+        assert!(cfg.disk_cache.block_enabled);
+        assert_eq!(cfg.disk_cache.block_size, 16_384);
+        assert!(cfg.common.feature_query_shared_percentiles);
+
+        // Auto vix_eval_max_bytes scales up to 2 GiB on large hosts while
+        // staying bounded by memory/8 on small containers.
+        let mut small = Config::default();
+        normalize_vix_byte_budgets(&mut small, 4usize << 30);
+        assert_eq!(small.common.vix_eval_max_bytes, 512 << 20);
+        let mut large = Config::default();
+        normalize_vix_byte_budgets(&mut large, 24usize << 30);
+        assert_eq!(large.common.vix_eval_max_bytes, 2usize << 30);
     }
 
     #[test]

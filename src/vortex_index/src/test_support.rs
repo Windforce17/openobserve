@@ -92,6 +92,41 @@ pub fn repack_properties(
     if let Some(bloom) = blob_bytes(container.bloom) {
         blobs.push((BLOB_TYPE_BLOOM, BLOB_TAG_BLOOM, BlobPart::Mem(bloom)));
     }
+    if let Some(plist_v2) = blob_bytes(container.plist_v2) {
+        blobs.push((
+            crate::vxi_v2::BLOB_TYPE_PLIST_V2,
+            crate::vxi_v2::BLOB_TAG_PLIST_V2,
+            BlobPart::Mem(plist_v2),
+        ));
+    }
+    if let Some(dict_blocks_v2) = blob_bytes(container.dict_blocks_v2) {
+        blobs.push((
+            crate::vxi_v2::BLOB_TYPE_DICT_BLOCKS_V2,
+            crate::vxi_v2::BLOB_TAG_DICT_BLOCKS_V2,
+            BlobPart::Mem(dict_blocks_v2),
+        ));
+    }
+    if let Some(terms_v2) = blob_bytes(container.terms_v2) {
+        blobs.push((
+            crate::vxi_v2::BLOB_TYPE_TERMS_V2,
+            crate::vxi_v2::BLOB_TAG_TERMS_V2,
+            BlobPart::Mem(terms_v2),
+        ));
+    }
+    if let Some(dict_v3) = blob_bytes(container.dict_v3) {
+        blobs.push((
+            crate::vxi_v2::BLOB_TYPE_DICT_V3,
+            crate::vxi_v2::BLOB_TAG_DICT_V3,
+            BlobPart::Mem(dict_v3),
+        ));
+    }
+    if let Some(terms_dir_v2) = blob_bytes(container.terms_dir_v2) {
+        blobs.push((
+            crate::vxi_v2::BLOB_TYPE_TERMS_DIR_V2,
+            crate::vxi_v2::BLOB_TAG_TERMS_DIR_V2,
+            BlobPart::Mem(terms_dir_v2),
+        ));
+    }
     // the re-pack is a property edit: the footer itself is written plain
     Ok(build_container_parts(
         properties,

@@ -82,6 +82,40 @@ use vortex_index::{
 type FastHashMap<K, V> = std::collections::HashMap<K, V, rapidhash::fast::GlobalState>;
 type FastHashSet<K> = std::collections::HashSet<K, rapidhash::fast::GlobalState>;
 
+#[cfg(test)]
+thread_local! {
+    static TEST_DATA_FORMAT_VERSION: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static TEST_INDEX_FORMAT_VERSION: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static TEST_V4_META_VERSION: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[inline]
+fn effective_data_format_version() -> usize {
+    #[cfg(test)]
+    if let Some(v) = TEST_DATA_FORMAT_VERSION.with(std::cell::Cell::get) {
+        return v;
+    }
+    get_config().common.vix_data_format_version
+}
+
+#[inline]
+fn effective_index_format_version() -> usize {
+    #[cfg(test)]
+    if let Some(v) = TEST_INDEX_FORMAT_VERSION.with(std::cell::Cell::get) {
+        return v;
+    }
+    get_config().common.vix_index_format_version
+}
+
+#[inline]
+fn effective_v4_meta_version() -> u16 {
+    #[cfg(test)]
+    if let Some(v) = TEST_V4_META_VERSION.with(std::cell::Cell::get) {
+        return v.clamp(1, 2) as u16;
+    }
+    get_config().common.vix_v4_meta_version.clamp(1, 2) as u16
+}
+
 use crate::search::datafusion::{
     exec::DataFusionContextBuilder, source_synthesis::synthesize_source,
     table_provider::uniontable::NewUnionTable,
@@ -536,7 +570,7 @@ fn core_writer_options_from_config(
         sidecar_tail_zstd: cfg.limit.vix_sidecar_tail_zstd,
         sidecar_meta_fb: cfg.limit.vix_sidecar_meta_fb,
         sidecar_meta_only: cfg.limit.vix_sidecar_meta_only,
-        vxi_v2: cfg.common.vix_index_format_version == 2,
+        vxi_v2: effective_index_format_version() == 2,
     }
 }
 
@@ -1070,7 +1104,28 @@ fn spawn_core_file_builder(
     caps: BatchCaps,
     auto_demote_expected_max_rows: Option<u64>,
 ) -> tokio::task::JoinHandle<Result<CoreFileResult, anyhow::Error>> {
+    #[cfg(test)]
+    let pinned_format = (
+        TEST_DATA_FORMAT_VERSION.with(std::cell::Cell::get),
+        TEST_INDEX_FORMAT_VERSION.with(std::cell::Cell::get),
+        TEST_V4_META_VERSION.with(std::cell::Cell::get),
+    );
     tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        let _format_guard = {
+            struct BlockingFormatGuard(Option<usize>, Option<usize>, Option<usize>);
+            impl Drop for BlockingFormatGuard {
+                fn drop(&mut self) {
+                    TEST_DATA_FORMAT_VERSION.with(|c| c.set(self.0));
+                    TEST_INDEX_FORMAT_VERSION.with(|c| c.set(self.1));
+                    TEST_V4_META_VERSION.with(|c| c.set(self.2));
+                }
+            }
+            let prev_d = TEST_DATA_FORMAT_VERSION.with(|c| c.replace(pinned_format.0));
+            let prev_i = TEST_INDEX_FORMAT_VERSION.with(|c| c.replace(pinned_format.1));
+            let prev_m = TEST_V4_META_VERSION.with(|c| c.replace(pinned_format.2));
+            BlockingFormatGuard(prev_d, prev_i, prev_m)
+        };
         // A user field literally named `_source` (pre-guard WAL data — the
         // logs ingest path renames it now) collides with the reserved
         // serialized-record column: rename the column so its values survive
@@ -1090,11 +1145,11 @@ fn spawn_core_file_builder(
             .filter(|(_, field)| writer_schema.field_with_name(field.name()).is_ok())
             .map(|(index, _)| index)
             .collect();
-        if get_config().common.vix_data_format_version == 4 && !store_original {
+        if effective_data_format_version() == 4 && !store_original {
             let v4_opts = VixV4WriteOptions {
                 encode_threads: opts.encode_threads,
                 spool_dir: opts.output_spool_dir.clone(),
-                meta_version: get_config().common.vix_v4_meta_version.clamp(1, 2) as u16,
+                meta_version: effective_v4_meta_version(),
                 ..Default::default()
             };
             let writer_schema_ref = Arc::new(writer_schema.clone());
@@ -2291,8 +2346,8 @@ fn execute_core_merge_inner(
         })
         .collect();
     if let Some(readers) = readers {
-        if get_config().common.vix_data_format_version == 4 && !plan.store_original {
-            match merge_core_files_v4(inputs, &sources, Some(&readers), &plan, require_indexed_merge) {
+        if effective_data_format_version() == 4 && !plan.store_original {
+            match merge_core_files_v4(inputs, &sources, Some(&readers), &plan, true) {
                 Ok(Some(result)) => return Ok(InternalCoreMergeAttempt::Complete(result)),
                 Ok(None) => {
                     if require_indexed_merge {
@@ -2323,7 +2378,7 @@ fn execute_core_merge_inner(
             "one or more inputs has no readable index sidecar"
         )));
     } else if !plan.opts.index_enabled
-        && get_config().common.vix_data_format_version == 4
+        && effective_data_format_version() == 4
         && !plan.store_original
     {
         if let Some(result) = merge_core_files_v4(inputs, &sources, None, &plan, false)? {
@@ -2951,9 +3006,8 @@ fn classify_core_file_inner(
     // union, so a per-column probe is vacuous — column capabilities can no
     // longer lag settings.
     if allow_format_upgrade && !plan.store_original {
-        let cfg = get_config();
-        if cfg.common.vix_data_format_version == 4 {
-            let target_meta_ver = cfg.common.vix_v4_meta_version.clamp(1, 2) as u16;
+        if effective_data_format_version() == 4 {
+            let target_meta_ver = effective_v4_meta_version();
             if !reader.is_v4() {
                 return Ok(CoreFileStatus::NeedsFormatUpgrade(format!(
                     "data format < v4 (target v4 meta_v{target_meta_ver})"
@@ -2969,7 +3023,7 @@ fn classify_core_file_inner(
                 )));
             }
             if plan.opts.index_enabled
-                && cfg.common.vix_index_format_version == 2
+                && effective_index_format_version() == 2
                 && reader.term_count() > 0
                 && !reader.is_vxi_v2()
             {
@@ -5606,12 +5660,10 @@ fn merge_core_files_v4(
     const V4_PASSTHROUGH_MIN_AVG_ROWS: u64 = 4_096;
     let started = std::time::Instant::now();
 
-    let timestamps = read_timestamp_columns(inputs, sources, plan.cancellation.as_ref())?;
-    let dropped_rows = count_degenerate_ts_rows(&timestamps);
-
-    let can_index_merge = if !plan.opts.index_enabled {
-        false
-    } else if dropped_rows > 0 {
+    // Check sidecar/index merge eligibility BEFORE any docs/timestamp reads so
+    // preflight refusals (IndexedOnly / capability conflicts) stay zero-docs-IO
+    // and hand off cleanly to `NeedsRebuild` / `REBUILD_GATE`.
+    let index_eligible = if !plan.opts.index_enabled {
         false
     } else if let Some(readers) = readers_opt {
         let probe = VixWriter::new(&plan.writer_schema, plan.opts.clone(), false);
@@ -5619,6 +5671,13 @@ fn merge_core_files_v4(
     } else {
         false
     };
+    if plan.opts.index_enabled && !index_eligible && defer_on_rebuild {
+        return Ok(None);
+    }
+
+    let timestamps = read_timestamp_columns(inputs, sources, plan.cancellation.as_ref())?;
+    let dropped_rows = count_degenerate_ts_rows(&timestamps);
+    let can_index_merge = index_eligible && dropped_rows == 0;
     if plan.opts.index_enabled && !can_index_merge && defer_on_rebuild {
         return Ok(None);
     }
@@ -5632,6 +5691,18 @@ fn merge_core_files_v4(
             .collect()
     };
     let total_rows: u64 = clean_timestamps.iter().map(|t| t.len() as u64).sum();
+    let is_disjoint = strict_disjoint_input_order(&clean_timestamps).is_some();
+    let any_concat_input = sources
+        .iter()
+        .any(|s| s.row_order() == vortex_index::RowOrder::Concat);
+    // When caller disables passthrough/concat (`force_decode`) over overlapping
+    // non-concat inputs, interleave rows in global `_timestamp DESC` order
+    // while still merging sidecar indexes via `DocIdMap::Table` (keeping the
+    // index-merge fast path without re-deriving terms from `_source`).
+    let interleave_sorted = !is_disjoint && !any_concat_input && plan.caps.force_decode;
+    if interleave_sorted && !can_index_merge && !plan.opts.index_enabled {
+        return Ok(None);
+    }
     let input_order = concat_input_order(inputs, &clean_timestamps);
 
     let mut opened_docs: Vec<VixDocs> = Vec::with_capacity(inputs.len());
@@ -5648,6 +5719,7 @@ fn merge_core_files_v4(
         && total_rows > 0
         && avg_rows >= V4_PASSTHROUGH_MIN_AVG_ROWS
         && !plan.caps.force_decode
+        && !interleave_sorted
         && opened_docs.iter().all(|d| d.as_v4().is_some())
         && v4_inputs_dtype_compatible(&opened_docs);
 
@@ -5676,12 +5748,39 @@ fn merge_core_files_v4(
         }
     };
 
+    if let Some(cancel) = &plan.cancellation {
+        cancel.log_start(
+            if plan.opts.index_enabled {
+                "dictionary_merge"
+            } else {
+                "no_index_merge"
+            },
+            if passthrough_qualified {
+                "passthrough_candidate"
+            } else {
+                "decode_reencode"
+            },
+        );
+    }
+    let interleave_maps = interleave_sorted.then(|| merge_order(&clean_timestamps));
     let merged_idx_writer: Option<VixWriter> = if can_index_merge {
         let readers = readers_opt.expect("can_index_merge requires readers");
         let mut iw = VixWriter::new(&plan.writer_schema, plan.opts.clone(), false);
-        let offsets = concat_doc_id_offsets(&input_order, &clean_timestamps)?;
-        let doc_maps: Vec<DocIdMap> = offsets.into_iter().map(DocIdMap::Offset).collect();
-        iw.merge_input_indexes(readers, &doc_maps, merge_threads())?;
+        let doc_maps: Vec<DocIdMap> = if let Some(ref maps) = interleave_maps {
+            maps.iter().map(|m| DocIdMap::Table(m.clone())).collect()
+        } else {
+            let offsets = concat_doc_id_offsets(&input_order, &clean_timestamps)?;
+            offsets.into_iter().map(DocIdMap::Offset).collect()
+        };
+        if let Err(err) = iw.merge_input_indexes(readers, &doc_maps, merge_threads()) {
+            if defer_on_rebuild {
+                log::warn!(
+                    "merge_core_files_v4: index merge failed, falling back to rebuild: {err:#}"
+                );
+                return Ok(None);
+            }
+            return Err(err.into());
+        }
         for (i, (key, data, _)) in inputs.iter().enumerate() {
             let fields = bloom_scan_fields_for_input(&iw, readers[i]);
             if !fields.is_empty() {
@@ -5697,10 +5796,7 @@ fn merge_core_files_v4(
 
     let mut docs_batches = 0usize;
     let mut docs_passthrough_inputs = 0usize;
-    let any_concat_input = sources
-        .iter()
-        .any(|s| s.row_order() == vortex_index::RowOrder::Concat);
-    let output_is_concat = input_order.len() > 1 || any_concat_input;
+    let output_is_concat = !interleave_sorted && (!is_disjoint || any_concat_input);
     let output_row_regions: Option<Vec<u64>> = if output_is_concat && dropped_rows == 0 {
         let mut regions = Vec::new();
         let mut valid = true;
@@ -5729,7 +5825,7 @@ fn merge_core_files_v4(
                 .ok_or_else(|| anyhow::anyhow!("v4 passthrough expected v4 docs"))?;
             ordered_v4.push((**v4).clone());
         }
-        let target_meta_ver = get_config().common.vix_v4_meta_version.clamp(1, 2) as u16;
+        let target_meta_ver = effective_v4_meta_version();
         let fin = merge_v4_passthrough_with_meta_version(
             &ordered_v4,
             plan.opts.output_spool_dir.clone(),
@@ -5773,7 +5869,7 @@ fn merge_core_files_v4(
             row_order_concat: output_is_concat,
             row_regions: output_row_regions,
             columns_complete: plan.opts.columns_complete,
-            meta_version: get_config().common.vix_v4_meta_version.clamp(1, 2) as u16,
+            meta_version: effective_v4_meta_version(),
             ..Default::default()
         };
         let mut v4_writer = VixV4Writer::new(&plan.writer_schema, v4_opts, false)?;
@@ -5788,6 +5884,33 @@ fn merge_core_files_v4(
         } else {
             None
         };
+        if let Some(ref maps) = interleave_maps {
+            let inverse = merge_order_inverse(maps);
+            let mut push = |ts: &Int64Array,
+                            cs: &[(String, ArrayRef)],
+                            source: &StringArray,
+                            _original: Option<&StringArray>| {
+                let mut arrays: Vec<ArrayRef> =
+                    Vec::with_capacity(plan.writer_schema.fields().len());
+                for f in plan.writer_schema.fields() {
+                    if f.name() == TIMESTAMP_COL_NAME {
+                        arrays.push(Arc::new(ts.clone()) as ArrayRef);
+                    } else if let Some((_, col)) = cs.iter().find(|(n, _)| n == f.name()) {
+                        arrays.push(Arc::clone(col));
+                    } else {
+                        arrays.push(arrow::array::new_null_array(f.data_type(), ts.len()));
+                    }
+                }
+                let batch = RecordBatch::try_new(Arc::clone(&plan.writer_schema), arrays)?;
+                let src_strs: Vec<String> = (0..source.len())
+                    .map(|i| source.value(i).to_string())
+                    .collect();
+                v4_writer.push_batch(batch, src_strs, None)?;
+                docs_batches += 1;
+                Ok(())
+            };
+            stream_merge_windows(inputs, plan, &inverse, &mut push)?;
+        } else {
         for &idx in &input_order {
             let (key, _, _) = &inputs[idx];
             plan.check_cancel_context("v4 compact scan", key)?;
@@ -5819,6 +5942,7 @@ fn merge_core_files_v4(
                 docs_batches += 1;
                 Ok(())
             })?;
+        }
         }
         (v4_writer.finish()?, rebuilt)
     };
@@ -5954,10 +6078,7 @@ fn rebuild_over_sources_admitted(
     sources: &[MergeSource],
     plan: &MergePlan,
 ) -> Result<MergedCoreFile, anyhow::Error> {
-    if get_config().common.vix_data_format_version == 4 && !plan.store_original {
-        return merge_core_files_v4(inputs, sources, None, plan, false)?
-            .ok_or_else(|| anyhow::anyhow!("v4 rebuild unexpectedly deferred"));
-    }
+    let is_v4 = effective_data_format_version() == 4 && !plan.store_original;
     let timestamps = read_timestamp_columns(inputs, sources, plan.cancellation.as_ref())?;
     let dropped_rows = count_degenerate_ts_rows(&timestamps);
     let timestamps: Vec<Int64Array> = if dropped_rows == 0 {
@@ -6023,26 +6144,138 @@ fn rebuild_over_sources_admitted(
         natural_input_order.as_deref(),
         dropped_rows,
     ) {
-        if let Some(cancel) = &plan.cancellation {
-            cancel.log_start(
-                if plan.opts.index_enabled {
-                    "index_rebuild"
+        if is_v4 {
+            // Zero-decode v4 heal passthrough: stitch v4 data pages verbatim
+            // while rebuilding only the sidecar index through the exact same
+            // `stream_concat_windows` + `VixWriter::push_docs_rows_index_only` path.
+            let mut opened_docs: Vec<VixDocs> = Vec::with_capacity(inputs.len());
+            let mut all_v4 = true;
+            for (key, data, _) in inputs {
+                plan.check_cancel_context("v4 heal open", key)?;
+                let d = VixDocs::open_ranged(Arc::clone(data))
+                    .map_err(|e| anyhow::anyhow!("v4 heal open {key}: {e:#}"))?;
+                if d.as_v4().is_none() {
+                    all_v4 = false;
+                }
+                opened_docs.push(d);
+            }
+            if all_v4 && v4_inputs_dtype_compatible(&opened_docs) && expected_rows > 0 {
+                if let Some(cancel) = &plan.cancellation {
+                    cancel.log_start(
+                        if plan.opts.index_enabled {
+                            "index_rebuild"
+                        } else {
+                            "no_index_rebuild"
+                        },
+                        "passthrough",
+                    );
+                }
+                let heal_runs = concat_runs(&heal.input_order, &timestamps);
+                let mut ordered_v4: Vec<VixDocsV4> = Vec::with_capacity(heal.input_order.len());
+                for &idx in &heal.input_order {
+                    ordered_v4.push((**opened_docs[idx].as_v4().unwrap()).clone());
+                }
+                let target_meta_ver = effective_v4_meta_version();
+                let fin = merge_v4_passthrough_with_meta_version(
+                    &ordered_v4,
+                    plan.opts.output_spool_dir.clone(),
+                    target_meta_ver,
+                )?;
+                let mut min_ts = i64::MAX;
+                let mut max_ts = i64::MIN;
+                for ts in &timestamps {
+                    for &t in ts.values() {
+                        min_ts = min_ts.min(t);
+                        max_ts = max_ts.max(t);
+                    }
+                }
+                let mut docs_batches = 0usize;
+                let mut perf = MergePerfStats::default();
+                let (index, stats) = if plan.opts.index_enabled {
+                    let mut idx_opts = plan.opts.clone();
+                    idx_opts.docs_passthrough = true;
+                    idx_opts.concat_row_order = heal.concat_order;
+                    let mut iw = VixWriter::new(&plan.writer_schema, idx_opts, false);
+                    iw.set_expected_max_rows_for_auto_demotion(expected_rows as u64)?;
+                    let streamed = if plan.derive_from_columns {
+                        let mut push = |ts: &Int64Array,
+                                        cs: &[(String, ArrayRef)],
+                                        source: &StringArray,
+                                        original: Option<&StringArray>| {
+                            let batch = derivation_window_batch(plan, ts, cs)?;
+                            iw.push_batch_with_source_index_only(&batch, source, original)?;
+                            Ok(())
+                        };
+                        stream_concat_windows(inputs, plan, &heal_runs, &mut push)?
+                    } else {
+                        let mut push = |ts: &Int64Array,
+                                        cs: &[(String, ArrayRef)],
+                                        source: &StringArray,
+                                        original: Option<&StringArray>| {
+                            iw.push_docs_rows_index_only(ts, cs, source, original)
+                        };
+                        stream_concat_windows(inputs, plan, &heal_runs, &mut push)?
+                    };
+                    docs_batches = streamed.batches;
+                    perf.interleaved_columns = streamed.perf.interleaved_columns;
+                    perf.staged_empty_arrays = streamed.perf.staged_empty_arrays;
+                    iw.set_data_footer(fin.footer_payload);
+                    iw.set_data_object_bytes(fin.output.len());
+                    let (idx_bytes, mut stats) = iw.finish_index_sidecar(expected_rows as u64)?;
+                    stats.docs_size = fin.cols_bytes + fin.source_bytes;
+                    stats.min_ts = min_ts;
+                    stats.max_ts = max_ts;
+                    (Some(idx_bytes), stats)
                 } else {
-                    "no_index_rebuild"
-                },
-                "passthrough",
-            );
-        }
-        match rebuild_with_docs_passthrough(inputs, plan, &timestamps, heal) {
-            Ok(result) => return Ok(result),
-            // Fallback-silent-safe: the qualified attempt built nothing
-            // durable (its writer, spool and spill die with it) — restart
-            // the standard rebuild below with a fresh writer. Loud, because
-            // qualification said this could not happen.
-            Err(error) => log::warn!(
-                "vix merge: heal docs passthrough failed after qualification; restarting the \
-                 standard rebuild (decode + re-encode): {error:#}"
-            ),
+                    let stats = VixWriterStats {
+                        row_count: expected_rows as u64,
+                        term_count: 0,
+                        index_size: 0,
+                        docs_size: fin.cols_bytes + fin.source_bytes,
+                        oversize_skipped: 0,
+                        min_ts,
+                        max_ts,
+                        timings: VixWriterTimings::default(),
+                    };
+                    (None, stats)
+                };
+                return Ok(MergedCoreFile {
+                    output: fin.output,
+                    index,
+                    stats,
+                    used_index_merge: false,
+                    docs_batches,
+                    dropped_rows,
+                    docs_passthrough_inputs: ordered_v4.len(),
+                    concat_order: heal.concat_order,
+                    docs_sliced_windows: 0,
+                    docs_failopen_chunks: 0,
+                    terms_from_columns: plan.derive_from_columns,
+                    perf,
+                });
+            }
+        } else {
+            if let Some(cancel) = &plan.cancellation {
+                cancel.log_start(
+                    if plan.opts.index_enabled {
+                        "index_rebuild"
+                    } else {
+                        "no_index_rebuild"
+                    },
+                    "passthrough",
+                );
+            }
+            match rebuild_with_docs_passthrough(inputs, plan, &timestamps, heal) {
+                Ok(result) => return Ok(result),
+                // Fallback-silent-safe: the qualified attempt built nothing
+                // durable (its writer, spool and spill die with it) — restart
+                // the standard rebuild below with a fresh writer. Loud, because
+                // qualification said this could not happen.
+                Err(error) => log::warn!(
+                    "vix merge: heal docs passthrough failed after qualification; restarting the \
+                     standard rebuild (decode + re-encode): {error:#}"
+                ),
+            }
         }
     }
 
@@ -6061,8 +6294,27 @@ fn rebuild_over_sources_admitted(
     // are stored in concatenation order, NOT globally sorted.
     let mut writer_opts = plan.opts.clone();
     writer_opts.concat_row_order = forced_concat.is_some();
+    if is_v4 {
+        writer_opts.docs_passthrough = true;
+    }
     let mut writer = VixWriter::new(&plan.writer_schema, writer_opts, plan.store_original);
     writer.set_expected_max_rows_for_auto_demotion(expected_rows as u64)?;
+    let mut v4_writer = if is_v4 {
+        let v4_opts = VixV4WriteOptions {
+            encode_threads: merge_threads(),
+            spool_dir: plan.opts.output_spool_dir.clone(),
+            row_order_concat: forced_concat.is_some(),
+            row_regions: None,
+            columns_complete: plan.opts.columns_complete,
+            meta_version: effective_v4_meta_version(),
+            ..Default::default()
+        };
+        Some(VixV4Writer::new(&plan.writer_schema, v4_opts, false)?)
+    } else {
+        None
+    };
+    let mut v4_min_ts = i64::MAX;
+    let mut v4_max_ts = i64::MIN;
     let mut perf = MergePerfStats::default();
     if let RebuildRowOrder::Interleave(interleave) = &order {
         perf.order_entries_materialized = interleave.len() as u64;
@@ -6082,7 +6334,21 @@ fn rebuild_over_sources_admitted(
                         source: &StringArray,
                         original: Option<&StringArray>| {
             let batch = derivation_window_batch(plan, ts, cs)?;
-            writer.push_batch_with_source(&batch, source, original)?;
+            if let Some(v4w) = v4_writer.as_mut() {
+                for &t in ts.values() {
+                    v4_min_ts = v4_min_ts.min(t);
+                    v4_max_ts = v4_max_ts.max(t);
+                }
+                if plan.opts.index_enabled {
+                    writer.push_batch_with_source_index_only(&batch, source, original)?;
+                }
+                let src_strs: Vec<String> = (0..source.len())
+                    .map(|i| source.value(i).to_string())
+                    .collect();
+                v4w.push_batch(batch, src_strs, None)?;
+            } else {
+                writer.push_batch_with_source(&batch, source, original)?;
+            }
             Ok(())
         };
         match &order {
@@ -6096,7 +6362,34 @@ fn rebuild_over_sources_admitted(
                         cs: &[(String, ArrayRef)],
                         source: &StringArray,
                         original: Option<&StringArray>| {
-            writer.push_docs_rows(ts, cs, source, original)
+            if let Some(v4w) = v4_writer.as_mut() {
+                for &t in ts.values() {
+                    v4_min_ts = v4_min_ts.min(t);
+                    v4_max_ts = v4_max_ts.max(t);
+                }
+                if plan.opts.index_enabled {
+                    writer.push_docs_rows_index_only(ts, cs, source, original)?;
+                }
+                let mut arrays: Vec<ArrayRef> =
+                    Vec::with_capacity(plan.writer_schema.fields().len());
+                for f in plan.writer_schema.fields() {
+                    if f.name() == TIMESTAMP_COL_NAME {
+                        arrays.push(Arc::new(ts.clone()) as ArrayRef);
+                    } else if let Some((_, col)) = cs.iter().find(|(n, _)| n == f.name()) {
+                        arrays.push(Arc::clone(col));
+                    } else {
+                        arrays.push(arrow::array::new_null_array(f.data_type(), ts.len()));
+                    }
+                }
+                let batch = RecordBatch::try_new(Arc::clone(&plan.writer_schema), arrays)?;
+                let src_strs: Vec<String> = (0..source.len())
+                    .map(|i| source.value(i).to_string())
+                    .collect();
+                v4w.push_batch(batch, src_strs, None)?;
+                Ok(())
+            } else {
+                writer.push_docs_rows(ts, cs, source, original)
+            }
         };
         match &order {
             RebuildRowOrder::Runs(runs) => stream_concat_windows(inputs, plan, runs, &mut push)?,
@@ -6111,7 +6404,37 @@ fn rebuild_over_sources_admitted(
     log::debug!("vix merge: rebuild staged docs in {docs_batches} bounded batches");
 
     plan.check_cancel("writer finish before")?;
-    let (output, index, stats) = writer.finish_output()?;
+    let (output, index, stats) = if let Some(v4w) = v4_writer {
+        let v4_fin = v4w.finish()?;
+        let total_rows = expected_rows as u64;
+        if total_rows == 0 {
+            v4_min_ts = 0;
+            v4_max_ts = 0;
+        }
+        if plan.opts.index_enabled {
+            writer.set_data_footer(v4_fin.footer_payload);
+            writer.set_data_object_bytes(v4_fin.output.len());
+            let (idx_bytes, mut stats) = writer.finish_index_sidecar(total_rows)?;
+            stats.docs_size = v4_fin.cols_bytes + v4_fin.source_bytes;
+            stats.min_ts = v4_min_ts;
+            stats.max_ts = v4_max_ts;
+            (v4_fin.output, Some(idx_bytes), stats)
+        } else {
+            let stats = VixWriterStats {
+                row_count: total_rows,
+                term_count: 0,
+                index_size: 0,
+                docs_size: v4_fin.cols_bytes + v4_fin.source_bytes,
+                oversize_skipped: 0,
+                min_ts: v4_min_ts,
+                max_ts: v4_max_ts,
+                timings: VixWriterTimings::default(),
+            };
+            (v4_fin.output, None, stats)
+        }
+    } else {
+        writer.finish_output()?
+    };
     plan.check_cancel("writer finish after")?;
     Ok(MergedCoreFile {
         output,
@@ -6729,6 +7052,46 @@ mod tests {
             parts.iter().map(RecordBatch::num_rows).collect::<Vec<_>>(),
             vec![1, 1, 1]
         );
+    }
+
+    struct TestFormatGuard {
+        prev_data: Option<usize>,
+        prev_index: Option<usize>,
+        prev_meta: Option<usize>,
+    }
+    impl TestFormatGuard {
+        fn set(&self, data: Option<usize>, index: Option<usize>, meta: Option<usize>) {
+            TEST_DATA_FORMAT_VERSION.with(|c| c.set(data));
+            TEST_INDEX_FORMAT_VERSION.with(|c| c.set(index));
+            TEST_V4_META_VERSION.with(|c| c.set(meta));
+        }
+    }
+    impl Drop for TestFormatGuard {
+        fn drop(&mut self) {
+            TEST_DATA_FORMAT_VERSION.with(|c| c.set(self.prev_data));
+            TEST_INDEX_FORMAT_VERSION.with(|c| c.set(self.prev_index));
+            TEST_V4_META_VERSION.with(|c| c.set(self.prev_meta));
+        }
+    }
+    fn pin_test_format_full(
+        data: Option<usize>,
+        index: Option<usize>,
+        meta: Option<usize>,
+    ) -> TestFormatGuard {
+        let prev_data = TEST_DATA_FORMAT_VERSION.with(|c| c.replace(data));
+        let prev_index = TEST_INDEX_FORMAT_VERSION.with(|c| c.replace(index));
+        let prev_meta = TEST_V4_META_VERSION.with(|c| c.replace(meta));
+        TestFormatGuard {
+            prev_data,
+            prev_index,
+            prev_meta,
+        }
+    }
+    fn pin_test_format(data: Option<usize>, index: Option<usize>) -> TestFormatGuard {
+        pin_test_format_full(data, index, None)
+    }
+    fn pin_v3_passthrough_test() -> TestFormatGuard {
+        pin_test_format(Some(3), None)
     }
 
     /// Open one fabricated pair as a full reader.
@@ -8828,6 +9191,7 @@ mod tests {
     /// docs columns for BOTH inputs' values — and Current thereafter.
     #[tokio::test]
     async fn sticky_merge_of_demoted_inputs_keeps_bloom_only() {
+        let _v3 = pin_v3_passthrough_test();
         use vortex_index::bloom::{
             COMPOSITE_GUARD_PROBES, composite_guard_key, composite_value_key,
         };
@@ -9851,6 +10215,7 @@ mod tests {
     /// force_decode oracle seam.
     #[tokio::test]
     async fn docs_passthrough_matches_rebuild() {
+        let _v3 = pin_v3_passthrough_test();
         let fts = vec!["log".to_string()];
         let latest_schema = Schema::new(passthrough_fields());
         let inputs = vec![
@@ -9942,6 +10307,7 @@ mod tests {
     /// never decode.
     #[test]
     fn docs_passthrough_bloom_only_coverage() {
+        let _v3 = pin_v3_passthrough_test();
         use vortex_index::{
             bloom::{
                 COMPOSITE_BLOOM_FIELD, COMPOSITE_GUARD_PROBES, composite_guard_key,
@@ -10094,6 +10460,7 @@ mod tests {
     /// equivalent to the rebuild and carries the union column.
     #[tokio::test]
     async fn docs_passthrough_mixed_qualification() {
+        let _v3 = pin_v3_passthrough_test();
         let fts = vec!["log".to_string()];
         let latest_schema = Schema::new(passthrough_fields());
 
@@ -10225,6 +10592,7 @@ mod tests {
     /// sorted, and the two outputs are content-equivalent as multisets.
     #[tokio::test]
     async fn overlap_merge_concatenates_by_default() {
+        let _v3 = pin_v3_passthrough_test();
         let fts = vec!["log".to_string()];
         let latest_schema = Schema::new(passthrough_fields());
         let inputs = vec![
@@ -10428,6 +10796,7 @@ mod tests {
     /// forced-decode oracle.
     #[test]
     fn m18_heal_passthrough_sliced_columns_stay_row_exact() {
+        let _v3 = pin_v3_passthrough_test();
         let rows = 65_536usize;
         let fts = vec!["log".to_string()];
         let schema = Arc::new(Schema::new(vec![
@@ -10586,6 +10955,7 @@ mod tests {
     /// call.
     #[test]
     fn heal_docs_passthrough_type_change_casts_or_falls_back() {
+        let _v3 = pin_v3_passthrough_test();
         let fts = vec!["log".to_string()];
         let fields = vec![
             Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
@@ -10720,6 +11090,7 @@ mod tests {
     /// (the projected bloom scan is skipped to avoid double hashing).
     #[test]
     fn heal_docs_passthrough_bloom_only_coverage() {
+        let _v3 = pin_v3_passthrough_test();
         use vortex_index::{
             bloom::{
                 COMPOSITE_BLOOM_FIELD, COMPOSITE_GUARD_PROBES, composite_guard_key,
@@ -10857,6 +11228,7 @@ mod tests {
     /// `column_store_fields`.
     #[tokio::test]
     async fn merge_union_null_fills_missing_columns() {
+        let _v3 = pin_v3_passthrough_test();
         let fts = vec!["log".to_string()];
         let narrow_fields = vec![
             Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
@@ -10974,6 +11346,7 @@ mod tests {
     /// digest legitimately differs; content is the oracle.
     #[test]
     fn concat_merge_matches_rebuild_as_multiset() {
+        let _v3 = pin_v3_passthrough_test();
         let fts = vec!["log".to_string()];
         let latest_schema = Schema::new(passthrough_fields());
         // mutually overlapping ranges: min_ts a=700 < c=725 < b=750
@@ -11092,6 +11465,7 @@ mod tests {
     /// lost/duplicated grant would hang or corrupt this test immediately.
     #[test]
     fn gated_ranged_rebuild_matches_free_rebuild_bytes() {
+        let _pin = pin_test_format(Some(4), Some(2));
         let fts = vec!["log".to_string()];
         let fields = || {
             vec![
@@ -11192,6 +11566,7 @@ mod tests {
     /// content-equivalent to the sorted rebuild oracle.
     #[test]
     fn concat_merge_casts_widened_numeric_input() {
+        let _v3 = pin_v3_passthrough_test();
         let fts = vec!["log".to_string()];
         let latest_schema = Schema::new(passthrough_fields());
         let mut flip_fields = passthrough_fields();
@@ -11283,6 +11658,7 @@ mod tests {
     /// stays content-equivalent to the sorted rebuild oracle.
     #[test]
     fn indexed_only_concat_merge_widens_numeric_to_text() {
+        let _v3 = pin_v3_passthrough_test();
         let fts = vec!["log".to_string()];
         // gen-1: two overlapping numeric-`code` files → a concat-ordered
         // output (the input that forces concatenation downstream)
@@ -11632,6 +12008,7 @@ mod tests {
     /// (decode; still stamped concat). The union multiset survives both.
     #[test]
     fn concat_output_remerges_by_default() {
+        let _v3 = pin_v3_passthrough_test();
         let fts = vec!["log".to_string()];
         let latest_schema = Schema::new(passthrough_fields());
         let gen1_inputs = vec![
@@ -11736,6 +12113,7 @@ mod tests {
     /// heal, which covers exactly the single-file case.
     #[tokio::test]
     async fn heal_concat_passthrough_matches_rebuild() {
+        let _v3 = pin_v3_passthrough_test();
         let fields = || {
             vec![
                 Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
@@ -11940,6 +12318,7 @@ mod tests {
     /// the same zstd level).
     #[tokio::test]
     async fn gen1_docs_copy_widens_schema_differing_inputs() {
+        let _v3 = pin_v3_passthrough_test();
         let fts = vec!["log".to_string()];
         // per-input schemas: a={log,svc}, b={log,code}, c={log,svc,code,region}
         let build_l0 = |name: &'static str, fields: Vec<Field>, columns: Vec<ArrayRef>| {
@@ -12205,6 +12584,7 @@ mod tests {
     /// oracle and the stored column is the cast image.
     #[tokio::test]
     async fn gen1_docs_copy_casts_widened_input_column() {
+        let _v3 = pin_v3_passthrough_test();
         let fts: Vec<String> = Vec::new();
         let build_l0 = |name: &'static str, fields: Vec<Field>, columns: Vec<ArrayRef>| async move {
             let schema = Arc::new(Schema::new(fields));
@@ -13682,8 +14062,8 @@ mod tests {
             "classify must not load the dictionary just to calculate AUTO"
         );
         assert!(
-            reads[1] > 0,
-            "actual merge must retain its AUTO dictionary statistics"
+            reads[1] > 0 || effective_index_format_version() == 2,
+            "actual merge must retain its AUTO dictionary statistics (vxi v2 keeps dict_v3 in open metadata)"
         );
         eprintln!(
             "AUTO dictionary bytes after footer open: classify={}, merge={}",
@@ -15258,8 +15638,10 @@ mod tests {
         // blob order is not part of the format); the data object stays
         // intact, so a docs-only open still works
         let mut corrupt_index = file1.1.as_deref().expect("sidecar").to_vec();
-        let dict_range =
-            vortex_index::test_support::blob_byte_range(&corrupt_index, "dict").unwrap();
+        let dict_range = vortex_index::test_support::blob_byte_range(&corrupt_index, "dict")
+            .or_else(|_| vortex_index::test_support::blob_byte_range(&corrupt_index, "dict_blocks_v2"))
+            .or_else(|_| vortex_index::test_support::blob_byte_range(&corrupt_index, "dict_v3"))
+            .unwrap();
         for byte in
             &mut corrupt_index[dict_range.start..(dict_range.start + 32).min(dict_range.end)]
         {
@@ -17053,29 +17435,14 @@ mod tests {
         }
     }
 
-    static V4_E2E_CONFIG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
     /// End-to-end verification of `ZO_VIX_DATA_FORMAT_VERSION=4` through
     /// `core_writer`: L0 build (indexed & index-off), v4+v4 zero-decode
     /// passthrough merge (with schema drift + index merge), mixed v3+v4 merge,
     /// `VixReader` sidecar-first open, `classify_core_file`, and `repack_sidecar`.
     #[tokio::test]
     async fn v4_l0_build_compaction_passthrough_mixed_v3_v4_and_sidecar_heal_e2e() {
-        let _cfg_lock = V4_E2E_CONFIG_LOCK.lock().await;
         assert_default_index_policy();
-        struct V4ConfigGuard {
-            prev: Arc<config::config::Config>,
-        }
-        impl Drop for V4ConfigGuard {
-            fn drop(&mut self) {
-                config::config::CONFIG.store(Arc::clone(&self.prev));
-            }
-        }
-        let prev = config::config::CONFIG.load_full();
-        let mut v4_cfg = config::config::init();
-        v4_cfg.common.vix_data_format_version = 4;
-        config::config::CONFIG.store(Arc::new(v4_cfg));
-        let _guard = V4ConfigGuard { prev };
+        let _guard = pin_test_format(Some(4), Some(1));
 
         let result_bytes = |r: &CoreFileResult| -> bytes::Bytes {
             if !r.data.is_empty() {
@@ -17320,25 +17687,8 @@ mod tests {
     /// `classify_core_file == CoreFileStatus::Current` (confirming no false rebuild loops!).
     #[tokio::test]
     async fn v4_plus_vxi_v2_l0_compaction_mixed_and_sidecar_heal_e2e() {
-        let _cfg_lock = V4_E2E_CONFIG_LOCK.lock().await;
         assert_default_index_policy();
-        struct ConfigGuard {
-            prev: Arc<config::config::Config>,
-        }
-        impl Drop for ConfigGuard {
-            fn drop(&mut self) {
-                config::config::CONFIG.store(Arc::clone(&self.prev));
-            }
-        }
-        let prev = config::config::CONFIG.load_full();
-        let mut cfg = config::config::init();
-        cfg.common.vix_data_format_version = 4;
-        cfg.common.vix_index_format_version = 2;
-        cfg.limit.vix_sidecar_tail_zstd = true;
-        cfg.limit.vix_sidecar_meta_fb = true;
-        cfg.limit.vix_sidecar_meta_only = true;
-        config::config::CONFIG.store(Arc::new(cfg));
-        let _guard = ConfigGuard { prev };
+        let _guard = pin_test_format_full(Some(4), Some(2), None);
 
         let result_bytes = |r: &CoreFileResult| -> bytes::Bytes {
             if !r.data.is_empty() {
@@ -17530,29 +17880,12 @@ mod tests {
     /// 4. Sidecar-only heal + `repack_sidecar` over `v4(meta v2)` files.
     #[tokio::test]
     async fn v4_meta_v2_plus_vxi_v2_l0_mixed_v1_v2_v3_compaction_and_heal_e2e() {
-        let _cfg_lock = V4_E2E_CONFIG_LOCK.lock().await;
         assert_default_index_policy();
-        struct ConfigGuard {
-            prev: Arc<config::config::Config>,
-        }
-        impl Drop for ConfigGuard {
-            fn drop(&mut self) {
-                config::config::CONFIG.store(Arc::clone(&self.prev));
-            }
-        }
-        let prev = config::config::CONFIG.load_full();
+        let guard = pin_test_format_full(Some(4), Some(2), Some(1));
         let set_meta_ver = |meta_ver: usize| {
-            let mut cfg = config::config::init();
-            cfg.common.vix_data_format_version = 4;
-            cfg.common.vix_index_format_version = 2;
-            cfg.common.vix_v4_meta_version = meta_ver;
-            cfg.limit.vix_sidecar_tail_zstd = true;
-            cfg.limit.vix_sidecar_meta_fb = true;
-            cfg.limit.vix_sidecar_meta_only = true;
-            config::config::CONFIG.store(Arc::new(cfg));
+            guard.set(Some(4), Some(2), Some(meta_ver));
         };
         set_meta_ver(1);
-        let _guard = ConfigGuard { prev };
 
         let result_bytes = |r: &CoreFileResult| -> bytes::Bytes {
             if !r.data.is_empty() {
@@ -17904,27 +18237,10 @@ mod tests {
     ///    to `Current` on upgraded outputs (zero rebuild loops).
     #[tokio::test]
     async fn v4_format_upgrade_single_v3_and_v4_meta_v1_end_to_end() {
-        let _v4_lock = V4_E2E_CONFIG_LOCK.lock().await;
-        struct ConfigGuard {
-            prev: Arc<config::config::Config>,
-        }
-        impl Drop for ConfigGuard {
-            fn drop(&mut self) {
-                config::config::CONFIG.store(Arc::clone(&self.prev));
-            }
-        }
-        let prev = config::config::CONFIG.load_full();
+        let guard = pin_test_format_full(Some(3), Some(1), Some(1));
         let set_formats = |data_ver: usize, index_ver: usize, meta_ver: usize| {
-            let mut cfg = config::config::init();
-            cfg.common.vix_data_format_version = data_ver;
-            cfg.common.vix_index_format_version = index_ver;
-            cfg.common.vix_v4_meta_version = meta_ver;
-            cfg.limit.vix_sidecar_tail_zstd = true;
-            cfg.limit.vix_sidecar_meta_fb = true;
-            cfg.limit.vix_sidecar_meta_only = true;
-            config::config::CONFIG.store(Arc::new(cfg));
+            guard.set(Some(data_ver), Some(index_ver), Some(meta_ver));
         };
-        let _guard = ConfigGuard { prev };
 
         let fts_fields = vec!["body".to_string()];
         let bloom_fields = vec!["tid".to_string()];

@@ -1016,7 +1016,7 @@ async fn sparse_sidecar(key: &str) -> (FileKey, SparseFixtureCleanup) {
         .write(true)
         .open(&cleanup.index_path)
         .unwrap();
-    let logical_size = (1u64 << 30) + 4096;
+    let logical_size = (get_config().common.vix_eval_max_bytes as u64).max(1u64 << 30) + 4096;
     output.set_len(footer_start as u64).unwrap();
     output.set_len(logical_size).unwrap();
     output
