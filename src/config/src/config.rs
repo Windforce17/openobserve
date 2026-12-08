@@ -2289,6 +2289,38 @@ pub struct Common {
     )]
     pub vix_docs_chunk_bytes: usize,
     #[env_config(
+        name = "ZO_VIX_DATA_FORMAT_VERSION",
+        default = 3,
+        help = "Data object format version for new core .vix files: 3 = Vortex docs blob \
+                (BtrBlocks compact), 4 = v4 bandwidth-first columnar pages (BitPacker4x + \
+                zstd-1) + 64-row zstd-1/dict micro-block _source store + 1-RTT meta_v4. \
+                Readers always accept both v3 and v4 transparently, and .vxi sidecar \
+                index files remain unchanged."
+    )]
+    pub vix_data_format_version: usize,
+    #[env_config(
+        name = "ZO_VIX_INDEX_FORMAT_VERSION",
+        default = 1,
+        help = "Index sidecar (.vxi) format version for new/compacted/healed sidecars: \
+                1 = legacy Vortex terms + uncompressed dict_blocks + plist_v1 (layout_gen=1/2), \
+                2 = zero-Vortex BitPacker4x doc_count + 8B tagged slots + zstd-1 dict_blocks_v2 \
+                with in-block restart binary search + adaptive skip/complement/bitset plist_v2 \
+                (layout_gen=3). Readers accept both v1 and v2 transparently; enable 2 only \
+                after all queriers/compactors/ingesters support layout_gen=3."
+    )]
+    pub vix_index_format_version: usize,
+    #[env_config(
+        name = "ZO_VIX_V4_META_VERSION",
+        default = 1,
+        help = "Metadata layout version inside Format Version 4 (.vix) data objects: \
+                1 = inline v1 meta_v4 (compatible with .231-.234 readers), \
+                2 = compact v2 meta_v4 (zstd-1 top directory + inlined _timestamp page table + \
+                reversed per-stripe source_dir_v4 + sparse per-column page_tables_v4). \
+                Readers accept both v1 and v2 transparently; enable 2 only after all readers \
+                support META_VERSION_V2."
+    )]
+    pub vix_v4_meta_version: usize,
+    #[env_config(
         name = "ZO_VIX_DOCS_CHUNK_MAX_ROWS",
         default = 65536,
         help = "Rows-per-chunk ceiling of the ZO_VIX_DOCS_CHUNK_BYTES clamp (the historical \
@@ -3917,6 +3949,24 @@ pub struct Compact {
         help = "Comma-separated list of hours (0-23) when retention can run. Empty means run at all hours. Example: 5,6,8"
     )]
     pub retention_allowed_hours: String,
+    #[env_config(
+        name = "ZO_COMPACT_UPGRADE_V4_SINCE",
+        default = 0,
+        help = "Opt-in format-upgrade lane: settled core files with max_ts >= this Unix microsecond \
+                timestamp (and matching ZO_COMPACT_UPGRADE_V4_STREAMS) are upgraded via the v4 merge \
+                fast path when their data format is < v4, MetaV4 version is below \
+                ZO_VIX_V4_META_VERSION, or .vxi sidecar is below ZO_VIX_INDEX_FORMAT_VERSION. \
+                0 disables format upgrades."
+    )]
+    pub upgrade_v4_since: i64,
+    #[env_config(
+        name = "ZO_COMPACT_UPGRADE_V4_STREAMS",
+        default = "",
+        help = "Comma-separated stream allowlist for ZO_COMPACT_UPGRADE_V4_SINCE. Each entry may be \
+                \"*\", \"<org>/<stream_type>/<stream_name>\", or \"<stream_name>\". Empty disables \
+                format upgrades."
+    )]
+    pub upgrade_v4_streams: String,
 }
 #[derive(Serialize, EnvConfig, Default)]
 pub struct CacheLatestFiles {
@@ -5836,6 +5886,37 @@ impl Compact {
             self.max_file_size as i64,
             self.max_file_size_compressed as i64,
         )
+    }
+
+    /// Whether the opt-in compactor v4 format-upgrade lane applies to one core file.
+    pub fn should_upgrade_v4(
+        &self,
+        org_id: &str,
+        stream_type: &str,
+        stream_name: &str,
+        file_max_ts: i64,
+    ) -> bool {
+        if self.upgrade_v4_since <= 0 || file_max_ts < self.upgrade_v4_since {
+            return false;
+        }
+        let allowlist = self.upgrade_v4_streams.trim();
+        if allowlist.is_empty() {
+            return false;
+        }
+        allowlist.split(',').map(str::trim).any(|entry| {
+            if entry.is_empty() {
+                return false;
+            }
+            if entry == "*" {
+                return true;
+            }
+            if let Some((org, rest)) = entry.split_once('/')
+                && let Some((stype, sname)) = rest.split_once('/')
+            {
+                return org == org_id && stype == stream_type && sname == stream_name;
+            }
+            entry == stream_name
+        })
     }
 }
 

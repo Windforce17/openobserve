@@ -812,21 +812,31 @@ pub async fn merge_by_stream(
                 return Ok(MergePartitionOutcome::default());
             }
 
-            let mut heal_probe = |file: FileKey| {
+            let mut repair_probe = |file: FileKey| {
                 let latest_schema = Arc::clone(&latest_schema);
                 let full_text_search_fields = full_text_search_fields.clone();
                 let bloom_filter_fields = bloom_filter_fields.clone();
                 let cancel = job_cancel.clone();
                 async move {
-                    single_core_file_heal_reason(
+                    match single_core_file_heal_status(
                         stream_type,
                         &file,
                         latest_schema,
                         full_text_search_fields,
                         bloom_filter_fields,
+                        false,
                         &cancel,
                     )
-                    .await
+                    .await?
+                    {
+                        crate::service::vix::core_writer::CoreFileStatus::NeedsRebuild(reason) => {
+                            Ok(Some(reason))
+                        }
+                        crate::service::vix::core_writer::CoreFileStatus::Current
+                        | crate::service::vix::core_writer::CoreFileStatus::NeedsFormatUpgrade(_) => {
+                            Ok(None)
+                        }
+                    }
                 }
             };
             // Large indexed groups cannot fall back to a full rebuild.
@@ -838,7 +848,7 @@ pub async fn merge_by_stream(
             let (mut batch_groups, replan_required) = queue_required_index_repairs(
                 batch_groups,
                 cfg.compact.merge_size_limits(),
-                &mut heal_probe,
+                &mut repair_probe,
             )
             .await?;
             let candidates = heal_candidates
@@ -890,8 +900,24 @@ pub async fn merge_by_stream(
                 }
             }
             for candidate in heal_candidates {
-                match heal_probe(candidate.clone()).await {
-                    Ok(Some(reason)) => {
+                let allow_format_upgrade = cfg.compact.should_upgrade_v4(
+                    &org_id,
+                    stream_type.as_str(),
+                    &stream_name,
+                    candidate.meta.max_ts,
+                );
+                match single_core_file_heal_status(
+                    stream_type,
+                    &candidate,
+                    Arc::clone(&latest_schema),
+                    full_text_search_fields.clone(),
+                    bloom_filter_fields.clone(),
+                    allow_format_upgrade,
+                    &job_cancel,
+                )
+                .await
+                {
+                    Ok(crate::service::vix::core_writer::CoreFileStatus::NeedsRebuild(reason)) => {
                         log::info!(
                             "[COMPACTOR] {org_id}/{stream_type}/{stream_name}: single-file \
                              healing rebuild of {}: {reason}",
@@ -905,11 +931,32 @@ pub async fn merge_by_stream(
                             stream_name: stream_name.clone(),
                             prefix: prefix.clone(),
                             files: vec![candidate],
+                            format_upgrade: false,
+                            cancel: job_cancel.clone(),
+                        });
+                    }
+                    Ok(crate::service::vix::core_writer::CoreFileStatus::NeedsFormatUpgrade(
+                        reason,
+                    )) => {
+                        log::info!(
+                            "[COMPACTOR] {org_id}/{stream_type}/{stream_name}: single-file \
+                             v4 format upgrade of {}: {reason}",
+                            candidate.key,
+                        );
+                        batch_groups.push(MergeBatch {
+                            job_id: 0,
+                            batch_id: batch_groups.len(),
+                            org_id: org_id.clone(),
+                            stream_type,
+                            stream_name: stream_name.clone(),
+                            prefix: prefix.clone(),
+                            files: vec![candidate],
+                            format_upgrade: true,
                             cancel: job_cancel.clone(),
                         });
                     }
                     // current file: the no-op path — no batch, no docs IO
-                    Ok(None) => {}
+                    Ok(crate::service::vix::core_writer::CoreFileStatus::Current) => {}
                     Err(e) => {
                         // Healing is best-effort: failing the job here would
                         // retry a possibly deterministic probe failure
@@ -1495,6 +1542,7 @@ fn plan_partition(
             stream_name: stream_name.to_string(),
             prefix: prefix.to_string(),
             files: std::mem::take(&mut flat_files),
+            format_upgrade: false,
             cancel: MergeCancellation::default(),
         });
     }
@@ -1637,6 +1685,7 @@ fn group_files_into_batches(
                 stream_name: stream_name.to_string(),
                 prefix: prefix.to_string(),
                 files: new_file_list.clone(),
+                format_upgrade: false,
                 cancel: MergeCancellation::default(),
             });
             new_file_size = 0;
@@ -1655,6 +1704,7 @@ fn group_files_into_batches(
                 stream_name: stream_name.to_string(),
                 prefix: prefix.to_string(),
                 files: std::mem::take(&mut new_file_list),
+                format_upgrade: false,
                 cancel: MergeCancellation::default(),
             });
             new_file_size = 0;
@@ -1675,6 +1725,7 @@ fn group_files_into_batches(
             stream_name: stream_name.to_string(),
             prefix: prefix.to_string(),
             files: new_file_list.clone(),
+            format_upgrade: false,
             cancel: MergeCancellation::default(),
         });
     }
@@ -1806,6 +1857,7 @@ pub async fn merge_files(
     stream_name: &str,
     prefix: &str,
     files_with_size: &[FileKey],
+    format_upgrade: bool,
     cancel: &MergeCancellation,
     diagnostics: Option<crate::service::vix::core_writer::MergeStartContext>,
 ) -> Result<(Vec<FileKey>, Vec<FileKey>), anyhow::Error> {
@@ -1841,9 +1893,15 @@ pub async fn merge_files(
     // (merge_by_stream's capability probe enqueues it): let it through the
     // >= 2 guards and the size budget — the rebuilt output replaces the
     // input at roughly its own size, so the group-size cap does not apply.
-    let is_single_core_heal = is_core_group && files_with_size.len() == 1;
+    // A single-file format-upgrade batch (`format_upgrade == true`) also
+    // replaces one input in place, but routes through `execute_core_merge` ->
+    // `merge_core_files_v4` (`force_rebuild = false`) instead of sidecar-only
+    // healing or full `_source` term rebuilds.
+    let is_single_core_heal = is_core_group && files_with_size.len() == 1 && !format_upgrade;
+    let is_single_core_upgrade = is_core_group && files_with_size.len() == 1 && format_upgrade;
+    let is_single_core_op = is_single_core_heal || is_single_core_upgrade;
 
-    if files_with_size.len() <= 1 && !is_match_downsampling_rule && !is_single_core_heal {
+    if files_with_size.len() <= 1 && !is_match_downsampling_rule && !is_single_core_op {
         return Ok((Vec::new(), Vec::new()));
     }
 
@@ -1863,7 +1921,7 @@ pub async fn merge_files(
             || (cfg.compact.max_file_count > 0
                 && new_file_list.len() >= cfg.compact.max_file_count as usize))
             && !is_match_downsampling_rule
-            && !is_single_core_heal
+            && !is_single_core_op
         {
             break;
         }
@@ -1880,7 +1938,7 @@ pub async fn merge_files(
             .inc_by(file.meta.original_size as u64);
     }
     // no files need to merge
-    if new_file_list.len() <= 1 && !is_match_downsampling_rule && !is_single_core_heal {
+    if new_file_list.len() <= 1 && !is_match_downsampling_rule && !is_single_core_op {
         return Ok((Vec::new(), Vec::new()));
     }
 
@@ -1894,6 +1952,8 @@ pub async fn merge_files(
     cancel.log_start(
         if is_single_core_heal {
             "sidecar_preflight"
+        } else if is_single_core_upgrade {
+            "v4_format_upgrade"
         } else if is_core_group {
             "core_preflight"
         } else {
@@ -3125,15 +3185,16 @@ impl vortex_index::VixRangeSource for HealProbeRangeSource {
 /// the merge paths' capability checks. A repair reason schedules a singleton
 /// healing batch; a current file needs only container metadata reads. The
 /// caller decides whether this repair also defers a dependent merge.
-async fn single_core_file_heal_reason(
+async fn single_core_file_heal_status(
     stream_type: StreamType,
     file: &FileKey,
     latest_schema: Arc<Schema>,
     full_text_search_fields: Vec<String>,
     bloom_filter_fields: Vec<String>,
+    allow_format_upgrade: bool,
     cancel: &MergeCancellation,
-) -> Result<Option<String>, anyhow::Error> {
-    use crate::service::vix::core_writer::{CoreFileStatus, classify_core_file};
+) -> Result<crate::service::vix::core_writer::CoreFileStatus, anyhow::Error> {
+    use crate::service::vix::core_writer::classify_core_file_with_upgrade_policy;
 
     cancel.check("index repair probe")?;
     let handle = tokio::runtime::Handle::current();
@@ -3162,7 +3223,7 @@ async fn single_core_file_heal_reason(
             });
     let key = file.key.clone();
     let mut task = tokio::task::spawn_blocking(move || {
-        classify_core_file(
+        classify_core_file_with_upgrade_policy(
             stream_type,
             &key,
             source,
@@ -3170,6 +3231,7 @@ async fn single_core_file_heal_reason(
             &latest_schema,
             &full_text_search_fields,
             &bloom_filter_fields,
+            allow_format_upgrade,
         )
     });
     let status = tokio::select! {
@@ -3180,10 +3242,7 @@ async fn single_core_file_heal_reason(
         }
     }??;
     cancel.check("index repair probe")?;
-    Ok(match status {
-        CoreFileStatus::Current => None,
-        CoreFileStatus::NeedsRebuild(reason) => Some(reason),
-    })
+    Ok(status)
 }
 
 /// Build the file_list commit events for one merged batch: adds for the
@@ -3637,6 +3696,7 @@ mod tests {
                     file
                 })
                 .collect(),
+            format_upgrade: false,
             cancel: MergeCancellation::default(),
         }
     }
@@ -3806,15 +3866,25 @@ mod tests {
                 let schema = Arc::clone(&schema);
                 let cancel = cancel.clone();
                 async move {
-                    single_core_file_heal_reason(
+                    match single_core_file_heal_status(
                         StreamType::Traces,
                         &file,
                         schema,
                         vec![],
                         vec![],
+                        false,
                         &cancel,
                     )
-                    .await
+                    .await?
+                    {
+                        crate::service::vix::core_writer::CoreFileStatus::NeedsRebuild(r) => {
+                            Ok(Some(r))
+                        }
+                        crate::service::vix::core_writer::CoreFileStatus::Current
+                        | crate::service::vix::core_writer::CoreFileStatus::NeedsFormatUpgrade(_) => {
+                            Ok(None)
+                        }
+                    }
                 }
             },
         )
@@ -3979,17 +4049,48 @@ mod tests {
     async fn index_repair_probe_stops_before_io_when_cancelled() {
         let cancel = MergeCancellation::default();
         cancel.cancel();
-        let error = single_core_file_heal_reason(
+        let error = single_core_file_heal_status(
             StreamType::Traces,
             &create_file_key("missing.vix", 1, 2, 1),
             Arc::new(Schema::empty()),
             vec![],
             vec![],
+            false,
             &cancel,
         )
         .await
         .unwrap_err();
         assert!(error.to_string().contains("cancelled"), "{error:#}");
+    }
+
+    #[test]
+    fn compact_should_upgrade_v4_policy_matrix() {
+        let mut compact = config::config::Compact::default();
+        // Default off: both since == 0 and empty streams deny upgrades.
+        assert!(!compact.should_upgrade_v4("default", "logs", "apisix", 1_000_000));
+
+        compact.upgrade_v4_since = 500_000;
+        // Still off when stream allowlist is empty.
+        assert!(!compact.should_upgrade_v4("default", "logs", "apisix", 1_000_000));
+
+        compact.upgrade_v4_streams =
+            " default/logs/apisix , aws_vpc_flow_logs , default/traces/default ".to_string();
+        // Timestamp boundary: strictly below since is rejected, >= since is allowed.
+        assert!(!compact.should_upgrade_v4("default", "logs", "apisix", 499_999));
+        assert!(compact.should_upgrade_v4("default", "logs", "apisix", 500_000));
+        // Full triple match checks org, stream_type, and stream_name.
+        assert!(!compact.should_upgrade_v4("other", "logs", "apisix", 1_000_000));
+        assert!(!compact.should_upgrade_v4("default", "traces", "apisix", 1_000_000));
+        assert!(compact.should_upgrade_v4("default", "traces", "default", 1_000_000));
+        assert!(!compact.should_upgrade_v4("default", "logs", "default", 1_000_000));
+        // Bare stream name matches across org/type.
+        assert!(compact.should_upgrade_v4("default", "logs", "aws_vpc_flow_logs", 1_000_000));
+        assert!(!compact.should_upgrade_v4("default", "logs", "k8s_cluster_logs", 1_000_000));
+
+        // Wildcard matches every stream at or after since.
+        compact.upgrade_v4_streams = "*".to_string();
+        assert!(compact.should_upgrade_v4("any", "logs", "k8s_cluster_logs", 500_000));
+        assert!(!compact.should_upgrade_v4("any", "logs", "k8s_cluster_logs", 499_999));
     }
 
     #[tokio::test]
@@ -4022,6 +4123,7 @@ mod tests {
             stream_name: "stream".to_string(),
             prefix: "files/org/logs/stream/2026/01/01/00/".to_string(),
             files: Vec::new(),
+            format_upgrade: false,
             cancel,
         };
         let (result_tx, _result_rx) = mpsc::channel::<MergeBatchOutcome>(1);

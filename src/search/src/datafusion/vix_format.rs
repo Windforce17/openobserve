@@ -114,6 +114,17 @@ pub struct VixScanSelection {
     pub native_predicate: config::meta::stream::NativePredicateStrategy,
 }
 
+/// Optional per-partition Format Version 4 scan slice attached to a [`PartitionedFile`].
+/// Enables intra-file page-range parallelism across DataFusion partitions, zero-RTT
+/// sharing of an already-opened [`vortex_index::VixDocsV4`] handle from `vix_search`,
+/// and whole-page SIMD substring pre-filtering before Arrow materialization.
+#[derive(Debug, Clone)]
+pub struct VixV4ScanSlice {
+    pub page_range: Option<std::ops::Range<usize>>,
+    pub str_predicates: Vec<vortex_index::VixV4StrPredicate>,
+    pub preopened: Option<Arc<vortex_index::VixDocsV4>>,
+}
+
 /// DataFusion [`FileFormat`] for core `.vix` files.
 #[derive(Debug, Default)]
 pub struct VixCoreFormat {
@@ -179,7 +190,7 @@ impl GetExt for VixCoreFormat {
 /// The ranged source over `meta`, when ranged reads are wanted, configured
 /// (`ZO_VIX_READ_MODE=ranged`) and possible (known size, tokio runtime at
 /// hand). `None` falls back to whole-object bytes.
-fn docs_range_source(
+pub(crate) fn docs_range_source(
     store: &Arc<dyn ObjectStore>,
     meta: &ObjectMeta,
     wants_ranged: bool,
@@ -248,7 +259,7 @@ async fn open_docs(store: &Arc<dyn ObjectStore>, meta: &ObjectMeta) -> Result<Vi
 /// paths (11+ segments) and anything else return `None` — their missing
 /// files keep erroring loudly (a vanished WAL file is a bug, not a
 /// lifecycle).
-fn stale_row_cleanup_key(location: &object_store::path::Path) -> Option<String> {
+pub(crate) fn stale_row_cleanup_key(location: &object_store::path::Path) -> Option<String> {
     let (_account, path) = super::storage::format_location(location);
     let key = path.to_string();
     let start = if key.starts_with("files/") {
@@ -267,7 +278,7 @@ fn stale_row_cleanup_key(location: &object_store::path::Path) -> Option<String> 
 /// variant; here errors have been formatted through the scan pipeline, so
 /// the ALTERNATE-formatted text is the reliable carrier (reformatting layers
 /// embed the object_store `... not found ...` display verbatim).
-fn error_text_is_not_found(text: &str) -> bool {
+pub(crate) fn error_text_is_not_found(text: &str) -> bool {
     text.to_lowercase().contains("not found")
 }
 
@@ -285,11 +296,182 @@ async fn remove_stale_file_list_row(key: String) {
         log::debug!("vix scan: local file_list cache remove of {key} failed: {e}");
     }
     crate::vix::reader_cache::GLOBAL_CACHE.remove(&key);
+    V4_DOCS_CACHE.remove_by_key(&key);
+}
+
+/// Bounded LRU cache of source-agnostic [`vortex_index::VixDocsV4Shared`] metadata handles
+/// for DataFusion direct columnar scans (`VixCoreOpener`).
+///
+/// Each entry holds ONLY `MetaV4` + lazily-decoded hot column page tables / stripe source dirs
+/// (zero `VixRangeSource` / `ReadOperation` references and zero 768 KiB raw `tail_bytes`).
+/// Budgeted to at most `min(256 MiB, ZO_VIX_READER_CACHE_MAX_SIZE / 4)` so querier RAM stays
+/// strictly bounded even across thousands of cold files.
+struct V4DocsHandleCache {
+    inner: parking_lot::Mutex<V4DocsHandleCacheInner>,
+    max_bytes: usize,
+}
+
+struct V4DocsHandleCacheInner {
+    entries: std::collections::HashMap<(String, u64), (Arc<vortex_index::VixDocsV4Shared>, usize, u64)>,
+    order: std::collections::VecDeque<((String, u64), u64)>,
+    total_bytes: usize,
+    clock: u64,
+}
+
+impl V4DocsHandleCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            inner: parking_lot::Mutex::new(V4DocsHandleCacheInner {
+                entries: std::collections::HashMap::new(),
+                order: std::collections::VecDeque::new(),
+                total_bytes: 0,
+                clock: 0,
+            }),
+            max_bytes,
+        }
+    }
+
+    fn get(&self, key: &str, size: u64) -> Option<Arc<vortex_index::VixDocsV4Shared>> {
+        if self.max_bytes == 0 {
+            return None;
+        }
+        let mut g = self.inner.lock();
+        let lookup = (key.to_string(), size);
+        if g.entries.contains_key(&lookup) {
+            g.clock = g.clock.wrapping_add(1);
+            let next_stamp = g.clock;
+            let (res, delta_bytes) = {
+                let (shared, recorded_bytes, stamp) = g.entries.get_mut(&lookup).unwrap();
+                *stamp = next_stamp;
+                let cur_bytes = shared.retained_bytes().max(4096);
+                let delta = if cur_bytes > recorded_bytes.saturating_add(32 * 1024) {
+                    let d = cur_bytes - *recorded_bytes;
+                    *recorded_bytes = cur_bytes;
+                    d
+                } else {
+                    0
+                };
+                (Arc::clone(shared), delta)
+            };
+            if delta_bytes > 0 {
+                g.total_bytes = g.total_bytes.saturating_add(delta_bytes);
+                while g.total_bytes > self.max_bytes {
+                    let Some((evict_k, evict_stamp)) = g.order.pop_front() else {
+                        break;
+                    };
+                    if evict_k == lookup {
+                        continue;
+                    }
+                    if g.entries.get(&evict_k).is_some_and(|e| e.2 == evict_stamp)
+                        && let Some((_, eb, _)) = g.entries.remove(&evict_k)
+                    {
+                        g.total_bytes = g.total_bytes.saturating_sub(eb);
+                    }
+                }
+            }
+            g.order.push_back((lookup, next_stamp));
+            // Compact stale queue entries occasionally so VecDeque never grows unboundedly.
+            if g.order.len() > g.entries.len().saturating_mul(4).max(64) {
+                let mut fresh = std::collections::VecDeque::with_capacity(g.entries.len());
+                while let Some((k, s)) = g.order.pop_front() {
+                    if g.entries.get(&k).is_some_and(|e| e.2 == s) {
+                        fresh.push_back((k, s));
+                    }
+                }
+                g.order = fresh;
+            }
+            return Some(res);
+        }
+        None
+    }
+
+    fn put(&self, key: String, size: u64, shared: Arc<vortex_index::VixDocsV4Shared>) {
+        if self.max_bytes == 0 {
+            return;
+        }
+        let bytes = shared.retained_bytes().max(4096);
+        if bytes > self.max_bytes / 2 {
+            return;
+        }
+        let mut g = self.inner.lock();
+        let k = (key, size);
+        if let Some((existing, _, _)) = g.entries.get(&k)
+            && Arc::ptr_eq(existing, &shared)
+        {
+            return;
+        }
+        if let Some((_, old_bytes, _)) = g.entries.remove(&k) {
+            g.total_bytes = g.total_bytes.saturating_sub(old_bytes);
+        }
+        while g.total_bytes.saturating_add(bytes) > self.max_bytes {
+            let Some((evict_k, evict_stamp)) = g.order.pop_front() else {
+                break;
+            };
+            if g.entries.get(&evict_k).is_some_and(|e| e.2 == evict_stamp) {
+                if let Some((_, eb, _)) = g.entries.remove(&evict_k) {
+                    g.total_bytes = g.total_bytes.saturating_sub(eb);
+                }
+            }
+        }
+        g.clock = g.clock.wrapping_add(1);
+        let stamp = g.clock;
+        g.total_bytes = g.total_bytes.saturating_add(bytes);
+        g.entries.insert(k.clone(), (shared, bytes, stamp));
+        g.order.push_back((k, stamp));
+    }
+
+    fn remove_by_key(&self, key: &str) {
+        let mut g = self.inner.lock();
+        let to_remove: Vec<(String, u64)> = g
+            .entries
+            .keys()
+            .filter(|(k, _)| k == key)
+            .cloned()
+            .collect();
+        for k in to_remove {
+            if let Some((_, eb, _)) = g.entries.remove(&k) {
+                g.total_bytes = g.total_bytes.saturating_sub(eb);
+            }
+        }
+    }
+}
+
+static V4_DOCS_CACHE: std::sync::LazyLock<V4DocsHandleCache> = std::sync::LazyLock::new(|| {
+    // `vix_reader_cache_max_size` is already normalized to bytes in `config::init()`.
+    // Share up to 2 GiB (bounded by the configured reader cache budget) so 7-day wide
+    // streams (~1,500+ files/querier after column-name interning + lazy schema) stay 100%
+    // resident instead of thrashing at the old 256 MiB ceiling.
+    let reader_budget_bytes = config::get_config().limit.vix_reader_cache_max_size;
+    let cap_bytes = if reader_budget_bytes == 0 {
+        0
+    } else {
+        reader_budget_bytes.min(2048 * 1024 * 1024)
+    };
+    V4DocsHandleCache::new(cap_bytes)
+});
+
+/// Look up a cached Format Version 4 metadata handle shared across DataFusion
+/// columnar scans (`VixCoreOpener`), indexed `VixReader` docs reads, and
+/// indexless native-docs evaluations.
+pub(crate) fn get_cached_v4_docs(
+    key: &str,
+    size: u64,
+) -> Option<Arc<vortex_index::VixDocsV4Shared>> {
+    V4_DOCS_CACHE.get(key, size)
+}
+
+/// Publish a Format Version 4 metadata handle into the shared bounded LRU cache.
+pub(crate) fn put_cached_v4_docs(
+    key: String,
+    size: u64,
+    shared: Arc<vortex_index::VixDocsV4Shared>,
+) {
+    V4_DOCS_CACHE.put(key, size, shared);
 }
 
 /// Fire [`remove_stale_file_list_row`] without blocking the scan (callable
 /// from the async opener; the blocking-thread arm passes a captured handle).
-fn spawn_stale_row_cleanup(handle: Option<&tokio::runtime::Handle>, key: String) {
+pub(crate) fn spawn_stale_row_cleanup(handle: Option<&tokio::runtime::Handle>, key: String) {
     match handle {
         Some(handle) => {
             handle.spawn(remove_stale_file_list_row(key));
@@ -600,6 +782,9 @@ pub struct VixCoreSource {
     column_bounds: Vec<ColumnBound>,
     /// See [`VixCoreFormat::null_rejected_columns`].
     null_rejected_columns: Vec<String>,
+    /// Substring predicates (`LIKE`/`ILIKE`/`str_match`/`str_match_ignore_case`)
+    /// pushed down into Format Version 4 whole-page SIMD `memmem` pre-filtering.
+    str_predicates: Vec<vortex_index::VixV4StrPredicate>,
     late_source_predicate: Option<LateSourcePredicate>,
     selective_source_range_prepass: bool,
     /// See [`VixCoreFormat::emit_ts_desc`].
@@ -620,6 +805,7 @@ impl VixCoreSource {
             timestamp_filter,
             column_bounds: Vec::new(),
             null_rejected_columns: Vec::new(),
+            str_predicates: Vec::new(),
             late_source_predicate: None,
             selective_source_range_prepass: config::get_config()
                 .common
@@ -648,6 +834,38 @@ impl VixCoreSource {
     fn with_scan_file_count(mut self, count: Option<NonZeroUsize>) -> Self {
         self.scan_file_count = count;
         self
+    }
+
+    pub(crate) fn timestamp_filter(&self) -> Option<(i64, i64)> {
+        self.timestamp_filter
+    }
+
+    pub(crate) fn column_bounds(&self) -> &[ColumnBound] {
+        &self.column_bounds
+    }
+
+    pub(crate) fn null_rejected_columns(&self) -> &[String] {
+        &self.null_rejected_columns
+    }
+
+    pub(crate) fn str_predicates(&self) -> &[vortex_index::VixV4StrPredicate] {
+        &self.str_predicates
+    }
+
+    pub(crate) fn has_late_source_predicate(&self) -> bool {
+        self.late_source_predicate.is_some()
+    }
+
+    pub(crate) fn projection_exprs(&self) -> &ProjectionExprs {
+        &self.projection.source
+    }
+
+    pub(crate) fn file_schema(&self) -> &SchemaRef {
+        self.table_schema.file_schema()
+    }
+
+    pub(crate) fn batch_size_or_default(&self) -> usize {
+        self.batch_size.unwrap_or(8_192).max(1)
     }
 }
 
@@ -721,6 +939,7 @@ impl FileSource for VixCoreSource {
         let opener = Arc::new(VixCoreOpener {
             column_bounds: self.column_bounds.clone(),
             null_rejected_columns: self.null_rejected_columns.clone(),
+            str_predicates: self.str_predicates.clone(),
             late_source_predicate: self.late_source_predicate.clone(),
             selective_source_range_prepass: self.selective_source_range_prepass,
             emit_ts_desc: self.emit_ts_desc,
@@ -784,6 +1003,8 @@ struct VixCoreOpener {
     column_bounds: Vec<ColumnBound>,
     /// Columns whose conjuncts are null-rejecting (field-presence skips).
     null_rejected_columns: Vec<String>,
+    /// Substring predicates pushed down into Format Version 4 SIMD `memmem` pre-filter.
+    str_predicates: Vec<vortex_index::VixV4StrPredicate>,
     late_source_predicate: Option<LateSourcePredicate>,
     selective_source_range_prepass: bool,
     /// §6.2: the table declares `_timestamp DESC` — concat files must
@@ -1408,6 +1629,7 @@ impl VixCoreOpener {
         let timestamp_filter = self.timestamp_filter;
         let column_bounds = self.column_bounds.clone();
         let null_rejected_columns = self.null_rejected_columns.clone();
+        let source_str_predicates = self.str_predicates.clone();
         let late_source_predicate = self
             .late_source_predicate
             .clone()
@@ -1430,6 +1652,7 @@ impl VixCoreOpener {
             .extensions
             .get::<VixScanSelection>()
             .and_then(|s| s.row_ids.clone());
+        let v4_slice = file.extensions.get::<VixV4ScanSlice>().cloned();
 
         Ok(async move {
             let location = file.object_meta.location.clone();
@@ -1578,12 +1801,42 @@ impl VixCoreOpener {
             let (tx, rx) = tokio::sync::mpsc::channel::<Result<RecordBatch>>(2);
             let panic_tx = tx.clone();
             let panic_location = location.clone();
+            let v4_cache_key = cleanup_key
+                .clone()
+                .unwrap_or_else(|| cache_key.as_ref().to_string());
+            let v4_file_size = file.object_meta.size;
             let handle = VORTEX_RUNTIME.spawn_blocking(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     io_operation.run(|| vortex_index::with_read_operation(
                         operation.clone(),
                         || {
-                    input.open().and_then(|docs| {
+                    let open_result = match v4_slice.as_ref().and_then(|s| s.preopened.clone()) {
+                        Some(preopened) => Ok(VixDocs::from_v4(preopened)),
+                        None => match input {
+                            DocsInput::Ranged(source) => {
+                                if let Some(shared) = V4_DOCS_CACHE.get(&v4_cache_key, v4_file_size)
+                                {
+                                    Ok(VixDocs::from_v4(Arc::new(
+                                        vortex_index::VixDocsV4::from_shared(shared, source),
+                                    )))
+                                } else {
+                                    let opened = VixDocs::open_ranged(source);
+                                    if let Ok(ref docs) = opened
+                                        && let Some(v4) = docs.as_v4()
+                                    {
+                                        V4_DOCS_CACHE.put(
+                                            v4_cache_key.clone(),
+                                            v4_file_size,
+                                            v4.shared(),
+                                        );
+                                    }
+                                    opened
+                                }
+                            }
+                            other => other.open(),
+                        },
+                    };
+                    open_result.and_then(|docs| {
                         // file-level skip: the predicate provably matches
                         // nothing in this file (footer metadata only — zero
                         // data reads). Empty stream, reservation released.
@@ -1597,9 +1850,17 @@ impl VixCoreOpener {
                             return Ok(());
                         }
                         // Do not duplicate the existing dictionary-aware equality pass.
-                        let late_selection = if predicate == vortex_index::NativePredicateStrategy::BoundedPrepass
+                        let mut effective_str_preds: Vec<vortex_index::VixV4StrPredicate> =
+                            source_str_predicates.clone();
+                        if let Some(slice) = v4_slice.as_ref() {
+                            effective_str_preds.extend(slice.str_predicates.iter().cloned());
+                        }
+                        let v4_handles_str_late =
+                            docs.as_v4().is_some() && !effective_str_preds.is_empty();
+                        let late_selection = if v4_handles_str_late
+                            || (predicate == vortex_index::NativePredicateStrategy::BoundedPrepass
                             && has_string_equality(&column_bounds)
-                            && (!emit_ts_desc || docs.row_order().is_ts_desc())
+                            && (!emit_ts_desc || docs.row_order().is_ts_desc()))
                         {
                             None
                         } else {
@@ -1615,15 +1876,138 @@ impl VixCoreOpener {
                         if selection.is_some_and(RowIdBitmap::is_empty) {
                             return Ok(());
                         }
+                        if let Some(v4) = docs.as_v4().cloned()
+                            && (!emit_ts_desc || v4.row_order().is_ts_desc())
+                        {
+                            let page_range = v4_slice
+                                .as_ref()
+                                .and_then(|s| s.page_range.clone())
+                                .unwrap_or(0..v4.page_count());
+                            // Emit `DataType::Utf8` directly whenever `projected_schema` does not
+                            // request `Utf8View`, avoiding `LogicalProjectionPlan`'s
+                            // `CastExpr(Utf8View -> Utf8)` string copy across billions of rows.
+                            let utf8_as_view = projected_schema
+                                .fields()
+                                .iter()
+                                .any(|f| matches!(f.data_type(), DataType::Utf8View));
+                            // Route through `LogicalProjectionPlan` + `CoreScanOperation` so
+                            // `SELECT COUNT(*)` (empty projection), schema evolution casts,
+                            // typed NULLs for absent columns, `json_get_*` fallbacks, and
+                            // DataFusion `MemoryPool` accounting are 100% identical to v3!
+                            let plan = LogicalProjectionPlan::new_for_v4(
+                                &docs,
+                                &projected_schema,
+                                utf8_as_view,
+                            )?;
+                            let phys_refs: Vec<&str> = plan
+                                .physical_projection
+                                .iter()
+                                .map(String::as_str)
+                                .collect();
+                            let sel_vec: Option<Vec<u64>> = selection
+                                .map(|bits| bits.to_roaring_treemap().iter().collect());
+                            let scan_opts = vortex_index::VixV4ScanOptions {
+                                decode_threads: config::get_config()
+                                    .common
+                                    .vix_scan_decode_threads,
+                                utf8_as_view,
+                                ..Default::default()
+                            };
+                            let op_mem = Some(&operation)
+                                .filter(|op| op.reservation.lock().is_some());
+                            let mut send = |batch: RecordBatch| {
+                                let started = Instant::now();
+                                let result = tx
+                                    .blocking_send(Ok(batch))
+                                    .map_err(|_| anyhow::anyhow!("scan consumer dropped"));
+                                operation.downstream_wait_ns.add(
+                                    elapsed_ns(started).min(usize::MAX as u64) as usize,
+                                );
+                                result
+                            };
+                            // Coalesce tiny filtered page batches (e.g. 2% selectivity -> ~180 rows/page)
+                            // up to `batch_size` rows on analytical scans (no `_source`) so DataFusion
+                            // receives ~5K full batches instead of 226K tiny batches.
+                            let coalesce_small = !plan
+                                .physical_projection
+                                .iter()
+                                .any(|c| c == SOURCE_COL_NAME)
+                                && batch_size > 0;
+                            let small_threshold = batch_size / 4;
+                            let mut small_buf: Vec<RecordBatch> = Vec::new();
+                            let mut small_rows: usize = 0;
+                            let flush_small =
+                                |small_buf: &mut Vec<RecordBatch>,
+                                 small_rows: &mut usize,
+                                 send: &mut dyn FnMut(RecordBatch) -> anyhow::Result<()>|
+                                 -> std::result::Result<(), vortex_index::VixError> {
+                                    if small_buf.is_empty() {
+                                        return Ok(());
+                                    }
+                                    let merged = if small_buf.len() == 1 {
+                                        small_buf.pop().unwrap()
+                                    } else {
+                                        let schema = small_buf[0].schema();
+                                        let b = arrow::compute::concat_batches(&schema, small_buf.iter())
+                                            .map_err(|e| {
+                                                vortex_index::VixError::Callback(anyhow::anyhow!(
+                                                    "v4 coalesce small batches: {e}"
+                                                ))
+                                            })?;
+                                        small_buf.clear();
+                                        b
+                                    };
+                                    *small_rows = 0;
+                                    emit_bounded_batch(merged, batch_size, send)
+                                        .map_err(vortex_index::VixError::Callback)
+                                };
+                            v4.scan_page_range(
+                                page_range,
+                                &phys_refs,
+                                sel_vec.as_deref(),
+                                timestamp_filter,
+                                &column_bounds,
+                                &effective_str_preds,
+                                &scan_opts,
+                                &mut |batch| {
+                                    let projected = match op_mem {
+                                        Some(op) => op
+                                            .own_projected_batch(&plan, batch)
+                                            .map_err(vortex_index::VixError::Callback)?,
+                                        None => plan
+                                            .project(&batch)
+                                            .map_err(vortex_index::VixError::Callback)?,
+                                    };
+                                    if coalesce_small && projected.num_rows() < small_threshold {
+                                        small_rows += projected.num_rows();
+                                        small_buf.push(projected);
+                                        if small_rows >= batch_size {
+                                            flush_small(&mut small_buf, &mut small_rows, &mut send)?;
+                                        }
+                                        return Ok(());
+                                    }
+                                    if !small_buf.is_empty() {
+                                        flush_small(&mut small_buf, &mut small_rows, &mut send)?;
+                                    }
+                                    emit_bounded_batch(projected, batch_size, &mut send)
+                                        .map_err(vortex_index::VixError::Callback)
+                                },
+                            )?;
+                            flush_small(&mut small_buf, &mut small_rows, &mut send)?;
+                            return Ok(());
+                        }
                         let pure_native_projection = !projected_schema.fields().is_empty()
                             && projected_schema.fields().iter().all(|field| {
-                                docs.schema().field_with_name(field.name())
-                                    .is_ok_and(|stored| stored.data_type() == field.data_type())
+                                docs.field_by_name(field.name())
+                                    .is_some_and(|stored| stored.data_type() == field.data_type())
                                     && !matches!(field.name().as_str(), SOURCE_COL_NAME | config::ORIGINAL_DATA_COL_NAME)
                             });
-                        if wants_ranged && selection.is_none() && pure_native_projection
+                        let conversion_enabled = wants_ranged && selection.is_none() && pure_native_projection
                             && (!emit_ts_desc || docs.row_order().is_ts_desc())
                             && config::get_config().common.vix_scan_decode_threads <= 1
+                            && conversion_width.is_some()
+                            && conversion_bytes.is_some();
+                        if conversion_enabled
                             && let (Some(width), Some(bytes)) = (conversion_width, conversion_bytes)
                         {
                             let budget = Arc::new(vortex_index::ScanCpuBudget::new(width, bytes));
@@ -1631,6 +2015,20 @@ impl VixCoreOpener {
                                 operation.partition, &operation.location);
                             operation.options.lock().conversion = Some(budget);
                         }
+                        // When a few-file large full scan cannot use the shared conversion
+                        // pool (e.g. SELECT * projecting `_source` or schema cast), auto-assign
+                        // Vortex's multi-thread decode pool instead of running single-threaded.
+                        const AUTO_DECODE_MIN_FILE_BYTES: u64 = 32 * 1024 * 1024;
+                        let auto_decode_threads = if !conversion_enabled
+                            && selection.is_none()
+                            && (!emit_ts_desc || docs.row_order().is_ts_desc())
+                            && config::get_config().common.vix_scan_decode_threads == 0
+                            && file.object_meta.size >= AUTO_DECODE_MIN_FILE_BYTES
+                        {
+                            conversion_width.map_or(0, NonZeroUsize::get)
+                        } else {
+                            0
+                        };
                         let mut send = |batch: RecordBatch| {
                             let started = Instant::now();
                             let result = tx.blocking_send(Ok(batch))
@@ -1645,12 +2043,13 @@ impl VixCoreOpener {
                         // are only piecewise sorted). IO payloads and decoded
                         // batches retain independent, releasable charges.
                         if emit_ts_desc && !docs.row_order().is_ts_desc() {
-                            return scan_core_docs_merged(
+                            return scan_core_docs_merged_with_str_preds(
                                 docs,
                                 &projected_schema,
                                 selection,
                                 timestamp_filter,
                                 &column_bounds,
+                                &effective_str_preds,
                                 batch_size,
                                 Some(&operation),
                                 &mut || Ok(()),
@@ -1675,13 +2074,14 @@ impl VixCoreOpener {
                                 operation.partition, &operation.location);
                             operation.options.lock().selection_decode = Some(budget);
                         }
-                        scan_core_docs(
+                        scan_core_docs_with_decode_threads(
                             docs,
                             &projected_schema,
                             selection,
                             timestamp_filter,
                             &column_bounds,
                             batch_size,
+                            auto_decode_threads,
                             Some(&operation),
                             &mut send,
                         )
@@ -1835,6 +2235,7 @@ fn scan_core_file(
 /// Blocking scan of one opened docs blob: read the needed physical columns
 /// (row selection + `_timestamp` range pushed down) and materialize the
 /// requested logical columns batch by batch.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn scan_core_docs(
     docs: VixDocs,
@@ -1843,6 +2244,31 @@ fn scan_core_docs(
     timestamp_filter: Option<(i64, i64)>,
     column_bounds: &[ColumnBound],
     batch_size: usize,
+    operation: Option<&CoreScanOperation>,
+    on_batch: &mut dyn FnMut(RecordBatch) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    scan_core_docs_with_decode_threads(
+        docs,
+        projected_schema,
+        selection,
+        timestamp_filter,
+        column_bounds,
+        batch_size,
+        0,
+        operation,
+        on_batch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_core_docs_with_decode_threads(
+    docs: VixDocs,
+    projected_schema: &SchemaRef,
+    selection: Option<&RowIdBitmap>,
+    timestamp_filter: Option<(i64, i64)>,
+    column_bounds: &[ColumnBound],
+    batch_size: usize,
+    auto_decode_threads: usize,
     operation: Option<&CoreScanOperation>,
     on_batch: &mut dyn FnMut(RecordBatch) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
@@ -1858,7 +2284,12 @@ fn scan_core_docs(
     // (index row selections) stay single-threaded — they touch few chunks
     // and run many files concurrently already
     let decode_threads = if rows.is_none() {
-        config::get_config().common.vix_scan_decode_threads
+        let configured = config::get_config().common.vix_scan_decode_threads;
+        if configured > 0 {
+            configured
+        } else {
+            auto_decode_threads
+        }
     } else {
         0
     };
@@ -1897,16 +2328,44 @@ fn scan_core_docs_merged<R: Send + Sync + 'static>(
     on_region_open: &mut dyn FnMut() -> anyhow::Result<R>,
     on_batch: &mut dyn FnMut(RecordBatch) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
+    scan_core_docs_merged_with_str_preds(
+        docs,
+        projected_schema,
+        selection,
+        timestamp_filter,
+        column_bounds,
+        &[],
+        batch_size,
+        operation,
+        on_region_open,
+        on_batch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_core_docs_merged_with_str_preds<R: Send + Sync + 'static>(
+    docs: VixDocs,
+    projected_schema: &SchemaRef,
+    selection: Option<&RowIdBitmap>,
+    timestamp_filter: Option<(i64, i64)>,
+    column_bounds: &[ColumnBound],
+    str_predicates: &[vortex_index::VixV4StrPredicate],
+    batch_size: usize,
+    operation: Option<&CoreScanOperation>,
+    on_region_open: &mut dyn FnMut() -> anyhow::Result<R>,
+    on_batch: &mut dyn FnMut(RecordBatch) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let plan = LogicalProjectionPlan::new(&docs, projected_schema)?;
     let rows = selection.map(|bits| Selection::IncludeRoaring(bits.to_roaring_treemap()));
     if selection.is_some_and(RowIdBitmap::is_empty) {
         return Ok(());
     }
-    docs.scan_docs_ts_desc_merged_selection_owned(
+    docs.scan_docs_ts_desc_merged_selection_owned_with_str_preds(
         Some(&plan.physical_projection),
         rows,
         timestamp_filter,
         column_bounds,
+        str_predicates,
         None,
         &mut || Ok(Arc::new(on_region_open()?) as Arc<dyn Send + Sync>),
         &mut |batch| {
@@ -1953,7 +2412,7 @@ fn emit_bounded_batch(
 /// 3. `"chunk-stats-empty"`: the zone table + the O2 per-column chunk stats exclude EVERY chunk
 ///    (the passthrough-surviving path — such files carry no vortex stats at all). This is the
 ///    file-level fold of the same per-chunk logic the scan applies.
-fn file_provably_skippable(
+pub(crate) fn file_provably_skippable(
     docs: &VixDocs,
     ts_range: Option<(i64, i64)>,
     bounds: &[ColumnBound],
@@ -1964,18 +2423,17 @@ fn file_provably_skippable(
     // Tier 1: field presence. The `columns` list enumerates the docs
     // columns (reserved `_source`/`_original` excluded — the schema check
     // below keeps predicates on those out of this tier).
-    let presence = docs.column_presence();
-    if !null_rejected.is_empty() && !presence.is_empty() {
+    if !null_rejected.is_empty() && docs.has_column_presence() {
         for column in null_rejected {
-            match presence.iter().find(|(name, _)| name == column) {
+            match docs.column_non_null_count(column) {
                 // an explicit zero presence count: every native cell is
                 // NULL, and native columns are authoritative for reads
-                Some((_, Some(0))) => return Some("field-presence"),
+                Some(Some(0)) => return Some("field-presence"),
                 Some(_) => {}
                 // absent from the columns list: only a columns-complete
                 // file proves the field never occurs in `_source` either
                 None => {
-                    if docs.columns_complete() && docs.schema().field_with_name(column).is_err() {
+                    if docs.columns_complete() && docs.field_by_name(column).is_none() {
                         return Some("field-presence");
                     }
                 }
@@ -2035,8 +2493,22 @@ struct LogicalProjectionPlan {
 
 impl LogicalProjectionPlan {
     fn new(docs: &VixDocs, projected_schema: &SchemaRef) -> anyhow::Result<Self> {
-        let docs_schema = docs.schema();
+        Self::new_inner(docs, projected_schema, false)
+    }
 
+    fn new_for_v4(
+        docs: &VixDocs,
+        projected_schema: &SchemaRef,
+        utf8_as_view: bool,
+    ) -> anyhow::Result<Self> {
+        Self::new_inner(docs, projected_schema, !utf8_as_view)
+    }
+
+    fn new_inner(
+        docs: &VixDocs,
+        projected_schema: &SchemaRef,
+        v4_utf8_direct: bool,
+    ) -> anyhow::Result<Self> {
         // Missing ordinary fields need _source only without a per-file
         // completeness proof. Reserved fields keep their existing semantics.
         let proven_absent = |field: &Field| {
@@ -2048,12 +2520,12 @@ impl LogicalProjectionPlan {
                         | config::ORIGINAL_DATA_COL_NAME
                         | config::ID_COL_NAME
                 )
-                && docs_schema.field_with_name(field.name()).is_err()
+                && docs.field_by_name(field.name()).is_none()
         };
         let mut physical_projection: Vec<String> = Vec::new();
         let mut needs_source = false;
         for field in projected_schema.fields() {
-            if docs_schema.field_with_name(field.name()).is_ok() {
+            if docs.field_by_name(field.name()).is_some() {
                 if !physical_projection.iter().any(|n| n == field.name()) {
                     physical_projection.push(field.name().clone());
                 }
@@ -2075,10 +2547,15 @@ impl LogicalProjectionPlan {
         let scan_fields: Vec<FieldRef> = physical_projection
             .iter()
             .map(|name| {
-                docs_schema
-                    .field_with_name(name)
-                    .map(|f| Arc::new(f.clone()))
-                    .map_err(|_| anyhow::anyhow!("docs blob is missing the {name:?} column"))
+                docs.field_by_name(name)
+                    .map(|f| {
+                        if v4_utf8_direct && matches!(f.data_type(), DataType::Utf8View) {
+                            Arc::new(Field::new(f.name(), DataType::Utf8, f.is_nullable()))
+                        } else {
+                            Arc::new(f)
+                        }
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("docs blob is missing the {name:?} column"))
             })
             .collect::<anyhow::Result<_>>()?;
         let scan_schema = Arc::new(Schema::new(scan_fields));
@@ -4099,6 +4576,7 @@ mod review_tests {
         let opener = VixCoreOpener {
             column_bounds: Vec::new(),
             null_rejected_columns: Vec::new(),
+            str_predicates: Vec::new(),
             late_source_predicate: None,
             selective_source_range_prepass: true,
             emit_ts_desc: false,
@@ -4471,6 +4949,7 @@ mod ranged_tests {
             timestamp_filter: None,
             column_bounds: Vec::new(),
             null_rejected_columns: Vec::new(),
+            str_predicates: Vec::new(),
             late_source_predicate: None,
             selective_source_range_prepass: true,
             emit_ts_desc: false,
@@ -4630,6 +5109,7 @@ mod ranged_tests {
             timestamp_filter: None,
             column_bounds: Vec::new(),
             null_rejected_columns: Vec::new(),
+            str_predicates: Vec::new(),
             late_source_predicate: None,
             selective_source_range_prepass: true,
             emit_ts_desc: false,
@@ -4886,6 +5366,7 @@ mod ranged_tests {
             timestamp_filter: None,
             column_bounds: Vec::new(),
             null_rejected_columns: Vec::new(),
+            str_predicates: Vec::new(),
             late_source_predicate: None,
             selective_source_range_prepass: true,
             emit_ts_desc: false,
@@ -4979,6 +5460,7 @@ mod ranged_tests {
         let opener = VixCoreOpener {
             column_bounds: Vec::new(),
             null_rejected_columns: Vec::new(),
+            str_predicates: Vec::new(),
             late_source_predicate: None,
             selective_source_range_prepass: true,
             emit_ts_desc: false,
@@ -5828,6 +6310,213 @@ mod m4_pruning_tests {
             }
         }
     }
+
+    #[tokio::test]
+    async fn v4_datafusion_e2e_count_star_cast_missing_col_late_source_and_concat_ordered() {
+        use arrow::array::Float64Array;
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        use vortex_index::{VixDocsV4, VixV4WriteOptions, VixV4Writer, merge_v4_passthrough};
+
+        let phys_schema = Arc::new(Schema::new(vec![
+            Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
+            Field::new("code", DataType::Int64, true),
+            Field::new("level", DataType::Utf8, true),
+        ]));
+        let make_v4 = |base_ts: i64, codes: &[i64], levels: &[&str]| -> bytes::Bytes {
+            let ts: Vec<i64> = (0..codes.len()).map(|i| base_ts - (i as i64) * 100).collect();
+            let sources: Vec<String> = (0..codes.len())
+                .map(|i| {
+                    format!(
+                        "{{\"_timestamp\":{},\"code\":{},\"level\":\"{}\"}}",
+                        ts[i], codes[i], levels[i]
+                    )
+                })
+                .collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&phys_schema),
+                vec![
+                    Arc::new(Int64Array::from(ts)),
+                    Arc::new(Int64Array::from(codes.to_vec())),
+                    Arc::new(StringArray::from(levels.to_vec())),
+                ],
+            )
+            .unwrap();
+            let mut w =
+                VixV4Writer::new(&phys_schema, VixV4WriteOptions::default(), false).unwrap();
+            w.push_batch(batch, sources, None).unwrap();
+            bytes::Bytes::from(w.finish().unwrap().output.to_bytes().unwrap())
+        };
+
+        let f1 = make_v4(
+            10_000,
+            &[200, 500, 200, 503],
+            &["info", "error", "info", "error"],
+        );
+        let f2 = make_v4(
+            10_050,
+            &[200, 502, 404, 500],
+            &["info", "error", "warn", "error"],
+        );
+        let merged = merge_v4_passthrough(
+            &[VixDocsV4::open(f1.clone()).unwrap(), VixDocsV4::open(f2).unwrap()],
+            None,
+        )
+        .unwrap();
+        let merged_bytes = bytes::Bytes::from(merged.output.to_bytes().unwrap());
+
+        // Logical schema evolves `code` from Int64 -> Float64 and adds an absent Int64 column!
+        let logical_schema = Arc::new(Schema::new(vec![
+            Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
+            Field::new("code", DataType::Float64, true),
+            Field::new("level", DataType::Utf8, true),
+            Field::new("absent_int", DataType::Int64, true),
+            Field::new(SOURCE_COL_NAME, DataType::Utf8, false),
+        ]));
+
+        let store = Arc::new(InMemory::new());
+        store
+            .put(&Path::from("single/a.vix"), f1.into())
+            .await
+            .unwrap();
+        store
+            .put(&Path::from("concat/merged.vix"), merged_bytes.into())
+            .await
+            .unwrap();
+
+        let registry = Arc::new(DefaultObjectStoreRegistry::new());
+        registry.register_store(&url::Url::parse("mem://v4").unwrap(), store);
+        let runtime = RuntimeEnvBuilder::new()
+            .with_object_store_registry(registry)
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024)))
+            .build_arc()
+            .unwrap();
+        let state = SessionStateBuilder::new()
+            .with_config(SessionConfig::new().with_target_partitions(2))
+            .with_runtime_env(runtime)
+            .with_default_features()
+            .build();
+        let ctx = SessionContext::new_with_state(state);
+        ctx.register_udf(crate::datafusion::udf::str_match_udf::STR_MATCH_UDF.clone());
+        ctx.register_udf(crate::datafusion::udf::str_match_udf::STR_MATCH_IGNORE_CASE_UDF.clone());
+
+        // Register single v4 ts_desc table
+        let opts1 = ListingOptions::new(Arc::new(VixCoreFormat::new(None)))
+            .with_file_extension(VIX_EXT);
+        let cfg1 = ListingTableConfig::new(ListingTableUrl::parse("mem://v4/single/").unwrap())
+            .with_listing_options(opts1)
+            .with_schema(Arc::clone(&logical_schema));
+        ctx.register_table("t_single", Arc::new(ListingTable::try_new(cfg1).unwrap()))
+            .unwrap();
+
+        // 1. SELECT COUNT(*) (empty projection!) MUST return 4, NOT 0!
+        let cnt_batches = ctx
+            .sql("SELECT COUNT(*) FROM t_single")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let cnt = cnt_batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0);
+        assert_eq!(cnt, 4, "SELECT COUNT(*) on v4 file must preserve row count");
+
+        // 2. Schema evolution Cast (Int64 -> Float64) + absent typed Int64 NULL + late_source filter!
+        let plan = ctx
+            .sql("SELECT code, absent_int, _source FROM t_single WHERE code >= 500.0")
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let plan = inject_vix_scan_pruning_with_late_source(plan, true).unwrap();
+        let filtered = collect(plan, ctx.task_ctx()).await.unwrap();
+        let mut got_codes = Vec::new();
+        for b in &filtered {
+            let c = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .expect("code must be cast to logical Float64");
+            let absent = b
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("absent_int must be typed Int64 NULL");
+            assert_eq!(absent.null_count(), b.num_rows());
+            for i in 0..c.len() {
+                got_codes.push(c.value(i));
+            }
+        }
+        assert_eq!(got_codes, vec![500.0, 503.0]);
+
+        // 3. Passthrough-merged ROW_ORDER_CONCAT v4 file under declared `_timestamp DESC` table!
+        let opts_concat = ListingOptions::new(Arc::new(
+            VixCoreFormat::new(None).with_ordered_output(true),
+        ))
+        .with_file_extension(VIX_EXT);
+        let cfg_concat =
+            ListingTableConfig::new(ListingTableUrl::parse("mem://v4/concat/").unwrap())
+                .with_listing_options(opts_concat)
+                .with_schema(logical_schema);
+        ctx.register_table(
+            "t_concat",
+            Arc::new(ListingTable::try_new(cfg_concat).unwrap()),
+        )
+        .unwrap();
+        let ord_batches = ctx
+            .sql("SELECT _timestamp, code FROM t_concat ORDER BY _timestamp DESC LIMIT 5")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let mut ord_ts = Vec::new();
+        for b in &ord_batches {
+            let a = b.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            for i in 0..a.len() {
+                ord_ts.push(a.value(i));
+            }
+        }
+        assert_eq!(ord_ts, vec![10_050, 10_000, 9_950, 9_900, 9_850]);
+
+        // 4. LIKE / ILIKE / str_match pushdown on BOTH ts_desc (`t_single`) and concat (`t_concat`)!
+        for (sql, expected_ts) in [
+            (
+                "SELECT _timestamp, _source FROM t_single WHERE level LIKE '%rr%' ORDER BY _timestamp DESC",
+                vec![9_900i64, 9_700],
+            ),
+            (
+                "SELECT _timestamp, _source FROM t_concat WHERE level ILIKE '%ERR%' ORDER BY _timestamp DESC LIMIT 3",
+                vec![9_950, 9_900, 9_750],
+            ),
+            (
+                "SELECT _timestamp, _source FROM t_concat WHERE str_match(level, 'wa') ORDER BY _timestamp DESC",
+                vec![9_850],
+            ),
+        ] {
+            let plan = ctx
+                .sql(sql)
+                .await
+                .unwrap()
+                .create_physical_plan()
+                .await
+                .unwrap();
+            let plan = inject_vix_scan_pruning_with_late_source(plan, true).unwrap();
+            let got = collect(plan, ctx.task_ctx()).await.unwrap();
+            let mut got_ts = Vec::new();
+            for b in &got {
+                let a = b.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+                for i in 0..a.len() {
+                    got_ts.push(a.value(i));
+                }
+            }
+            assert_eq!(got_ts, expected_ts, "sql={sql}");
+        }
+    }
 }
 
 /// Walk a follower's physical plan; for every `FilterExec` sitting (through
@@ -5948,6 +6637,7 @@ fn inject_vix_scan_pruning_with_all(
     struct Extracted {
         bounds: Vec<ColumnBound>,
         null_rejected: Vec<String>,
+        str_predicates: Vec<vortex_index::VixV4StrPredicate>,
         late_source: Option<LateSourcePredicate>,
     }
 
@@ -5957,6 +6647,84 @@ fn inject_vix_scan_pruning_with_all(
                 self.null_rejected.push(column.to_string());
             }
         }
+
+        fn push_str_predicate(&mut self, column: &str, needle: String, case_insensitive: bool) {
+            if needle.is_empty() {
+                return;
+            }
+            let cand = vortex_index::VixV4StrPredicate::substring(column, needle, case_insensitive);
+            if !self.str_predicates.iter().any(|p| p.is_same_predicate(&cand)) {
+                self.str_predicates.push(cand);
+            }
+        }
+
+        fn push_regex_predicate(
+            &mut self,
+            column: &str,
+            pattern: String,
+            regex: Arc<regex::Regex>,
+            negated: bool,
+        ) {
+            let cand = vortex_index::VixV4StrPredicate::regex(column, pattern, regex, negated);
+            if !self.str_predicates.iter().any(|p| p.is_same_predicate(&cand)) {
+                self.str_predicates.push(cand);
+            }
+        }
+    }
+
+    /// Unwrap a column reference or a lossless string-to-string `CastExpr` (e.g.,
+    /// `re_match(CAST(body AS Utf8), ...)` emitted when `body` is `Utf8View`).
+    fn unwrap_string_column<'a>(
+        expr: &'a Arc<dyn PhysicalExpr>,
+        schema: &Schema,
+    ) -> Option<&'a phys::Column> {
+        use crate::index::pruning;
+        if let Some(col) = expr.downcast_ref::<phys::Column>() {
+            return Some(col);
+        }
+        if let Some(cast) = expr.downcast_ref::<phys::CastExpr>()
+            && pruning::string_type(cast.cast_type())
+            && let Some(col) = cast.expr().downcast_ref::<phys::Column>()
+            && let Ok(field) = schema.field_with_name(col.name())
+            && pruning::string_type(field.data_type())
+        {
+            return Some(col);
+        }
+        None
+    }
+
+    /// Extract the longest non-empty literal substring required by a SQL `LIKE` pattern
+    /// (respecting `\` escapes). Conservative superset: every row matching the LIKE pattern
+    /// must contain the returned substring, while DataFusion's `FilterExec` re-applies the
+    /// exact pattern above the scan.
+    fn extract_like_longest_literal(pattern: &str) -> Option<String> {
+        let mut best = String::new();
+        let mut cur = String::new();
+        let mut chars = pattern.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => {
+                    // Match `pruning::like_prefix`: Arrow LikeExpr escapes only '%', '_', '\\';
+                    // fail open on unknown/trailing escapes to guarantee zero false negatives.
+                    match chars.next()? {
+                        escaped @ ('%' | '_' | '\\') => cur.push(escaped),
+                        _ => return None,
+                    }
+                }
+                '%' | '_' => {
+                    if cur.len() > best.len() {
+                        best.clear();
+                        best.push_str(&cur);
+                    }
+                    cur.clear();
+                }
+                other => cur.push(other),
+            }
+        }
+        if cur.len() > best.len() {
+            best = cur;
+        }
+        (!best.is_empty()).then_some(best)
     }
 
     /// The columns a predicate is null-rejecting on — NULL in the column
@@ -6127,11 +6895,19 @@ fn inject_vix_scan_pruning_with_all(
         }
         // col [NOT] LIKE 'pattern': NULL LIKE p is NULL either way
         if let Some(like) = predicate.downcast_ref::<phys::LikeExpr>() {
-            if let Some(column) = like.expr().downcast_ref::<phys::Column>()
+            if let Some(column) = unwrap_string_column(like.expr(), schema)
                 && let Some(literal) = like.pattern().downcast_ref::<phys::Literal>()
                 && non_null_literal(literal)
             {
                 out.reject_null(column.name());
+                if !like.negated()
+                    && let Ok(field) = schema.field_with_name(column.name())
+                    && pruning::string_type(field.data_type())
+                    && let Some(pattern) = pruning::string_literal(literal.value())
+                    && let Some(needle) = extract_like_longest_literal(pattern)
+                {
+                    out.push_str_predicate(column.name(), needle, like.case_insensitive());
+                }
                 if like_prefix_enabled
                     && !like.negated()
                     && !like.case_insensitive()
@@ -6201,12 +6977,13 @@ fn inject_vix_scan_pruning_with_all(
             }
             return;
         }
-        // str_match/match_field/fuzzy_match(col, 'value'): the arrow string
+        // str_match/match_field/fuzzy_match/re_match/re_not_match(col, 'value'): the arrow string
         // kernels propagate NULL input to a non-true output
         if let Some(udf) = predicate.downcast_ref::<ScalarFunctionExpr>() {
             use crate::datafusion::udf::{
                 FUZZY_MATCH_UDF_NAME, MATCH_FIELD_IGNORE_CASE_UDF_NAME, MATCH_FIELD_UDF_NAME,
-                STR_MATCH_UDF_IGNORE_CASE_NAME, STR_MATCH_UDF_NAME,
+                REGEX_MATCH_UDF_NAME, REGEX_NOT_MATCH_UDF_NAME, STR_MATCH_UDF_IGNORE_CASE_NAME,
+                STR_MATCH_UDF_NAME,
             };
             let null_rejecting = matches!(
                 udf.name(),
@@ -6215,14 +6992,53 @@ fn inject_vix_scan_pruning_with_all(
                     | MATCH_FIELD_UDF_NAME
                     | MATCH_FIELD_IGNORE_CASE_UDF_NAME
                     | FUZZY_MATCH_UDF_NAME
+                    | REGEX_MATCH_UDF_NAME
+                    | REGEX_NOT_MATCH_UDF_NAME
             );
             if null_rejecting
                 && let Some(column) = udf
                     .args()
                     .first()
-                    .and_then(|a| a.downcast_ref::<phys::Column>())
+                    .and_then(|a| unwrap_string_column(a, schema))
             {
                 out.reject_null(column.name());
+                if matches!(
+                    udf.name(),
+                    STR_MATCH_UDF_NAME | STR_MATCH_UDF_IGNORE_CASE_NAME
+                ) && let Ok(field) = schema.field_with_name(column.name())
+                    && pruning::string_type(field.data_type())
+                    && let Some(literal) = udf
+                        .args()
+                        .get(1)
+                        .and_then(|a| a.downcast_ref::<phys::Literal>())
+                    && let Some(needle) = pruning::string_literal(literal.value())
+                {
+                    out.push_str_predicate(
+                        column.name(),
+                        needle.to_string(),
+                        udf.name() == STR_MATCH_UDF_IGNORE_CASE_NAME,
+                    );
+                } else if matches!(
+                    udf.name(),
+                    REGEX_MATCH_UDF_NAME | REGEX_NOT_MATCH_UDF_NAME
+                ) && let Ok(field) = schema.field_with_name(column.name())
+                    && pruning::string_type(field.data_type())
+                    && let Some(literal) = udf
+                        .args()
+                        .get(1)
+                        .and_then(|a| a.downcast_ref::<phys::Literal>())
+                    && non_null_literal(literal)
+                    && let Some(pattern) = pruning::string_literal(literal.value())
+                    && let Some(compiled) =
+                        crate::datafusion::udf::regexp_udf::compile_re_match_pattern(pattern)
+                {
+                    out.push_regex_predicate(
+                        column.name(),
+                        pattern.to_string(),
+                        compiled,
+                        udf.name() == REGEX_NOT_MATCH_UDF_NAME,
+                    );
+                }
             }
         }
         // everything else (IS NULL, IS [NOT] DISTINCT FROM, coalesce, OR,
@@ -6275,6 +7091,17 @@ fn inject_vix_scan_pruning_with_all(
                     })
                 {
                     source.late_source_predicate = extracted.late_source.clone();
+                }
+                if !extracted.str_predicates.is_empty() && conf.limit.is_none() {
+                    for pred in &extracted.str_predicates {
+                        if !source
+                            .str_predicates
+                            .iter()
+                            .any(|existing| existing.is_same_predicate(pred))
+                        {
+                            source.str_predicates.push(pred.clone());
+                        }
+                    }
                 }
                 for column in &extracted.null_rejected {
                     if !source.null_rejected_columns.iter().any(|c| c == column) {
@@ -6339,6 +7166,7 @@ fn inject_vix_scan_pruning_with_all(
         }
         if extracted.bounds.is_empty()
             && extracted.null_rejected.is_empty()
+            && extracted.str_predicates.is_empty()
             && extracted.late_source.is_none()
         {
             return Ok(Transformed::no(node));
@@ -6375,3 +7203,227 @@ fn inject_vix_scan_pruning_with_all(
 
 #[cfg(test)]
 mod rc6_tests;
+
+#[cfg(test)]
+mod v4_cache_tests {
+    use super::*;
+    use arrow::array::{Int64Array, RecordBatch, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use bytes::Bytes;
+    use vortex_index::{VixDocsV4, VixV4WriteOptions, VixV4Writer};
+
+    fn make_shared_v4(tag: &str) -> Arc<vortex_index::VixDocsV4Shared> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("_timestamp", DataType::Int64, false),
+            Field::new("msg", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![100, 99, 98])),
+                Arc::new(StringArray::from(vec![tag, tag, tag])),
+            ],
+        )
+        .unwrap();
+        let mut w = VixV4Writer::new(&schema, VixV4WriteOptions::default(), false).unwrap();
+        w.push_batch(batch, vec!["{}".to_string(); 3], None).unwrap();
+        let bytes = Bytes::from(w.finish().unwrap().output.to_bytes().unwrap());
+        VixDocsV4::open(bytes).unwrap().shared()
+    }
+
+    #[test]
+    fn v4_docs_handle_cache_lru_budget_and_remove() {
+        let s1 = make_shared_v4("a");
+        let s2 = make_shared_v4("b");
+        let s3 = make_shared_v4("c");
+        let entry_bytes = s1.retained_bytes().max(4096);
+        // Budget holds exactly 2 entries (and each entry <= max_bytes / 2).
+        let cache = V4DocsHandleCache::new(entry_bytes * 2);
+        cache.put("k1".into(), 100, Arc::clone(&s1));
+        cache.put("k2".into(), 200, Arc::clone(&s2));
+        assert!(cache.get("k1", 100).is_some()); // bumps k1 as MRU; k2 is now LRU
+        // Re-publishing the exact same Arc is a zero-eviction no-op.
+        cache.put("k1".into(), 100, Arc::clone(&s1));
+        assert!(cache.get("k2", 200).is_some());
+        assert!(cache.get("k1", 100).is_some()); // restore k1 as MRU; k2 is LRU
+        cache.put("k3".into(), 300, Arc::clone(&s3));
+        assert!(cache.get("k2", 200).is_none(), "LRU entry k2 must be evicted");
+        assert!(cache.get("k1", 100).is_some(), "MRU entry k1 must survive");
+        assert!(cache.get("k3", 300).is_some(), "new entry k3 must be cached");
+
+        cache.remove_by_key("k1");
+        assert!(cache.get("k1", 100).is_none(), "remove_by_key must evict k1");
+
+        // Zero-budget cache is a no-op.
+        let disabled = V4DocsHandleCache::new(0);
+        disabled.put("k1".into(), 100, s1);
+        assert!(disabled.get("k1", 100).is_none());
+
+        // Item 6: lazy page_table / source_dir growth on a cached handle refreshes accounted bytes
+        // on `get()` and evicts older LRU entries so total memory stays within `max_bytes`.
+        let mut wide_fields = vec![Field::new("_timestamp", DataType::Int64, false)];
+        let mut wide_cols: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(vec![100i64, 99]))];
+        for c in 0..1_200usize {
+            wide_fields.push(Field::new(
+                format!("kubernetes.labels.pod_template_long_col_{c:04}"),
+                DataType::Int64,
+                true,
+            ));
+            wide_cols.push(Arc::new(Int64Array::from(vec![Some(c as i64), None])));
+        }
+        let big_schema = Arc::new(Schema::new(wide_fields));
+        let big_batch = RecordBatch::try_new(Arc::clone(&big_schema), wide_cols).unwrap();
+        let mut bw = vortex_index::VixV4Writer::new(
+            &big_schema,
+            vortex_index::VixV4WriteOptions::default(),
+            false,
+        )
+        .unwrap();
+        bw.push_batch(big_batch, vec!["{}".to_string(); 2], None)
+            .unwrap();
+        let big_bytes = bytes::Bytes::from(bw.finish().unwrap().output.to_bytes().unwrap());
+        struct SliceSource(bytes::Bytes);
+        impl vortex_index::VixRangeSource for SliceSource {
+            fn len(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn fetch(
+                &self,
+                range: std::ops::Range<u64>,
+            ) -> futures::future::BoxFuture<'static, anyhow::Result<bytes::Bytes>> {
+                let s = self.0.slice(range.start as usize..range.end as usize);
+                Box::pin(async move { Ok(s) })
+            }
+        }
+        let make_lazy = || {
+            let src = Arc::new(SliceSource(big_bytes.clone()));
+            let v4 = vortex_index::VixDocsV4::open_ranged(src as _).unwrap();
+            (v4.shared(), v4)
+        };
+        let (lazy_a, v4_a) = make_lazy();
+        let (lazy_b, _v4_b) = make_lazy();
+        let init_a = lazy_a.retained_bytes().max(4096);
+        let init_b = lazy_b.retained_bytes().max(4096);
+        // Budget fits BOTH before lazy schema load, but CANNOT fit both once `lazy_a` materializes its 1200-col Schema.
+        let tight_budget = init_a + init_b + 64 * 1024;
+        let lazy_cache = V4DocsHandleCache::new(tight_budget);
+        lazy_cache.put("a".into(), 1, Arc::clone(&lazy_a));
+        lazy_cache.put("b".into(), 2, Arc::clone(&lazy_b));
+        // Trigger lazy Arrow Schema materialization on `v4_a` (>120 KiB growth).
+        let _ = v4_a.schema();
+        assert!(
+            lazy_a.retained_bytes() > init_a + 32 * 1024,
+            "expected >32KiB lazy schema growth: init={init_a}, now={}",
+            lazy_a.retained_bytes()
+        );
+        // Touching `a` refreshes its accounted bytes and evicts `b` to honor `tight_budget`.
+        assert!(lazy_cache.get("a", 1).is_some());
+        let g = lazy_cache.inner.lock();
+        assert!(
+            g.total_bytes >= lazy_a.retained_bytes(),
+            "cache accounting must reflect lazy growth: total={} vs retained={}",
+            g.total_bytes,
+            lazy_a.retained_bytes()
+        );
+        assert!(
+            !g.entries.contains_key(&("b".to_string(), 2)),
+            "LRU entry `b` must be evicted when `a`'s lazy growth pushes total over budget"
+        );
+    }
+
+    #[test]
+    fn pushdown_extracts_re_match_through_utf8view_cast_and_fails_open_on_invalid_regex() {
+        use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+        use datafusion::execution::object_store::ObjectStoreUrl;
+        use datafusion::physical_expr::expressions::{CastExpr, Column, Literal};
+        use datafusion::physical_expr::ScalarFunctionExpr;
+        use datafusion::physical_plan::filter::FilterExec;
+        use datafusion::scalar::ScalarValue;
+        use crate::datafusion::udf::regexp_udf::{REGEX_MATCH_UDF, REGEX_NOT_MATCH_UDF};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("_timestamp", DataType::Int64, false),
+            Field::new("body", DataType::Utf8View, true),
+            Field::new("status", DataType::Int64, true),
+        ]));
+        let run_inject = |pred: Arc<dyn PhysicalExpr>| -> (Vec<String>, Vec<vortex_index::VixV4StrPredicate>) {
+            let src = Arc::new(VixCoreSource::new(Arc::clone(&schema).into(), None));
+            let cfg = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), src)
+                .with_file_group(FileGroup::default())
+                .build();
+            let scan = DataSourceExec::from_data_source(cfg);
+            let filter: Arc<dyn ExecutionPlan> =
+                Arc::new(FilterExec::try_new(pred, scan).unwrap());
+            let rewritten = inject_vix_scan_pruning_with_options(filter, false, false).unwrap();
+            let ds = rewritten.children()[0].downcast_ref::<DataSourceExec>().unwrap();
+            let fc = ds.data_source().downcast_ref::<FileScanConfig>().unwrap();
+            let fs_any: &dyn std::any::Any = fc.file_source.as_ref();
+            let vs = fs_any.downcast_ref::<VixCoreSource>().unwrap();
+            (vs.null_rejected_columns.clone(), vs.str_predicates.clone())
+        };
+        let body_col: Arc<dyn PhysicalExpr> = Arc::new(Column::new("body", 1));
+        let cast_body: Arc<dyn PhysicalExpr> =
+            Arc::new(CastExpr::new(Arc::clone(&body_col), DataType::Utf8, None));
+
+        let mk_udf = |udf: &datafusion::logical_expr::ScalarUDF,
+                      col_expr: Arc<dyn PhysicalExpr>,
+                      pat: &str|
+         -> Arc<dyn PhysicalExpr> {
+            Arc::new(ScalarFunctionExpr::new(
+                udf.name(),
+                Arc::new(udf.clone()),
+                vec![col_expr, Arc::new(Literal::new(ScalarValue::Utf8(Some(pat.to_string()))))],
+                Arc::new(Field::new("r", DataType::Boolean, true)),
+                Arc::new(ConfigOptions::default()),
+            ))
+        };
+
+        // 1. re_match(CAST(body AS Utf8), 'stream end.*took: [0-9]{4,} ms') -> extracted!
+        let pred_match = mk_udf(
+            &REGEX_MATCH_UDF,
+            Arc::clone(&cast_body),
+            "stream end.*took: [0-9]{4,} ms",
+        );
+        let ext1 = run_inject(pred_match);
+        assert_eq!(ext1.0, vec!["body".to_string()]);
+        assert_eq!(ext1.1.len(), 1);
+        assert_eq!(ext1.1[0].column, "body");
+        match &ext1.1[0].matcher {
+            vortex_index::VixV4StrMatch::Regex { pattern, negated, regex } => {
+                assert_eq!(pattern, "stream end.*took: [0-9]{4,} ms");
+                assert!(!negated);
+                assert!(regex.is_match("flight->search: stream end, is_super: false, took: 5432 ms"));
+                assert!(!regex.is_match("flight->search: stream end, is_super: false, took: 120 ms"));
+            }
+            other => panic!("expected Regex matcher, got {other:?}"),
+        }
+
+        // 2. re_not_match(body, 'foo\\:bar') -> Go escape cleaned & negated=true!
+        let pred_not = mk_udf(&REGEX_NOT_MATCH_UDF, Arc::clone(&body_col), r"foo\:bar");
+        let ext2 = run_inject(pred_not);
+        assert_eq!(ext2.1.len(), 1);
+        match &ext2.1[0].matcher {
+            vortex_index::VixV4StrMatch::Regex { negated, regex, .. } => {
+                assert!(*negated);
+                assert!(regex.is_match("xx foo:bar yy"));
+            }
+            other => panic!("expected Regex matcher, got {other:?}"),
+        }
+
+        // 3. Invalid regex fails open (0 str_predicates so DataFusion surfaces the syntax error).
+        let pred_bad = mk_udf(&REGEX_MATCH_UDF, Arc::clone(&cast_body), "[unclosed");
+        let ext3 = run_inject(pred_bad);
+        assert!(ext3.1.is_empty());
+
+        // 4. Lossy cast from Int64 -> Utf8 must NOT be unwrapped!
+        let cast_int: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
+            Arc::new(Column::new("status", 2)),
+            DataType::Utf8,
+            None,
+        ));
+        let pred_int = mk_udf(&REGEX_MATCH_UDF, cast_int, "50[0-9]");
+        let ext4 = run_inject(pred_int);
+        assert!(ext4.1.is_empty());
+        assert!(ext4.0.is_empty());
+    }
+}

@@ -787,12 +787,14 @@ impl FieldEntry {
 /// reader does not know is ignored.
 pub(crate) fn require_supported_data_format(properties: &BTreeMap<String, String>) -> Result<()> {
     match properties.get(PROP_VERSION).map(String::as_str) {
-        Some(VIX_FORMAT_VERSION) => Ok(()),
+        Some(VIX_FORMAT_VERSION) | Some(crate::v4::VIX_DATA_FORMAT_V4) => Ok(()),
         Some(other) => Err(VixError::UnsupportedFormat(format!(
-            "data object version {other:?}, reader supports {VIX_FORMAT_VERSION}"
+            "data object version {other:?}, reader supports {VIX_FORMAT_VERSION} or {}",
+            crate::v4::VIX_DATA_FORMAT_V4
         ))),
         None => Err(VixError::UnsupportedFormat(format!(
-            "data object has no version property, reader supports {VIX_FORMAT_VERSION}"
+            "data object has no version property, reader supports {VIX_FORMAT_VERSION} or {}",
+            crate::v4::VIX_DATA_FORMAT_V4
         ))),
     }
 }
@@ -897,6 +899,12 @@ pub(crate) struct VixContainer {
     /// The sidecar's binary metadata ([`crate::sidecar_meta`]; absent on
     /// sidecars written without it — readers parse the JSON properties).
     pub meta: Option<BlobHandle>,
+    /// `.vxi` Format Version 2 (`layout_gen = 3`) index blobs (all `None` on v1 sidecars).
+    pub dict_v3: Option<BlobHandle>,
+    pub dict_blocks_v2: Option<BlobHandle>,
+    pub terms_v2: Option<BlobHandle>,
+    pub terms_dir_v2: Option<BlobHandle>,
+    pub plist_v2: Option<BlobHandle>,
 }
 
 /// Sort the recognized blobs of a parsed puffin footer into a container,
@@ -918,6 +926,11 @@ fn container_from_meta(
     let mut plist = None;
     let mut stats = None;
     let mut sidecar_meta = None;
+    let mut dict_v3 = None;
+    let mut dict_blocks_v2 = None;
+    let mut terms_v2 = None;
+    let mut terms_dir_v2 = None;
+    let mut plist_v2 = None;
     for blob in &meta.blobs {
         let range = blob.get_offset(None);
         if range.start > range.end || range.end > total_len {
@@ -951,6 +964,23 @@ fn container_from_meta(
             (Some(crate::sidecar_meta::BLOB_TAG_META), crate::sidecar_meta::BLOB_TYPE_META) => {
                 &mut sidecar_meta
             }
+            (Some(crate::vxi_v2::BLOB_TAG_DICT_V3), crate::vxi_v2::BLOB_TYPE_DICT_V3) => {
+                &mut dict_v3
+            }
+            (
+                Some(crate::vxi_v2::BLOB_TAG_DICT_BLOCKS_V2),
+                crate::vxi_v2::BLOB_TYPE_DICT_BLOCKS_V2,
+            ) => &mut dict_blocks_v2,
+            (Some(crate::vxi_v2::BLOB_TAG_TERMS_V2), crate::vxi_v2::BLOB_TYPE_TERMS_V2) => {
+                &mut terms_v2
+            }
+            (
+                Some(crate::vxi_v2::BLOB_TAG_TERMS_DIR_V2),
+                crate::vxi_v2::BLOB_TYPE_TERMS_DIR_V2,
+            ) => &mut terms_dir_v2,
+            (Some(crate::vxi_v2::BLOB_TAG_PLIST_V2), crate::vxi_v2::BLOB_TYPE_PLIST_V2) => {
+                &mut plist_v2
+            }
             _ => continue,
         };
         *target = Some(slice(range));
@@ -974,6 +1004,11 @@ fn container_from_meta(
         plist,
         stats,
         meta: sidecar_meta,
+        dict_v3,
+        dict_blocks_v2,
+        terms_v2,
+        terms_dir_v2,
+        plist_v2,
     })
 }
 
@@ -1220,6 +1255,65 @@ pub(crate) fn parse_container_ranged_with_tail(
     let probe = TailProbe::plan(source, eager_tail_bytes)?;
     let tail = block_fetch(source.as_ref(), probe.range())?;
     probe.finish(tail)
+}
+
+/// Result of a single-RTT tail probe over a docs data object, allowing v4 files
+/// to reuse the already-fetched tail bytes (covering `meta_v4` + Puffin footer)
+/// without a second range fetch.
+pub(crate) enum ParsedRangedDocs {
+    V3(VixContainer),
+    V4 {
+        puffin: PuffinMeta,
+        total_len: u64,
+        tail_start: u64,
+        tail_bytes: Bytes,
+    },
+}
+
+pub(crate) fn parse_docs_ranged_with_tail(
+    source: &Arc<dyn VixRangeSource>,
+    eager_tail_bytes: u64,
+) -> Result<ParsedRangedDocs> {
+    let probe = TailProbe::plan(source, eager_tail_bytes)?;
+    let tail = block_fetch(source.as_ref(), probe.range())?;
+    let FooterTail {
+        source,
+        total,
+        tail_start,
+        tail,
+        pending,
+    } = probe.complete(tail)?;
+    let meta = parse_puffin_footer_from_bytes(&tail)
+        .map_err(|e| VixError::Malformed(format!("puffin footer: {e:#}")))?;
+    if meta.properties.get(PROP_VERSION).map(String::as_str)
+        == Some(crate::v4::VIX_DATA_FORMAT_V4)
+    {
+        drop(pending);
+        return Ok(ParsedRangedDocs::V4 {
+            puffin: meta,
+            total_len: total,
+            tail_start,
+            tail_bytes: tail,
+        });
+    }
+    let mut container = container_from_meta(meta, total, |range| {
+        if range.start >= tail_start {
+            let start = (range.start - tail_start) as usize;
+            let end = (range.end - tail_start) as usize;
+            BlobHandle::Mem(Bytes::copy_from_slice(&tail[start..end]))
+        } else if range.end > tail_start {
+            let source: Arc<dyn VixRangeSource> = Arc::new(TailRangeSource {
+                source: Arc::clone(source),
+                start: tail_start,
+                bytes: Bytes::copy_from_slice(&tail[..(range.end - tail_start) as usize]),
+            });
+            BlobHandle::Ranged(RangedBlob::new(source, range))
+        } else {
+            BlobHandle::Ranged(RangedBlob::new(Arc::clone(source), range))
+        }
+    })?;
+    container.pending_memory = Some(pending);
+    Ok(ParsedRangedDocs::V3(container))
 }
 
 /// Parse a DATA object and its INDEX sidecar with their two independent tail
@@ -3196,6 +3290,20 @@ pub(crate) fn scan_blob(
     Ok(batches)
 }
 
+/// Process-wide shared multi-thread decode runtime for large-file parallel Vortex scans.
+/// Replaces per-file `tokio::runtime::Builder::new_multi_thread().build()` creation/teardown.
+static SHARED_DECODE_RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> =
+    std::sync::LazyLock::new(|| {
+        let threads = std::thread::available_parallelism()
+            .map_or(4, usize::from)
+            .min(16);
+        crate::runtime_reclaim::configure_runtime(tokio::runtime::Builder::new_multi_thread())
+            .worker_threads(threads)
+            .thread_name("vix-decode-shared")
+            .build()
+            .expect("failed to build shared vix decode runtime")
+    });
+
 /// Streaming variant of [`scan_blob`]: callbacks remain ordered and serial.
 /// Operation-owned conversion may queue audited CPU leaves under count/byte
 /// admission; unsupported scans retain inline conversion. An optional Vortex
@@ -3220,23 +3328,12 @@ pub(crate) fn scan_blob_streaming(
     // file's chunks decode in parallel (we parallelize across files;
     // a single 4GB merged file used to decode on one core). Mirrors the
     // write path's pool. 0/1 keeps the single-thread shape.
-    let pool = if decode_threads > 1 {
-        Some(
-            crate::runtime_reclaim::configure_runtime(tokio::runtime::Builder::new_multi_thread())
-                .worker_threads(decode_threads)
-                .thread_name("vix-decode")
-                .build()
-                .map_err(|e| VixError::Malformed(format!("decode thread pool: {e}")))?,
-        )
-    } else {
-        None
-    };
+    let pool = (decode_threads > 1).then(|| &*SHARED_DECODE_RUNTIME);
     let runtime = SingleThreadRuntime::default();
     // the TokioRuntime wrapper must OUTLIVE the session (its handle is
     // used for every decode task); binding it in a match arm drops it
     // early and every use panics "Handle after its runtime was dropped"
     let pool_runtime = pool
-        .as_ref()
         .map(|pool| TokioRuntime::new(pool.handle().clone()));
     let session = match &pool_runtime {
         Some(rt) => VortexSession::default().with_handle(rt.handle()),
@@ -3248,14 +3345,23 @@ pub(crate) fn scan_blob_streaming(
     let vxf = open_blob(&runtime, &session, blob)?;
     let conversion_operation = crate::source::current_read_operation().filter(|operation| {
         decode_threads <= 1
-            && matches!(&selection, RowSelection::All | RowSelection::Range(_))
+            && matches!(
+                &selection,
+                RowSelection::All | RowSelection::Range(_) | RowSelection::VortexRange(..)
+            )
             && operation.supports_conversion()
             && operation.scan_options().conversion.is_some()
     });
     // The rows an index selected: their chunks decode several at once when
     // the operation brings an admission for it, serially otherwise.
     let selection_decode = crate::source::current_read_operation()
-        .filter(|_| decode_threads <= 1 && matches!(&selection, RowSelection::Vortex(_)))
+        .filter(|_| {
+            decode_threads <= 1
+                && matches!(
+                    &selection,
+                    RowSelection::Vortex(_) | RowSelection::VortexRange(..)
+                )
+        })
         .and_then(|operation| {
             let budget = operation.scan_options().selection_decode?;
             Some((operation, budget))
@@ -3311,6 +3417,63 @@ pub(crate) fn scan_blob_streaming(
             Arc::new(move |array| vortex_to_record_batch(&session, array, &data_type))
         };
         crate::conversion::decode_chunks_ordered(chunks, operation, budget, decode, on_batch)?;
+    } else if let Some(pool) = pool {
+        // Pipeline `vortex_to_record_batch` (which performs Zstd/FSST decompression
+        // and Arrow canonicalization) across `decode_threads` bounded worker tasks
+        // while emitting batches in strict chunk order.
+        let op_ctx = crate::source::current_read_operation();
+        let mem_ctx = crate::source::current_reader_memory_if_present();
+        let mut in_flight: std::collections::VecDeque<
+            tokio::task::JoinHandle<Result<RecordBatch>>,
+        > = std::collections::VecDeque::with_capacity(decode_threads);
+        let pipeline_result: Result<()> = (|| {
+            loop {
+                while in_flight.len() < decode_threads {
+                    crate::check_read_cancelled()?;
+                    match chunks.next() {
+                        Some(Ok(array)) => {
+                            let session = session.clone();
+                            let data_type = data_type.clone();
+                            let op = op_ctx.clone();
+                            let mem = mem_ctx.clone();
+                            in_flight.push_back(pool.spawn_blocking(move || {
+                                let _mem_scope = mem.map(crate::source::enter_reader_memory);
+                                match op {
+                                    Some(op) => crate::source::with_read_operation(op, || {
+                                        vortex_to_record_batch(&session, array, &data_type)
+                                    }),
+                                    None => vortex_to_record_batch(&session, array, &data_type),
+                                }
+                            }));
+                        }
+                        Some(Err(e)) => return Err(e.into()),
+                        None => break,
+                    }
+                }
+                let Some(handle) = in_flight.pop_front() else {
+                    break;
+                };
+                let batch = pool.block_on(handle).map_err(|e| {
+                    VixError::Malformed(format!("vix decode worker failed: {e}"))
+                })??;
+                crate::check_read_cancelled()?;
+                on_batch(batch)?;
+            }
+            Ok(())
+        })();
+        if pipeline_result.is_err() {
+            // Abort queued workers and wait for already-started ones to observe
+            // cancellation and exit before returning to the caller.
+            for handle in &in_flight {
+                handle.abort();
+            }
+            for handle in in_flight {
+                let _ = pool.block_on(handle);
+            }
+        }
+        drop(chunks);
+        drop(pool_runtime);
+        pipeline_result?;
     } else {
         loop {
             crate::check_read_cancelled()?;
@@ -3319,9 +3482,6 @@ pub(crate) fn scan_blob_streaming(
             crate::check_read_cancelled()?;
             on_batch(vortex_to_record_batch(&session, array, &data_type)?)?;
         }
-    }
-    if let Some(pool) = pool {
-        pool.shutdown_background();
     }
     Ok(())
 }

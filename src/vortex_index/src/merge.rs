@@ -78,34 +78,42 @@ pub enum DocIdMap {
     Table(Vec<u32>),
 }
 
-/// The whole `terms` table of one input, decoded once up front: postings
-/// stay in their encoded (delta + bitpacked) form as binary-array slices.
-struct TermTable {
-    doc_counts: Vec<u32>,
-    postings: Vec<LargeBinaryArray>,
-    /// First global ordinal of each `postings` batch.
-    batch_starts: Vec<u64>,
-    /// Dictionary blocks loaded once per input. Range workers clone the
-    /// `Bytes` handle instead of re-reading the whole ranged blob per range.
-    dict_blocks: bytes::Bytes,
+/// The whole `terms` table of one input, decoded once up front — supports BOTH
+/// `.vxi` v1 (`layout_gen = 1/2`) and `.vxi` v2 (`layout_gen = 3`) inputs so
+/// mixed v1+v2 compaction groups merge seamlessly without `_source` rebuilds.
+enum TermTable {
+    V1 {
+        doc_counts: Vec<u32>,
+        postings: Vec<LargeBinaryArray>,
+        /// First global ordinal of each `postings` batch.
+        batch_starts: Vec<u64>,
+        /// Dictionary blocks loaded once per input.
+        dict_blocks: bytes::Bytes,
+    },
+    V2(crate::vxi_v2::VxiV2MergeTable),
 }
 
 impl TermTable {
     fn load(reader: &VixReader) -> Result<Self> {
+        if let Some(v2) = reader.vxi_v2() {
+            return Ok(Self::V2(v2.load_all_for_merge()?));
+        }
         let term_count = reader.term_count();
         let dict_blocks = if term_count == 0 {
             bytes::Bytes::new()
         } else {
             reader.dict_blocks_all_for_merge()?
         };
-        let mut table = TermTable {
-            doc_counts: Vec::with_capacity(term_count as usize),
-            postings: Vec::new(),
-            batch_starts: Vec::new(),
-            dict_blocks,
-        };
+        let mut doc_counts_vec = Vec::with_capacity(term_count as usize);
+        let mut postings_vec = Vec::new();
+        let mut batch_starts = Vec::new();
         if term_count == 0 {
-            return Ok(table);
+            return Ok(Self::V1 {
+                doc_counts: doc_counts_vec,
+                postings: postings_vec,
+                batch_starts,
+                dict_blocks,
+            });
         }
         let blob = reader
             .terms_blob_handle()
@@ -119,32 +127,53 @@ impl TermTable {
                         "doc_count {doc_count} exceeds row_count {row_count}"
                     )));
                 }
-                table.doc_counts.push(doc_count as u32);
+                doc_counts_vec.push(doc_count as u32);
             }
-            table
-                .batch_starts
-                .push(table.doc_counts.len() as u64 - doc_counts.len() as u64);
-            table.postings.push(column_binary(&batch, "postings")?);
+            batch_starts.push(doc_counts_vec.len() as u64 - doc_counts.len() as u64);
+            postings_vec.push(column_binary(&batch, "postings")?);
         }
-        if table.doc_counts.len() as u64 != term_count {
+        if doc_counts_vec.len() as u64 != term_count {
             return Err(VixError::Malformed(format!(
                 "terms table has {} rows, expected {term_count}",
-                table.doc_counts.len()
+                doc_counts_vec.len()
             )));
         }
-        Ok(table)
+        Ok(Self::V1 {
+            doc_counts: doc_counts_vec,
+            postings: postings_vec,
+            batch_starts,
+            dict_blocks,
+        })
+    }
+
+    fn dict_blocks_bytes(&self) -> bytes::Bytes {
+        match self {
+            Self::V1 { dict_blocks, .. } => dict_blocks.clone(),
+            Self::V2(t) => t.dict_blocks_bytes.clone(),
+        }
     }
 
     fn doc_count(&self, ordinal: u64) -> u32 {
-        self.doc_counts[ordinal as usize]
+        match self {
+            Self::V1 { doc_counts, .. } => doc_counts[ordinal as usize],
+            Self::V2(t) => t.doc_count(ordinal),
+        }
     }
 
-    fn postings_blob(&self, ordinal: u64) -> &[u8] {
-        let batch = self
-            .batch_starts
-            .partition_point(|&start| start <= ordinal)
-            .saturating_sub(1);
-        self.postings[batch].value((ordinal - self.batch_starts[batch]) as usize)
+    fn v1_postings_blob(&self, ordinal: u64) -> Option<&[u8]> {
+        match self {
+            Self::V1 {
+                postings,
+                batch_starts,
+                ..
+            } => {
+                let batch = batch_starts
+                    .partition_point(|&start| start <= ordinal)
+                    .saturating_sub(1);
+                Some(postings[batch].value((ordinal - batch_starts[batch]) as usize))
+            }
+            Self::V2(_) => None,
+        }
     }
 }
 
@@ -167,6 +196,11 @@ struct RemappedTermStream<'r> {
     block_started: bool,
     raw_key: Vec<u8>,
     block_ordinal_pos: u64,
+    /// Decompressed keys of the active `dict_blocks_v2` block when `reader.vxi_v2().is_some()`.
+    v2_keys: Vec<Vec<u8>>,
+    v2_key_pos: usize,
+    v2_dec: Option<zstd::bulk::Decompressor<'static>>,
+    v2_scratch: Vec<u8>,
     /// Range bounds TRANSLATED into this input's key space.
     lower: Option<Vec<u8>>,
     upper: Option<Vec<u8>>,
@@ -208,11 +242,24 @@ impl<'r> RemappedTermStream<'r> {
             // a zero-term input has no dictionary blobs at all: an
             // exhausted stream, not an error
             usize::MAX
+        } else if let Some(v2) = reader.vxi_v2() {
+            match &lower {
+                Some(lower) => v2.dict_index().find_block(lower)?.unwrap_or(0),
+                None => 0,
+            }
         } else {
             match &lower {
                 Some(lower) => reader.dict_index()?.predecessor_block(lower)?.unwrap_or(0),
                 None => 0,
             }
+        };
+        let v2_dec = if reader.vxi_v2().is_some() {
+            Some(
+                zstd::bulk::Decompressor::new()
+                    .map_err(|e| VixError::Malformed(format!("merge dict_v2 zstd: {e}")))?,
+            )
+        } else {
+            None
         };
         Ok(Self {
             reader,
@@ -222,6 +269,10 @@ impl<'r> RemappedTermStream<'r> {
             block_started: false,
             raw_key: Vec::new(),
             block_ordinal_pos: 0,
+            v2_keys: Vec::new(),
+            v2_key_pos: 0,
+            v2_dec,
+            v2_scratch: Vec::new(),
             lower,
             upper,
             field_map,
@@ -237,6 +288,39 @@ impl<'r> RemappedTermStream<'r> {
     /// Decode the next raw key of the current block into `self.raw_key`.
     /// `Ok(false)` = block exhausted.
     fn next_raw_key(&mut self) -> Result<bool> {
+        if let Some(v2) = self.reader.vxi_v2() {
+            if !self.block_started {
+                self.block_started = true;
+                self.v2_keys.clear();
+                self.v2_key_pos = 0;
+                self.block_ordinal_pos = 0;
+                let m = &v2.dict_index().blocks[self.block_id];
+                let s = m.blocks_offset as usize;
+                let e = s + m.comp_len as usize;
+                let comp = self
+                    .blocks
+                    .get(s..e)
+                    .ok_or_else(|| VixError::Malformed("merge dict_v2 block OOB".into()))?;
+                let dec = self.v2_dec.as_mut().expect("v2_dec initialized for v2 reader");
+                let raw = crate::vxi_v2::dict_v2::decompress_dict_block(
+                    comp,
+                    m,
+                    dec,
+                    &mut self.v2_scratch,
+                )?;
+                crate::vxi_v2::dict_v2::scan_dict_block(raw, |_, key| {
+                    self.v2_keys.push(key.to_vec());
+                })?;
+            }
+            if self.v2_key_pos >= self.v2_keys.len() {
+                return Ok(false);
+            }
+            self.raw_key.clear();
+            self.raw_key.extend_from_slice(&self.v2_keys[self.v2_key_pos]);
+            self.block_ordinal_pos = self.v2_key_pos as u64;
+            self.v2_key_pos += 1;
+            return Ok(true);
+        }
         let index = self.reader.dict_index()?;
         let range = index.block_range(self.block_id, self.blocks.len() as u64);
         let block = &self.blocks[range.start as usize..range.end as usize];
@@ -289,8 +373,20 @@ impl<'r> RemappedTermStream<'r> {
             if self.reader.term_count() == 0 {
                 return Ok(false);
             }
-            let dict_index = self.reader.dict_index()?;
-            if self.block_id >= dict_index.block_count() {
+            let (block_count, first_ordinal) = if let Some(v2) = self.reader.vxi_v2() {
+                let idx = v2.dict_index();
+                if self.block_id >= idx.blocks.len() {
+                    return Ok(false);
+                }
+                (idx.blocks.len(), u64::from(idx.blocks[self.block_id].first_ordinal))
+            } else {
+                let dict_index = self.reader.dict_index()?;
+                if self.block_id >= dict_index.block_count() {
+                    return Ok(false);
+                }
+                (dict_index.block_count(), dict_index.meta(self.block_id).1)
+            };
+            if self.block_id >= block_count {
                 return Ok(false);
             }
             if !self.next_raw_key()? {
@@ -315,7 +411,6 @@ impl<'r> RemappedTermStream<'r> {
             {
                 return Ok(false);
             }
-            let first_ordinal = dict_index.meta(self.block_id).1;
             let local = self.block_ordinal_pos;
             let key: &[u8] = &self.raw_key;
             let Some((token, field_id)) = split_key(key) else {
@@ -407,6 +502,7 @@ pub(crate) fn merge_indexes<MapState, SetState>(
     threads: usize,
     kway_threads: usize,
     term_spill_dir: Option<&Path>,
+    write_vxi_v2: bool,
 ) -> Result<MergedIndexResult>
 where
     MapState: BuildHasher + Sync,
@@ -474,7 +570,9 @@ where
         tables.len(),
         started.elapsed()
     );
-    if let Some(spool_dir) = term_spill_dir {
+    if let Some(spool_dir) = term_spill_dir
+        && !write_vxi_v2
+    {
         let started = std::time::Instant::now();
         let terms_schema: SchemaRef = Arc::new(Schema::new(vec![
             Field::new("doc_count", DataType::UInt32, false),
@@ -496,7 +594,11 @@ where
             None,
             None,
             Some((spool_dir, &mut spooler)),
+            false,
         )?;
+        let MergeSink::V1(sink) = sink else {
+            unreachable!("write_vxi_v2 == false")
+        };
         let parts = sink.into_spooled_parts()?;
         for batch in parts.tail_batches {
             spooler.push(batch)?;
@@ -513,7 +615,7 @@ where
                 index.push_block(first_key, *offset, *first_ordinal)?;
             }
             let (dict, dict_field_pages) = index.finish_with_pages();
-            Some(crate::writer::IndexBlobParts {
+            Some(crate::writer::IndexBlobParts::V1 {
                 dict,
                 dict_field_pages,
                 dict_blocks: parts.dict_blocks,
@@ -554,7 +656,11 @@ where
         }
         ranges.push((lower, None));
     }
-    type RangeOutput = (crate::writer::TermSinkParts, BTreeSet<String>);
+    enum RangeSinkParts {
+        V1(crate::writer::TermSinkParts),
+        V2(crate::vxi_v2::VxiV2SinkParts),
+    }
+    type RangeOutput = (RangeSinkParts, BTreeSet<String>);
     let outputs: Vec<RangeOutput> = if ranges.len() > 1 {
         use std::sync::{
             Mutex,
@@ -587,8 +693,15 @@ where
                             lower,
                             upper,
                             None,
+                            write_vxi_v2,
                         )
-                        .and_then(|(sink, dropped)| Ok((sink.into_parts()?, dropped)));
+                        .and_then(|(sink, dropped)| {
+                            let p = match sink {
+                                MergeSink::V1(s) => RangeSinkParts::V1(s.into_parts()?),
+                                MergeSink::V2(s) => RangeSinkParts::V2(s.into_parts()?),
+                            };
+                            Ok((p, dropped))
+                        });
                         let failed = result.is_err();
                         *slots[index].lock().expect("range slot poisoned") = Some(result);
                         if failed {
@@ -631,19 +744,40 @@ where
             None,
             None,
             None,
+            write_vxi_v2,
         )?;
-        vec![(sink.into_parts()?, dropped)]
+        let p = match sink {
+            MergeSink::V1(s) => RangeSinkParts::V1(s.into_parts()?),
+            MergeSink::V2(s) => RangeSinkParts::V2(s.into_parts()?),
+        };
+        vec![(p, dropped)]
     };
     let merged_at = started.elapsed();
 
-    let mut parts = Vec::with_capacity(outputs.len());
     let mut dropped = BTreeSet::new();
-    for (part, part_dropped) in outputs {
-        parts.push(part);
-        dropped.extend(part_dropped);
-    }
-    let (blobs, term_count, bloom) = crate::writer::write_index_blobs(parts, threads)?;
-    let blobs = blobs.map(crate::writer::IndexBlobParts::from);
+    let (blobs, term_count, bloom) = if write_vxi_v2 {
+        let mut v2_parts = Vec::with_capacity(outputs.len());
+        for (part, part_dropped) in outputs {
+            dropped.extend(part_dropped);
+            let RangeSinkParts::V2(p) = part else {
+                unreachable!("write_vxi_v2 == true")
+            };
+            v2_parts.push(p);
+        }
+        let (v2_set, term_count, bloom) = crate::vxi_v2::stitch_vxi_v2_sink_parts(v2_parts)?;
+        (v2_set.map(crate::writer::IndexBlobParts::V2), term_count, bloom)
+    } else {
+        let mut v1_parts = Vec::with_capacity(outputs.len());
+        for (part, part_dropped) in outputs {
+            dropped.extend(part_dropped);
+            let RangeSinkParts::V1(p) = part else {
+                unreachable!("write_vxi_v2 == false")
+            };
+            v1_parts.push(p);
+        }
+        let (blobs, term_count, bloom) = crate::writer::write_index_blobs(v1_parts, threads)?;
+        (blobs.map(crate::writer::IndexBlobParts::from), term_count, bloom)
+    };
     log::debug!(
         "vix merge: k-way term merge ({} ranges, {} workers) {merged_at:?}, dict/terms encode \
          {:?} ({term_count} terms)",
@@ -714,9 +848,8 @@ pub(crate) fn partition_bounds<S: BuildHasher>(
             continue;
         }
         let entries = reader.field_entries();
-        let index = reader.dict_index()?;
         let mut walk_error: Option<VixError> = None;
-        index.walk_first_keys(|block, key| {
+        let mut push_candidate = |key: &[u8], weight: u64| -> bool {
             let Some((token, fid)) = split_key(key) else {
                 walk_error = Some(VixError::Malformed(format!(
                     "dict-block first key too short to carry a field-id prefix: {key:?}"
@@ -730,17 +863,26 @@ pub(crate) fn partition_bounds<S: BuildHasher>(
                     .get(fid as usize)
                     .and_then(|entry| out_field_ids.get(&entry.name));
                 let Some(&out_id) = out_id else {
-                    // no output id: the block starts on a dropped field's
-                    // key, which never reaches the output — not a candidate
                     return true;
                 };
                 let mut k = Vec::new();
                 write_composite(&mut k, token, out_id);
                 k
             };
-            candidates.push((remapped, index.block_key_count(block, term_count)));
+            candidates.push((remapped, weight));
             true
-        })?;
+        };
+        if let Some(v2) = reader.vxi_v2() {
+            let idx = v2.dict_index();
+            idx.walk_first_keys(|block, key| {
+                push_candidate(key, idx.block_key_count(block, term_count))
+            })?;
+        } else {
+            let index = reader.dict_index()?;
+            index.walk_first_keys(|block, key| {
+                push_candidate(key, index.block_key_count(block, term_count))
+            })?;
+        }
         if let Some(e) = walk_error {
             return Err(e);
         }
@@ -835,6 +977,11 @@ pub(crate) fn translate_bound(bound: &[u8], field_map: &[Option<u16>]) -> Result
 /// the sink's plist region as [`postings::encode_record`] bytes. Also
 /// returns the names of the fields whose value terms were dropped for lack
 /// of an output field id.
+enum MergeSink {
+    V1(crate::writer::TermSink),
+    V2(crate::vxi_v2::VxiV2TermSink),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn merge_term_range<MapState: BuildHasher, SetState: BuildHasher>(
     inputs: &[&VixReader],
@@ -851,7 +998,8 @@ fn merge_term_range<MapState: BuildHasher, SetState: BuildHasher>(
     lower: Option<&[u8]>,
     upper: Option<&[u8]>,
     mut spool: Option<(&Path, &mut TermsBlobSpooler)>,
-) -> Result<(crate::writer::TermSink, BTreeSet<String>)> {
+    write_vxi_v2: bool,
+) -> Result<(MergeSink, BTreeSet<String>)> {
     let bloom_pairs: Vec<(u16, String)> = bloom_field_names
         .iter()
         .filter_map(|n| out_field_ids.get(n).map(|id| (*id, n.clone())))
@@ -902,19 +1050,24 @@ fn merge_term_range<MapState: BuildHasher, SetState: BuildHasher>(
     if !composite_tracking.is_empty() {
         bloom_acc.enable_composite(composite_tracking);
     }
-    let mut sink = crate::writer::TermSink::new(postings_chunk_bytes)
-        .with_bloom(bloom_acc)
-        .with_plist_min_docs(plist_min_docs);
-    if let Some((spool_dir, _)) = spool.as_ref() {
-        sink = sink.with_spool(spool_dir)?;
-    }
+    let mut sink = if write_vxi_v2 {
+        MergeSink::V2(crate::vxi_v2::VxiV2TermSink::new(total_rows)?.with_bloom(bloom_acc))
+    } else {
+        let mut s = crate::writer::TermSink::new(postings_chunk_bytes)
+            .with_bloom(bloom_acc)
+            .with_plist_min_docs(plist_min_docs);
+        if let Some((spool_dir, _)) = spool.as_ref() {
+            s = s.with_spool(spool_dir)?;
+        }
+        MergeSink::V1(s)
+    };
     let mut streams: Vec<RemappedTermStream<'_>> = inputs
         .iter()
         .zip(tables)
         .map(|(reader, table)| {
             RemappedTermStream::new(
                 reader,
-                table.dict_blocks.clone(),
+                table.dict_blocks_bytes(),
                 out_field_ids,
                 lower,
                 upper,
@@ -966,7 +1119,10 @@ fn merge_term_range<MapState: BuildHasher, SetState: BuildHasher>(
             && fid != crate::query::KEY_FIELD_ID
             && bloom_only_fids.contains(&fid)
         {
-            sink.observe_bloom_only_key(&key);
+            match &mut sink {
+                MergeSink::V1(s) => s.observe_bloom_only_key(&key),
+                MergeSink::V2(s) => s.observe_bloom_only_key(&key),
+            }
             for &index in &contributors {
                 alive[index] = streams[index].advance()?;
             }
@@ -986,33 +1142,48 @@ fn merge_term_range<MapState: BuildHasher, SetState: BuildHasher>(
 
         blob.clear();
         if doc_count == total_rows && total_rows > 0 {
-            // dense in the merged file: elide (re-checked against the merged
-            // row count, independent of the inputs' density) — takes
-            // precedence over the plist threshold, a dense term is never a
-            // pointer cell
-            sink.push(&key, doc_count as u32, &blob)?;
+            match &mut sink {
+                MergeSink::V1(s) => s.push(&key, doc_count as u32, &blob)?,
+                MergeSink::V2(s) => s.push_dense_all(&key)?,
+            }
         } else {
-            let as_record = sink.plist_eligible(doc_count);
-            merge_postings(
-                &streams,
-                tables,
-                inputs,
-                doc_maps,
-                &contributors,
-                doc_count,
-                as_record,
-                &mut ids,
-                &mut blob,
-                &mut encode_scratch,
-            )?;
-            if as_record {
-                sink.push_plist(&key, doc_count as u32, &blob)?;
-            } else {
-                sink.push(&key, doc_count as u32, &blob)?;
+            match &mut sink {
+                MergeSink::V1(s) => {
+                    let as_record = s.plist_eligible(doc_count);
+                    merge_postings(
+                        &streams,
+                        tables,
+                        inputs,
+                        doc_maps,
+                        &contributors,
+                        doc_count,
+                        as_record,
+                        &mut ids,
+                        &mut blob,
+                        &mut encode_scratch,
+                    )?;
+                    if as_record {
+                        s.push_plist(&key, doc_count as u32, &blob)?;
+                    } else {
+                        s.push(&key, doc_count as u32, &blob)?;
+                    }
+                }
+                MergeSink::V2(s) => {
+                    merge_postings_ids(
+                        &streams,
+                        tables,
+                        inputs,
+                        doc_maps,
+                        &contributors,
+                        doc_count,
+                        &mut ids,
+                    )?;
+                    s.push_ids(&key, &ids, total_rows)?;
+                }
             }
         }
-        if let Some((_, spooler)) = spool.as_mut() {
-            for batch in sink.take_closed_batches() {
+        if let (Some((_, spooler)), MergeSink::V1(s)) = (spool.as_mut(), &mut sink) {
+            for batch in s.take_closed_batches() {
                 spooler.push(batch)?;
             }
         }
@@ -1053,9 +1224,9 @@ fn merge_postings(
     // decode/re-encode path.
     if let [index] = contributors
         && let DocIdMap::Offset(offset) = doc_maps[*index]
+        && let Some(encoded) = tables[*index].v1_postings_blob(streams[*index].cur_ordinal)
     {
         let input_doc_count = tables[*index].doc_count(streams[*index].cur_ordinal);
-        let encoded = tables[*index].postings_blob(streams[*index].cur_ordinal);
         if !encoded.is_empty() {
             let input_rows = inputs[*index].row_count();
             let input_pointer =
@@ -1086,13 +1257,39 @@ fn merge_postings(
         }
     }
 
+    merge_postings_ids(
+        streams,
+        tables,
+        inputs,
+        doc_maps,
+        contributors,
+        doc_count,
+        ids,
+    )?;
+    if as_record {
+        postings::encode_record_into(ids, blob, encode_scratch)?;
+    } else {
+        postings::encode_into(ids, blob)?;
+    }
+    Ok(())
+}
+
+/// Decode & remap all contributors' postings (v1 or v2 inputs, Offset or Table maps) into
+/// strictly ascending, duplicate-free `ids`.
+fn merge_postings_ids(
+    streams: &[RemappedTermStream<'_>],
+    tables: &[TermTable],
+    inputs: &[&VixReader],
+    doc_maps: &[DocIdMap],
+    contributors: &[usize],
+    doc_count: u64,
+    ids: &mut Vec<u32>,
+) -> Result<()> {
     let all_offsets = contributors
         .iter()
         .all(|&index| matches!(doc_maps[index], DocIdMap::Offset(_)));
     let mut order: Vec<usize> = contributors.to_vec();
     if all_offsets {
-        // disjoint contiguous runs: appending in offset order keeps the
-        // merged list ascending with no sort
         order.sort_unstable_by_key(|&index| match doc_maps[index] {
             DocIdMap::Offset(offset) => offset,
             DocIdMap::Table(_) => unreachable!("all_offsets checked above"),
@@ -1101,60 +1298,87 @@ fn merge_postings(
 
     ids.clear();
     ids.reserve(doc_count as usize);
+    let mut v2_tmp: Vec<u32> = Vec::new();
     for &index in &order {
         let input_rows = inputs[index].row_count();
-        let input_doc_count = tables[index].doc_count(streams[index].cur_ordinal);
-        let encoded = tables[index].postings_blob(streams[index].cur_ordinal);
-        // out-of-row postings in the INPUT: resolve the pointer cell through
-        // the input's plist blob and decode the record's blob region
-        let record;
-        let encoded = if inputs[index].plist_pointer_cell(u64::from(input_doc_count), encoded) {
-            record = inputs[index].plist_record_bytes(encoded)?;
-            postings::record_blob(&record)?
-        } else {
-            encoded
-        };
-        match (&doc_maps[index], encoded.is_empty() && input_doc_count > 0) {
-            (DocIdMap::Offset(offset), true) => {
-                // dense in the input: ids are 0..row_count
-                check_input_dense(input_doc_count, input_rows)?;
-                ids.extend(*offset..*offset + input_rows as u32);
-            }
-            (DocIdMap::Table(table), true) => {
-                check_input_dense(input_doc_count, input_rows)?;
-                ids.extend_from_slice(table);
-            }
-            (DocIdMap::Offset(offset), false) => {
-                postings::decode_each(encoded, input_doc_count as usize, |doc| {
-                    if u64::from(doc) >= input_rows {
-                        return Err(doc_out_of_range(doc, input_rows));
+        let ord = streams[index].cur_ordinal;
+        let input_doc_count = tables[index].doc_count(ord);
+        match &tables[index] {
+            TermTable::V1 { .. } => {
+                let encoded = tables[index]
+                    .v1_postings_blob(ord)
+                    .expect("TermTable::V1 has postings blob");
+                let record;
+                let encoded =
+                    if inputs[index].plist_pointer_cell(u64::from(input_doc_count), encoded) {
+                        record = inputs[index].plist_record_bytes(encoded)?;
+                        postings::record_blob(&record)?
+                    } else {
+                        encoded
+                    };
+                match (&doc_maps[index], encoded.is_empty() && input_doc_count > 0) {
+                    (DocIdMap::Offset(offset), true) => {
+                        check_input_dense(input_doc_count, input_rows)?;
+                        ids.extend(*offset..*offset + input_rows as u32);
                     }
-                    ids.push(doc + *offset);
-                    Ok(())
-                })?;
-            }
-            (DocIdMap::Table(table), false) => {
-                postings::decode_each(encoded, input_doc_count as usize, |doc| {
-                    if u64::from(doc) >= input_rows {
-                        return Err(doc_out_of_range(doc, input_rows));
+                    (DocIdMap::Table(table), true) => {
+                        check_input_dense(input_doc_count, input_rows)?;
+                        ids.extend_from_slice(table);
                     }
-                    ids.push(table[doc as usize]);
-                    Ok(())
-                })?;
+                    (DocIdMap::Offset(offset), false) => {
+                        postings::decode_each(encoded, input_doc_count as usize, |doc| {
+                            if u64::from(doc) >= input_rows {
+                                return Err(doc_out_of_range(doc, input_rows));
+                            }
+                            ids.push(doc + *offset);
+                            Ok(())
+                        })?;
+                    }
+                    (DocIdMap::Table(table), false) => {
+                        postings::decode_each(encoded, input_doc_count as usize, |doc| {
+                            if u64::from(doc) >= input_rows {
+                                return Err(doc_out_of_range(doc, input_rows));
+                            }
+                            ids.push(table[doc as usize]);
+                            Ok(())
+                        })?;
+                    }
+                }
+            }
+            TermTable::V2(v2_table) => {
+                v2_tmp.clear();
+                let is_dense = v2_table.decode_ordinal_raw(ord, &mut v2_tmp)?;
+                match (&doc_maps[index], is_dense) {
+                    (DocIdMap::Offset(offset), true) => {
+                        check_input_dense(input_doc_count, input_rows)?;
+                        ids.extend(*offset..*offset + input_rows as u32);
+                    }
+                    (DocIdMap::Table(table), true) => {
+                        check_input_dense(input_doc_count, input_rows)?;
+                        ids.extend_from_slice(table);
+                    }
+                    (DocIdMap::Offset(offset), false) => {
+                        for &doc in &v2_tmp {
+                            if u64::from(doc) >= input_rows {
+                                return Err(doc_out_of_range(doc, input_rows));
+                            }
+                            ids.push(doc + *offset);
+                        }
+                    }
+                    (DocIdMap::Table(table), false) => {
+                        for &doc in &v2_tmp {
+                            if u64::from(doc) >= input_rows {
+                                return Err(doc_out_of_range(doc, input_rows));
+                            }
+                            ids.push(table[doc as usize]);
+                        }
+                    }
+                }
             }
         }
     }
     if !all_offsets {
-        // a permutation from a time-ordered interleave is not monotonic per
-        // input in general. Production DocIdMap tables are monotonic for
-        // non-interleaved inputs, however, so retain the already-sorted fast
-        // path and sort only when the completed list proves it is needed.
         ensure_sorted_unique(ids)?;
-    }
-    if as_record {
-        postings::encode_record_into(ids, blob, encode_scratch)?;
-    } else {
-        postings::encode_into(ids, blob)?;
     }
     Ok(())
 }

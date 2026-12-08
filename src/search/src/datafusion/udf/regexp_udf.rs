@@ -76,6 +76,13 @@ pub(super) fn cached_regex(pattern: &str) -> std::result::Result<Arc<regex::Rege
     REGEX_CACHE.lock().get_or_compile(pattern)
 }
 
+/// Compile a `re_match` / `re_not_match` pattern using the exact same Go-escape cleanup and
+/// shared LRU regex cache as `regex_match_expr_impl`. Returns `None` on invalid syntax so
+/// pre-filters fail open and let DataFusion surface the user-facing error.
+pub(crate) fn compile_re_match_pattern(pattern: &str) -> Option<Arc<regex::Regex>> {
+    let cleaned = clean_non_meta_escapes(pattern);
+    cached_regex(&cleaned).ok()
+}
 pub(super) enum StringArrayRef<'a> {
     Utf8(&'a StringArray),
     LargeUtf8(&'a LargeStringArray),

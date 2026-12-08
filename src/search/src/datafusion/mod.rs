@@ -32,6 +32,7 @@ pub mod storage;
 pub mod table_provider;
 pub mod udaf;
 pub mod udf;
+pub mod v4_partial_agg;
 pub mod vix_format;
 pub mod vortex_support;
 

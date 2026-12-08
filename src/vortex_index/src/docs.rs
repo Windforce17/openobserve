@@ -31,7 +31,7 @@
 
 use std::sync::Arc;
 
-use arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
+use arrow::{array::Array, datatypes::SchemaRef, record_batch::RecordBatch};
 use bytes::Bytes;
 use vortex::{
     buffer::Buffer,
@@ -99,7 +99,7 @@ use crate::{
     container::{
         BlobHandle, PROP_COLUMNS, PROP_ROW_COUNT, PROP_ROW_GROUP_SIZE, PROP_ROW_ORDER,
         PROP_ZONE_MAP, RowOrder, RowSelection, VixContainer, blob_arrow_schema_owned,
-        parse_container, parse_container_ranged, require_supported_data_format,
+        parse_container, require_supported_data_format,
         scan_blob_encoded_chunks, scan_blob_streaming,
     },
     docs_eq_ahead::{EQ_AHEAD_MAX_BYTES, EqReadAhead},
@@ -796,7 +796,9 @@ pub struct VixDocs {
     row_count: u64,
     row_group_size: usize,
     docs_blob: BlobHandle,
-    schema: SchemaRef,
+    /// Lazily populated for v4 files so opening 1,500+ wide 25k-column `logs/default` files
+    /// does not materialize or pin 2.5 MB Arrow `Schema` objects in `V4_DOCS_CACHE`.
+    schema: std::sync::OnceLock<SchemaRef>,
     /// Physical row order (`row_order` property, #51c-c). Missing ==
     /// [`RowOrder::TsDesc`] (every historical file is sorted).
     row_order: RowOrder,
@@ -810,7 +812,9 @@ pub struct VixDocs {
     /// Per-column present-row counts from the `columns` property (`None`
     /// count = unknown, an M1 plain-name entry). Empty when the property is
     /// absent/unreadable (defensive; every v3 writer stamps it).
-    column_presence: Vec<(String, Option<u64>)>,
+    /// Lazily materialized on v4 only if a caller explicitly requests the full slice;
+    /// hot scan/pruning paths use O(log N) [`Self::column_non_null_count`].
+    column_presence: std::sync::OnceLock<Vec<(String, Option<u64>)>>,
     /// The H2 per-column chunk-stats blob (absent on pre-stats and empty
     /// files — readers fail open).
     stats_blob: Option<BlobHandle>,
@@ -833,6 +837,8 @@ pub struct VixDocs {
     columns_complete: bool,
     /// One ownership domain for retained bytes and concurrent metadata opens.
     memory: Arc<ReaderMemory>,
+    /// Present when this `.vix` file uses Format Version 4 (`cols_v4`/`source_v4`/`meta_v4`).
+    v4: Option<Arc<crate::v4::VixDocsV4>>,
 }
 
 impl std::fmt::Debug for VixDocs {
@@ -857,6 +863,10 @@ impl std::fmt::Debug for VixDocs {
 impl VixDocs {
     /// Open the `docs` blob of a core file from its complete bytes.
     pub fn open(data: Bytes) -> anyhow::Result<Self> {
+        if is_v4_bytes(&data) {
+            let v4 = Arc::new(crate::v4::VixDocsV4::open(data)?);
+            return Ok(Self::from_v4(v4));
+        }
         Ok(Self::open_inner(data)?)
     }
 
@@ -866,12 +876,7 @@ impl VixDocs {
     /// they touch. Blocks on fetches — call from a blocking thread, never
     /// on an async executor.
     pub fn open_ranged(source: Arc<dyn VixRangeSource>) -> anyhow::Result<Self> {
-        let memory = Arc::new(ReaderMemory::new());
-        let _scope = enter_reader_memory(Arc::clone(&memory));
-        let _pending =
-            memory.reserve(std::mem::size_of::<Self>().saturating_add(source.retained_bytes()))?;
-        let container = parse_container_ranged(&source)?;
-        Ok(Self::from_container(container, false)?)
+        Self::open_ranged_with_tail(source, crate::container::tail_fetch_size())
     }
 
     /// Open a data-only docs reader with the built-in compact tail probe.
@@ -881,15 +886,85 @@ impl VixDocs {
     /// object has no such tail-resident index payload, so fetching more than
     /// the default footer probe only adds cold-read amplification.
     pub fn open_ranged_data_only(source: Arc<dyn VixRangeSource>) -> anyhow::Result<Self> {
+        Self::open_ranged_with_tail(source, crate::container::DEFAULT_TAIL_FETCH_BYTES)
+    }
+
+    pub fn open_ranged_with_tail(
+        source: Arc<dyn VixRangeSource>,
+        tail_bytes: u64,
+    ) -> anyhow::Result<Self> {
         let memory = Arc::new(ReaderMemory::new());
         let _scope = enter_reader_memory(Arc::clone(&memory));
         let _pending =
             memory.reserve(std::mem::size_of::<Self>().saturating_add(source.retained_bytes()))?;
-        let container = crate::container::parse_container_ranged_with_tail(
-            &source,
-            crate::container::DEFAULT_TAIL_FETCH_BYTES,
-        )?;
-        Ok(Self::from_container(container, false)?)
+        match crate::container::parse_docs_ranged_with_tail(&source, tail_bytes)? {
+            crate::container::ParsedRangedDocs::V4 {
+                puffin,
+                total_len,
+                tail_start,
+                tail_bytes,
+            } => {
+                let v4 = Arc::new(crate::v4::VixDocsV4::from_ranged_tail(
+                    puffin,
+                    total_len,
+                    source,
+                    tail_start,
+                    tail_bytes,
+                )?);
+                Ok(Self::from_v4(v4))
+            }
+            crate::container::ParsedRangedDocs::V3(container) => {
+                Ok(Self::from_container(container, false)?)
+            }
+        }
+    }
+
+    /// Wrap an already-opened [`crate::v4::VixDocsV4`] handle with zero extra IO.
+    pub fn from_v4(v4: Arc<crate::v4::VixDocsV4>) -> Self {
+        let meta = v4.meta();
+        let mut row_offset = 0u64;
+        let zone_chunks: Vec<crate::reader::ZoneChunk> = meta
+            .zones
+            .iter()
+            .map(|z| {
+                let c = crate::reader::ZoneChunk {
+                    row_offset,
+                    row_count: u64::from(z.row_count),
+                    ts_min: z.ts_min,
+                    ts_max: z.ts_max,
+                };
+                row_offset += u64::from(z.row_count);
+                c
+            })
+            .collect();
+        let zone_ts_bounds = if v4.row_order().is_ts_desc() || zone_chunks.is_empty() {
+            None
+        } else {
+            let lo = zone_chunks.iter().map(|c| c.ts_min).min().unwrap();
+            let hi = zone_chunks.iter().map(|c| c.ts_max).max().unwrap();
+            Some((lo, hi))
+        };
+        Self {
+            row_count: v4.row_count(),
+            row_group_size: meta.page_rows as usize,
+            docs_blob: BlobHandle::Mem(Bytes::new()),
+            schema: std::sync::OnceLock::new(),
+            row_order: v4.row_order(),
+            zone_ts_bounds,
+            column_presence: std::sync::OnceLock::new(),
+            stats_blob: None,
+            row_regions: v4.row_regions().map(|r| r.to_vec()),
+            zone_chunks: (!zone_chunks.is_empty()).then_some(zone_chunks),
+            decoded_stats: std::sync::OnceLock::new(),
+            columns_complete: meta.columns_complete,
+            memory: Arc::new(ReaderMemory::new()),
+            v4: Some(v4),
+        }
+    }
+
+    /// Access the underlying Format Version 4 reader when this file is v4.
+    pub fn as_v4(&self) -> Option<&Arc<crate::v4::VixDocsV4>> {
+        self.v4.as_ref()
     }
 
     fn open_inner(data: Bytes) -> Result<Self> {
@@ -1018,16 +1093,17 @@ impl VixDocs {
             row_count,
             row_group_size,
             docs_blob,
-            schema,
+            schema: std::sync::OnceLock::from(schema),
             row_order,
             zone_ts_bounds,
-            column_presence,
+            column_presence: std::sync::OnceLock::from(column_presence),
             stats_blob,
             row_regions,
             zone_chunks,
             decoded_stats: std::sync::OnceLock::new(),
             columns_complete,
             memory,
+            v4: None,
         })
     }
 
@@ -1041,7 +1117,53 @@ impl VixDocs {
     /// Per-column present-row counts (`columns` property; `None` count =
     /// unknown, an M1 plain-name entry).
     pub fn column_presence(&self) -> &[(String, Option<u64>)] {
-        &self.column_presence
+        self.column_presence
+            .get_or_init(|| match self.v4.as_ref() {
+                Some(v4) => v4
+                    .meta()
+                    .columns
+                    .iter()
+                    .map(|c| (c.name.to_string(), Some(c.non_null_count)))
+                    .collect(),
+                None => Vec::new(),
+            })
+            .as_slice()
+    }
+
+    /// Whether this file carries per-column presence metadata (zero allocations on v4).
+    pub fn has_column_presence(&self) -> bool {
+        if let Some(v4) = &self.v4 {
+            !v4.meta().columns.is_empty()
+        } else {
+            self.column_presence.get().is_some_and(|v| !v.is_empty())
+        }
+    }
+
+    /// O(log N) presence lookup for a single column without materializing `column_presence`
+    /// or `schema` on v4 files. Returns `Some(Some(n))` for known present count `n`,
+    /// `Some(None)` for M1 plain-name entry (count unknown), or `None` if absent.
+    pub fn column_non_null_count(&self, name: &str) -> Option<Option<u64>> {
+        if let Some(v4) = &self.v4 {
+            v4.meta()
+                .find_column(name)
+                .map(|(_, entry)| Some(entry.non_null_count))
+        } else {
+            self.column_presence
+                .get()?
+                .iter()
+                .find(|(col, _)| col == name)
+                .map(|(_, count)| *count)
+        }
+    }
+
+    /// O(log N) single-column Arrow `Field` lookup without constructing the full Arrow `Schema`
+    /// on v4 files.
+    pub fn field_by_name(&self, name: &str) -> Option<arrow::datatypes::Field> {
+        if let Some(v4) = &self.v4 {
+            v4.field_by_name(name)
+        } else {
+            self.schema().field_with_name(name).ok().cloned()
+        }
     }
 
     /// §4: whether the file asserts the all-present-columns invariant —
@@ -1062,13 +1184,9 @@ impl VixDocs {
         let Some(blob) = &self.stats_blob else {
             return Ok(None);
         };
-        let presence_bytes = self.column_presence.capacity()
-            * std::mem::size_of::<(String, Option<u64>)>()
-            + self
-                .column_presence
-                .iter()
-                .map(|(name, _)| name.capacity())
-                .sum::<usize>();
+        let presence = self.column_presence();
+        let presence_bytes = presence.len() * std::mem::size_of::<(String, Option<u64>)>()
+            + presence.iter().map(|(name, _)| name.capacity()).sum::<usize>();
         let _pending = self.memory.reserve(
             crate::container::stats_memory_bound(usize::try_from(blob.len()).unwrap_or(usize::MAX))
                 .saturating_add(presence_bytes),
@@ -1076,7 +1194,7 @@ impl VixDocs {
         let bytes = blob.bytes()?;
         let chunks = crate::stats::decode_stats_blob(&bytes)?;
         Ok(Some(SpliceableStats {
-            presence: self.column_presence.clone(),
+            presence: presence.to_vec(),
             chunks,
         }))
     }
@@ -1176,10 +1294,13 @@ impl VixDocs {
         ascend: bool,
         max_ahead: usize,
     ) -> anyhow::Result<Option<Vec<(i64, u32)>>> {
+        if let Some(v4) = &self.v4 {
+            return Ok(v4.eq_string_top_n(column, needle, ts_range, limit, ascend)?);
+        }
         let _scope = self.enter_read()?;
         use arrow::datatypes::DataType;
 
-        let Ok(field) = self.schema.field_with_name(column) else {
+        let Some(field) = self.field_by_name(column) else {
             return Ok(None);
         };
         if !matches!(
@@ -1478,10 +1599,21 @@ impl VixDocs {
         num_buckets: usize,
         ts_offset: i64,
     ) -> anyhow::Result<Option<Vec<u64>>> {
+        if let Some(v4) = &self.v4 {
+            return Ok(v4.eq_string_histogram(
+                column,
+                needle,
+                ts_range,
+                min_value,
+                bucket_width,
+                num_buckets,
+                ts_offset,
+            )?);
+        }
         let _scope = self.enter_read()?;
         use arrow::datatypes::DataType;
 
-        let Ok(field) = self.schema.field_with_name(column) else {
+        let Some(field) = self.field_by_name(column) else {
             return Ok(None);
         };
         if !matches!(
@@ -1533,10 +1665,85 @@ impl VixDocs {
         needle: &str,
         ts_range: Option<(i64, i64)>,
     ) -> anyhow::Result<Option<u64>> {
+        if let Some(v4) = &self.v4 {
+            let Some((_, col_entry)) = v4.meta().find_column(column) else {
+                return Ok(None);
+            };
+            if col_entry.dtype != crate::v4::meta::ColDType::Utf8 {
+                return Ok(None);
+            }
+            if self.row_count == 0 {
+                return Ok(Some(0));
+            }
+            let bound = ColumnBound {
+                column: column.to_string(),
+                min: Some((BoundValue::Str(needle.to_string()), true)),
+                max: Some((BoundValue::Str(needle.to_string()), true)),
+            };
+            if v4.can_prune_file(ts_range, &[bound.clone()], &[]) {
+                return Ok(Some(0));
+            }
+            let mut total = 0u64;
+            let proj = if ts_range.is_some() {
+                vec![column, TIMESTAMP_COL_NAME]
+            } else {
+                vec![column]
+            };
+            v4.scan_page_range(
+                0..v4.page_count(),
+                &proj,
+                None,
+                ts_range,
+                &[bound],
+                &[],
+                &crate::v4::VixV4ScanOptions::default(),
+                &mut |batch| {
+                    let col = batch.column(0);
+                    let ts_arr = ts_range.map(|_| {
+                        batch
+                            .column(1)
+                            .as_any()
+                            .downcast_ref::<arrow::array::Int64Array>()
+                            .unwrap()
+                    });
+                    if let Some(sa) = col.as_any().downcast_ref::<arrow::array::StringViewArray>() {
+                        for i in 0..sa.len() {
+                            if sa.is_valid(i) && sa.value(i) == needle {
+                                if let (Some((lo, hi)), Some(ts)) = (ts_range, ts_arr) {
+                                    let v = ts.value(i);
+                                    if v < lo || v >= hi {
+                                        continue;
+                                    }
+                                }
+                                total += 1;
+                            }
+                        }
+                    } else if let Some(sa) =
+                        col.as_any().downcast_ref::<arrow::array::StringArray>()
+                    {
+                        for i in 0..sa.len() {
+                            if sa.is_valid(i) && sa.value(i) == needle {
+                                if let (Some((lo, hi)), Some(ts)) = (ts_range, ts_arr) {
+                                    let v = ts.value(i);
+                                    if v < lo || v >= hi {
+                                        continue;
+                                    }
+                                }
+                                total += 1;
+                            }
+                        }
+                    } else {
+                        return Err(VixError::Malformed("v4 eq_string_count non-utf8".into()));
+                    }
+                    Ok(())
+                },
+            )?;
+            return Ok(Some(total));
+        }
         let _scope = self.enter_read()?;
         use arrow::datatypes::DataType;
 
-        let Ok(field) = self.schema.field_with_name(column) else {
+        let Some(field) = self.field_by_name(column) else {
             return Ok(None);
         };
         if !matches!(
@@ -1612,7 +1819,12 @@ impl VixDocs {
     /// fields with their stored types, `_source` and (when present)
     /// `_original` / `_o2_id`.
     pub fn schema(&self) -> &SchemaRef {
-        &self.schema
+        self.schema.get_or_init(|| {
+            self.v4
+                .as_ref()
+                .map(|v4| Arc::clone(v4.schema()))
+                .expect("v3 VixDocs always initializes schema eagerly")
+        })
     }
 
     /// m25 worktree instrumentation: per-column `(name, leaf_count,
@@ -1865,12 +2077,62 @@ impl VixDocs {
         decode_threads: usize,
         on_batch: &mut dyn FnMut(RecordBatch) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
+        if let Some(v4) = &self.v4 {
+            let all_names: Vec<String> = if projection.is_none() {
+                self.schema()
+                    .fields()
+                    .iter()
+                    .map(|f| f.name().clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let proj_refs: Vec<&str> = match projection {
+                Some(cols) => cols.iter().map(String::as_str).collect(),
+                None => all_names.iter().map(String::as_str).collect(),
+            };
+            let sel_vec: Option<Vec<u64>> = match rows {
+                None => None,
+                Some(Selection::All) => None,
+                Some(Selection::IncludeByIndex(buf)) => Some(buf.to_vec()),
+                Some(Selection::IncludeRoaring(tm)) => Some(tm.iter().collect()),
+                Some(Selection::ExcludeRoaring(tm)) => {
+                    let mut v = Vec::new();
+                    for id in 0..self.row_count {
+                        if !tm.contains(id) {
+                            v.push(id);
+                        }
+                    }
+                    Some(v)
+                }
+                Some(Selection::ExcludeByIndex(buf)) => {
+                    let set: std::collections::HashSet<u64> = buf.iter().copied().collect();
+                    Some((0..self.row_count).filter(|id| !set.contains(id)).collect())
+                }
+            };
+            let opts = crate::v4::VixV4ScanOptions {
+                decode_threads,
+                limit: limit.map(|l| l as usize),
+                ..Default::default()
+            };
+            v4.scan_page_range(
+                0..v4.page_count(),
+                &proj_refs,
+                sel_vec.as_deref(),
+                ts_range,
+                bounds,
+                &[],
+                &opts,
+                &mut |batch| on_batch(batch).map_err(VixError::Callback),
+            )?;
+            return Ok(());
+        }
         let _scope = self.enter_read()?;
         let names: Option<Vec<&str>> =
             projection.map(|cols| cols.iter().map(String::as_str).collect());
         if let Some(names) = names.as_deref() {
             for name in names {
-                if self.schema.field_with_name(name).is_err() {
+                if self.field_by_name(name).is_none() {
                     return Err(VixError::ColumnNotFound((*name).to_string()).into());
                 }
             }
@@ -1964,12 +2226,12 @@ impl VixDocs {
                     }
                     let bounded_projection = match names.as_deref() {
                         Some(columns) => columns.iter().all(|name| {
-                            self.schema.field_with_name(name).is_ok_and(|field| {
+                            self.field_by_name(name).is_some_and(|field| {
                                 PrunedSelectionPlan::supports_type(field.data_type())
                             })
                         }),
                         None => self
-                            .schema
+                            .schema()
                             .fields()
                             .iter()
                             .all(|field| PrunedSelectionPlan::supports_type(field.data_type())),
@@ -2050,12 +2312,41 @@ impl VixDocs {
         range: std::ops::Range<u64>,
         on_batch: &mut dyn FnMut(RecordBatch) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
+        if let Some(v4) = &self.v4 {
+            let all_names: Vec<String> = if projection.is_none() {
+                self.schema()
+                    .fields()
+                    .iter()
+                    .map(|f| f.name().clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let proj_refs: Vec<&str> = match projection {
+                Some(cols) => cols.iter().map(String::as_str).collect(),
+                None => all_names.iter().map(String::as_str).collect(),
+            };
+            if let Some(cols) = projection {
+                for name in cols {
+                    if self.field_by_name(name).is_none() {
+                        return Err(VixError::ColumnNotFound(name.clone()).into());
+                    }
+                }
+            }
+            v4.scan_row_range(
+                &proj_refs,
+                range,
+                &crate::v4::VixV4ScanOptions::default(),
+                &mut |batch| on_batch(batch).map_err(VixError::Callback),
+            )?;
+            return Ok(());
+        }
         let _scope = self.enter_read()?;
         let names: Option<Vec<&str>> =
             projection.map(|cols| cols.iter().map(String::as_str).collect());
         if let Some(names) = names.as_deref() {
             for name in names {
-                if self.schema.field_with_name(name).is_err() {
+                if self.field_by_name(name).is_none() {
                     return Err(VixError::ColumnNotFound((*name).to_string()).into());
                 }
             }
@@ -2085,7 +2376,7 @@ impl VixDocs {
         if min != max {
             return None;
         }
-        let field = self.schema.field_with_name(&bound.column).ok()?;
+        let field = self.field_by_name(&bound.column)?;
         matches!(
             field.data_type(),
             arrow::datatypes::DataType::Utf8
@@ -2199,7 +2490,7 @@ impl VixDocs {
         for bound in bounds {
             // absent column: ignore the bound as a row filter (the caller's
             // engine re-applies every predicate on returned rows)
-            let Ok(field) = self.schema.field_with_name(&bound.column) else {
+            let Some(field) = self.field_by_name(&bound.column) else {
                 continue;
             };
             let column = || get_item(bound.column.clone(), root());
@@ -2265,6 +2556,9 @@ impl VixDocs {
         ts_range: Option<(i64, i64)>,
         bounds: &[ColumnBound],
     ) -> Result<Option<Vec<std::ops::Range<u64>>>> {
+        if let Some(v4) = &self.v4 {
+            return v4.pruned_scan_ranges(ts_range, bounds);
+        }
         let _scope = self.enter_read()?;
         if ts_range.is_none() && bounds.is_empty() {
             return Ok(None);
@@ -2414,6 +2708,33 @@ impl VixDocs {
         on_region_open: &mut dyn FnMut() -> anyhow::Result<Arc<dyn Send + Sync>>,
         on_batch: &mut dyn FnMut(RecordBatch) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
+        self.scan_docs_ts_desc_merged_selection_owned_with_str_preds(
+            projection,
+            rows,
+            ts_range,
+            bounds,
+            &[],
+            limit,
+            on_region_open,
+            on_batch,
+        )
+    }
+
+    /// Same as [`Self::scan_docs_ts_desc_merged_selection_owned`], additionally pushing
+    /// whole-page SIMD `str_predicates` (`LIKE '%literal%'` / `str_match`) into Format Version 4
+    /// region cursors BEFORE materializing `_source` micro-blocks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_docs_ts_desc_merged_selection_owned_with_str_preds(
+        &self,
+        projection: Option<&[String]>,
+        rows: Option<Selection>,
+        ts_range: Option<(i64, i64)>,
+        bounds: &[ColumnBound],
+        str_predicates: &[crate::v4::VixV4StrPredicate],
+        limit: Option<u64>,
+        on_region_open: &mut dyn FnMut() -> anyhow::Result<Arc<dyn Send + Sync>>,
+        on_batch: &mut dyn FnMut(RecordBatch) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
         let _scope = self.enter_read()?;
         use std::cmp::Reverse;
 
@@ -2442,7 +2763,7 @@ impl VixDocs {
         };
         if let Some(names) = scan_projection.as_deref() {
             for name in names {
-                if self.schema.field_with_name(name).is_err() {
+                if self.field_by_name(name).is_none() {
                     return Err(VixError::ColumnNotFound(name.clone()).into());
                 }
             }
@@ -2455,7 +2776,7 @@ impl VixDocs {
                 .position(|n| n == TIMESTAMP_COL_NAME)
                 .expect("appended above"),
             None => self
-                .schema
+                .schema()
                 .index_of(TIMESTAMP_COL_NAME)
                 .map_err(|_| anyhow::anyhow!("docs blob lacks {TIMESTAMP_COL_NAME}"))?,
         };
@@ -2580,6 +2901,7 @@ impl VixDocs {
 
         let filter = self.build_scan_filter(ts_range, bounds);
         let docs_blob = &self.docs_blob;
+        let v4_ref = self.v4.as_ref();
 
         // strip the internal `_timestamp` from an emitted slice
         let output_schema: std::cell::OnceCell<SchemaRef> = std::cell::OnceCell::new();
@@ -2718,6 +3040,152 @@ impl VixDocs {
                                 let names: Option<Vec<&str>> = scan_projection
                                     .as_ref()
                                     .map(|cols| cols.iter().map(String::as_str).collect());
+                                if let Some(v4) = v4_ref {
+                                    let all_names: Vec<String> = if names.is_none() {
+                                        self.schema()
+                                            .fields()
+                                            .iter()
+                                            .map(|f| f.name().clone())
+                                            .collect()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    let proj_refs: Vec<&str> = match names.as_deref() {
+                                        Some(cols) => cols.to_vec(),
+                                        None => all_names.iter().map(String::as_str).collect(),
+                                    };
+                                    // Start small (1 page without str_predicates, 4 pages with
+                                    // str_predicates) so `ORDER BY _timestamp DESC LIMIT N`
+                                    // keeps instant 1-page TTFR, then ramp exponentially so deep
+                                    // scans behind an upper filter avoid hundreds of serial 1-page
+                                    // S3 RTTs. Cap unpushed `_source` waves at 8 pages to bound
+                                    // per-region RAM; str-filtered waves skip `_source` on 0-hit
+                                    // pages so 64-page predicate waves stay tiny in memory.
+                                    let wants_source = proj_refs.contains(&crate::SOURCE_COL_NAME);
+                                    let v4_opts = if !str_predicates.is_empty() {
+                                        crate::v4::VixV4ScanOptions {
+                                            decode_threads: 4,
+                                            max_wave_pages: 64,
+                                            progressive_wave_start: 4,
+                                            ..Default::default()
+                                        }
+                                    } else if wants_source {
+                                        crate::v4::VixV4ScanOptions {
+                                            decode_threads: 4,
+                                            max_wave_pages: 8,
+                                            progressive_wave_start: 1,
+                                            ..Default::default()
+                                        }
+                                    } else {
+                                        crate::v4::VixV4ScanOptions {
+                                            decode_threads: 4,
+                                            max_wave_pages: 32,
+                                            progressive_wave_start: 1,
+                                            ..Default::default()
+                                        }
+                                    };
+                                    let mut emit_v4 = |batch: RecordBatch| -> Result<()> {
+                                        let batch =
+                                            match crate::source::current_read_operation() {
+                                                Some(operation) => operation.own_merge_batch(
+                                                    batch,
+                                                    Arc::clone(&owner),
+                                                )?,
+                                                None => batch,
+                                            };
+                                        tx.send(Ok(batch)).map_err(|_| {
+                                            VixError::Callback(anyhow::anyhow!(
+                                                "merge consumer dropped"
+                                            ))
+                                        })
+                                    };
+                                    let v4_result: Result<()> = match region_work {
+                                        RegionWork::Ranges(ranges) => {
+                                            ranges.into_iter().try_for_each(|range| {
+                                                if let Some(lim) = limit {
+                                                    // Progressive row windows starting near `limit`
+                                                    // (rounded to 64-row micro-block multiples) so
+                                                    // `ORDER BY _timestamp DESC LIMIT N` over
+                                                    // multi-region concat files decodes only ~N rows
+                                                    // per region instead of full 8,192-row pages!
+                                                    let mut win =
+                                                        lim.clamp(64, 4096).next_multiple_of(64);
+                                                    let mut cur = range.start;
+                                                    while cur < range.end {
+                                                        let hi = cur.saturating_add(win).min(range.end);
+                                                        v4.scan_row_range_filtered_with_str_preds(
+                                                            &proj_refs,
+                                                            cur..hi,
+                                                            ts_range,
+                                                            bounds,
+                                                            str_predicates,
+                                                            &v4_opts,
+                                                            &mut emit_v4,
+                                                        )?;
+                                                        cur = hi;
+                                                        win = win.saturating_mul(2).min(65_536);
+                                                    }
+                                                    Ok(())
+                                                } else {
+                                                    v4.scan_row_range_filtered_with_str_preds(
+                                                        &proj_refs,
+                                                        range,
+                                                        ts_range,
+                                                        bounds,
+                                                        str_predicates,
+                                                        &v4_opts,
+                                                        &mut emit_v4,
+                                                    )
+                                                }
+                                            })
+                                        }
+                                        RegionWork::Selection(selection, range) => {
+                                            let clip_lo = range.as_ref().map_or(0, |r| r.start);
+                                            let clip_hi =
+                                                range.as_ref().map_or(self.row_count, |r| r.end);
+                                            let sel_vec: Vec<u64> = match selection {
+                                                Selection::All => (clip_lo..clip_hi).collect(),
+                                                Selection::IncludeByIndex(buf) => buf
+                                                    .iter()
+                                                    .copied()
+                                                    .filter(|&id| id >= clip_lo && id < clip_hi)
+                                                    .collect(),
+                                                Selection::IncludeRoaring(tm) => tm
+                                                    .iter()
+                                                    .filter(|&id| id >= clip_lo && id < clip_hi)
+                                                    .collect(),
+                                                Selection::ExcludeRoaring(tm) => (clip_lo..clip_hi)
+                                                    .filter(|id| !tm.contains(*id))
+                                                    .collect(),
+                                                Selection::ExcludeByIndex(buf) => {
+                                                    let set: std::collections::HashSet<u64> =
+                                                        buf.iter().copied().collect();
+                                                    (clip_lo..clip_hi)
+                                                        .filter(|id| !set.contains(id))
+                                                        .collect()
+                                                }
+                                            };
+                                            if sel_vec.is_empty() {
+                                                Ok(())
+                                            } else {
+                                                v4.scan_page_range(
+                                                    0..v4.page_count(),
+                                                    &proj_refs,
+                                                    Some(&sel_vec),
+                                                    ts_range,
+                                                    bounds,
+                                                    str_predicates,
+                                                    &v4_opts,
+                                                    &mut emit_v4,
+                                                )
+                                            }
+                                        }
+                                    };
+                                    if let Err(e) = v4_result {
+                                        let _ = tx.send(Err(e.into()));
+                                    }
+                                    return;
+                                }
                                 let run = |selection: RowSelection,
                                            tx: &std::sync::mpsc::SyncSender<
                                     anyhow::Result<RecordBatch>,
@@ -2870,6 +3338,12 @@ impl VixDocs {
         hasher: &mut crate::BloomOnlyHasher,
         field: &str,
     ) -> anyhow::Result<crate::BloomEncodingCensus> {
+        if let Some(v4) = &self.v4 {
+            let Some(mut sink) = hasher.raw_sink(field) else {
+                return Ok(crate::BloomEncodingCensus::default());
+            };
+            return Ok(v4.hash_bloom_only_column(field, &mut |value| sink.observe(value))?);
+        }
         let _scope = self.enter_read()?;
         let Some(mut sink) = hasher.raw_sink(field) else {
             return Ok(crate::BloomEncodingCensus::default());
@@ -2888,6 +3362,9 @@ impl VixDocs {
     /// prune (no stats, non-numeric, or unknown column). A predicate that
     /// cannot match within these bounds may skip the WHOLE file.
     pub fn column_stats(&self, column: &str) -> anyhow::Result<Option<(NumScalar, NumScalar)>> {
+        if let Some(v4) = &self.v4 {
+            return Ok(v4.column_stats(column));
+        }
         let _scope = self.enter_read()?;
         Ok(crate::container::blob_column_stats(
             &self.docs_blob,
@@ -2909,6 +3386,14 @@ impl VixDocs {
         })?;
         Ok(batches)
     }
+}
+
+fn is_v4_bytes(data: &Bytes) -> bool {
+    puffin::reader::parse_puffin_footer_from_bytes(data)
+        .ok()
+        .and_then(|m| m.properties.get(crate::container::PROP_VERSION).cloned())
+        .as_deref()
+        == Some(crate::v4::VIX_DATA_FORMAT_V4)
 }
 
 /// Whether one chunk can hold a row satisfying `bound`, judged from its

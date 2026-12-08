@@ -116,15 +116,20 @@ const NO_BOOT_ID: &str = "none";
 /// fetched as one span (re-fetching the present blocks in between): request
 /// count over bytes on object storage, like the object_store coalescer.
 const COALESCE_GAP_BYTES: u64 = 1024 * 1024;
-/// Concurrent fills per request.
-const FILL_CONCURRENCY: usize = 10;
-/// Blocking-pool threads draining the fill queue. A `pwrite` is a copy into
-/// the page cache until the kernel's dirty-page throttling parks the
-/// writer, so a few writers keep up with the fetch rate (prod: ~800 MB/s of
-/// fills against a 1,024 MB/s volume) while a saturated volume can stall at
-/// most this many of the pool's threads; more writers would only queue
-/// deeper inside the kernel on the same device.
-const FILL_WRITERS: usize = 4;
+
+fn effective_coalesce_gap_bytes() -> u64 {
+    static GAP: OnceLock<u64> = OnceLock::new();
+    *GAP.get_or_init(|| {
+        std::env::var("ZO_DISK_CACHE_BLOCK_COALESCE_GAP_BYTES")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(COALESCE_GAP_BYTES)
+    })
+}
+/// Concurrent fills per request (raised 10 -> 64 to saturate 15 Gbps S3 / EBS).
+const FILL_CONCURRENCY: usize = 64;
+/// Blocking-pool threads draining the fill queue (raised 4 -> 8 to match 16k-IOPS gp3 / NVMe).
+const FILL_WRITERS: usize = 8;
 
 /// A hit can promote an entry at most once per minute, including concurrent hits.
 const TOUCH_INTERVAL_NANOS: u64 = 60_000_000_000;
@@ -655,27 +660,52 @@ fn plan_ranges(
 /// piece. Any error (NotFound = evicted under us) fails the whole read;
 /// the caller then re-fetches the unserved ranges.
 fn read_plans(path: &Path, plans: &[Plan]) -> std::io::Result<Vec<Bytes>> {
-    let file = std::fs::File::open(path)?;
+    let file = super::uring_io::open_cached(path)?;
     let len_of = |range: &Range<u64>| {
         usize::try_from(range.end - range.start)
             .map_err(|_| std::io::Error::other("range exceeds address space"))
     };
+    // Collect every disk range across all plans into ONE batched io_uring submission
+    // (QD up to 128) instead of serial QD=1 preads!
+    let mut disk_ranges = Vec::new();
+    for plan in plans {
+        match plan {
+            Plan::Ready(_) => {}
+            Plan::Disk(range) => disk_ranges.push(range.clone()),
+            Plan::Stitch { pieces, .. } => {
+                for piece in pieces {
+                    if let Piece::Disk(range) = piece {
+                        disk_ranges.push(range.clone());
+                    }
+                }
+            }
+        }
+    }
+    let disk_vec = match super::uring_io::read_ranges_batched(&file, &disk_ranges) {
+        Ok(v) => v,
+        Err(e) => {
+            super::uring_io::invalidate_fd(path);
+            return Err(e);
+        }
+    };
+    let mut disk_bufs = disk_vec.into_iter();
     plans
         .iter()
         .map(|plan| match plan {
             Plan::Ready(bytes) => Ok(bytes.clone()),
-            Plan::Disk(range) => Ok(Bytes::from(super::pread_vec(
-                &file,
-                range.start,
-                len_of(range)?,
-            )?)),
+            Plan::Disk(_) => Ok(Bytes::from(
+                disk_bufs.next().expect("batched disk buffer for Plan::Disk"),
+            )),
             Plan::Stitch { range, pieces } => {
                 let mut buf = Vec::with_capacity(len_of(range)?);
                 for piece in pieces {
                     match piece {
                         Piece::Fill(bytes) => buf.extend_from_slice(bytes),
-                        Piece::Disk(range) => {
-                            super::pread_append(&file, &mut buf, range.start, len_of(range)?)?
+                        Piece::Disk(_) => {
+                            let part = disk_bufs
+                                .next()
+                                .expect("batched disk buffer for Piece::Disk");
+                            buf.extend_from_slice(&part);
                         }
                     }
                 }
@@ -685,15 +715,16 @@ fn read_plans(path: &Path, plans: &[Plan]) -> std::io::Result<Vec<Bytes>> {
         .collect()
 }
 
-/// One fetched fill on its way to the cache file: the entry it belongs to,
-/// its block runs with their bytes, and the admission `owner` of the read
-/// that fetched them, held until the write returned.
+/// One fetched fill on its way to the cache file: the entry it belongs to
+/// and its block runs with their bytes. The fill queue carries its own
+/// bounded byte budget (`ZO_DISK_CACHE_BLOCK_FILL_QUEUE_SIZE`, drop-on-full)
+/// so background disk writes never pin upstream S3 fetch concurrency slots
+/// (`ZO_VIX_FETCH_CONCURRENCY`) or fetch byte gates after the read returns.
 struct FillJob {
     entry: Arc<Entry>,
     writes: Vec<(Range<u64>, Bytes)>,
     /// Sum of the runs' lengths, the job's share of the queue budget.
     bytes: u64,
-    owner: Option<Arc<dyn Send + Sync>>,
 }
 
 /// The write-behind queue: fills waiting for the [`FILL_WRITERS`], bounded
@@ -946,7 +977,7 @@ impl Entry {
             }
         }
         drop(state);
-        let gap_blocks = COALESCE_GAP_BYTES.div_ceil(self.block_size);
+        let gap_blocks = effective_coalesce_gap_bytes().div_ceil(self.block_size);
         let mut merged: Vec<Range<u64>> = Vec::with_capacity(runs.len());
         for run in runs {
             match merged.last_mut() {
@@ -1252,7 +1283,8 @@ impl BlockCache {
     /// writers behind the read. `requested.end` past the object end is
     /// clipped like `GetRange::as_range`; a start at or past it is
     /// `NotFound`. `owner` is held until the read returns (a remote fallback
-    /// included) and through the blocking IO, the fill's write included.
+    /// included) and through any blocking local read, but NOT by the
+    /// write-behind fill queue (which enforces its own bounded byte budget).
     pub async fn read_through(
         &self,
         key: &str,
@@ -1410,7 +1442,6 @@ impl BlockCache {
                 entry: Arc::clone(&entry),
                 writes: fills,
                 bytes: fill_bytes,
-                owner: owner.clone(),
             });
         }
         let bytes = if plans.iter().any(|plan| plan.unserved().is_some()) {
@@ -1760,7 +1791,6 @@ impl BlockCache {
             entry,
             writes,
             bytes,
-            owner,
         } = job;
         let outcome = if entry.state.lock().evicted {
             "skipped"
@@ -1807,7 +1837,6 @@ impl BlockCache {
             }
             "written"
         };
-        drop(owner);
         metrics::QUERY_DISK_BLOCK_CACHE_FILLS_TOTAL
             .with_label_values(&[outcome])
             .inc();
@@ -1983,6 +2012,7 @@ fn unlink_later(bucket: &Bucket, entries: Vec<Arc<Entry>>) {
     let files: Vec<(PendingUnlink, PathBuf)> = entries
         .iter()
         .map(|e| {
+            super::uring_io::invalidate_fd(&e.path);
             let pending = PendingUnlink {
                 unlinking: Arc::clone(&bucket.unlinking),
                 key: Arc::clone(&e.key),
@@ -1992,6 +2022,7 @@ fn unlink_later(bucket: &Bucket, entries: Vec<Arc<Entry>>) {
         .collect();
     tokio::task::spawn_blocking(move || {
         for (pending, path) in files {
+            super::uring_io::invalidate_fd(&path);
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -2983,6 +3014,33 @@ mod tests {
         assert_eq!(read.bytes, remote.data.slice(0..BS as usize));
         assert_eq!(fallbacks.load(Ordering::Relaxed), 1);
         assert!(alive.upgrade().is_none(), "the owner outlived the read");
+    }
+
+    /// A cold miss returns its fetched bytes as soon as remote IO finishes and
+    /// immediately releases the caller's fetch-slot `owner`, rather than holding
+    /// S3 concurrency permits while background `FILL_WRITERS` flush to disk.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cold_miss_releases_owner_on_return_without_waiting_for_fill_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = cache(dir.path(), 1 << 30);
+        let remote = Remote::new(1 << 20);
+        let fetch = remote.fetcher();
+        let owner: Arc<dyn Send + Sync> = Arc::new(());
+        let alive = Arc::downgrade(&owner);
+        let read = cache
+            .read_through(KEY, 0..BS, Some(owner), &fetch)
+            .await
+            .unwrap();
+        assert_eq!(read.outcome, Outcome::Miss);
+        assert_eq!(read.bytes, remote.data.slice(0..BS as usize));
+        assert!(
+            alive.upgrade().is_none(),
+            "cold miss owner must be released immediately on read return, not pinned by FillQueue"
+        );
+        settle(&cache).await;
+        let warm = cache.read_through(KEY, 0..BS, None, &fetch).await.unwrap();
+        assert_eq!(warm.outcome, Outcome::Hit);
+        assert_eq!(warm.bytes, remote.data.slice(0..BS as usize));
     }
 
     /// The caller's `owner` holds its fetch admission (byte and count

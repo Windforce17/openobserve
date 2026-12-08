@@ -74,8 +74,9 @@ use config::{
 use datafusion::{catalog::TableProvider, physical_plan::execute_stream};
 pub use vortex_index::VixOutput;
 use vortex_index::{
-    DocIdMap, SOURCE_COL_NAME, SOURCE_RENAMED_COL_NAME, VixDocs, VixRangeSource, VixReader,
-    VixWriter, VixWriterOptions, VixWriterStats,
+    DocIdMap, SOURCE_COL_NAME, SOURCE_RENAMED_COL_NAME, VixDocs, VixDocsV4, VixRangeSource,
+    VixReader, VixV4WriteOptions, VixV4Writer, VixWriter, VixWriterOptions, VixWriterStats,
+    VixWriterTimings, merge_v4_passthrough_with_meta_version,
 };
 
 type FastHashMap<K, V> = std::collections::HashMap<K, V, rapidhash::fast::GlobalState>;
@@ -535,6 +536,7 @@ fn core_writer_options_from_config(
         sidecar_tail_zstd: cfg.limit.vix_sidecar_tail_zstd,
         sidecar_meta_fb: cfg.limit.vix_sidecar_meta_fb,
         sidecar_meta_only: cfg.limit.vix_sidecar_meta_only,
+        vxi_v2: cfg.common.vix_index_format_version == 2,
     }
 }
 
@@ -1088,6 +1090,127 @@ fn spawn_core_file_builder(
             .filter(|(_, field)| writer_schema.field_with_name(field.name()).is_ok())
             .map(|(index, _)| index)
             .collect();
+        if get_config().common.vix_data_format_version == 4 && !store_original {
+            let v4_opts = VixV4WriteOptions {
+                encode_threads: opts.encode_threads,
+                spool_dir: opts.output_spool_dir.clone(),
+                meta_version: get_config().common.vix_v4_meta_version.clamp(1, 2) as u16,
+                ..Default::default()
+            };
+            let writer_schema_ref = Arc::new(writer_schema.clone());
+            let mut v4_writer = VixV4Writer::new(&writer_schema_ref, v4_opts, false)?;
+            let index_enabled = opts.index_enabled;
+            let mut idx_writer = if index_enabled {
+                let mut idx_opts = opts;
+                idx_opts.docs_passthrough = true;
+                let mut w = VixWriter::new(&writer_schema, idx_opts, false);
+                if let Some(rows) = auto_demote_expected_max_rows {
+                    w.set_expected_max_rows_for_auto_demotion(rows)?;
+                }
+                Some(w)
+            } else {
+                None
+            };
+            let mut docs_batches = 0usize;
+            let mut dropped_rows = 0u64;
+            let mut row_count = 0u64;
+            let mut min_ts = i64::MAX;
+            let mut max_ts = i64::MIN;
+            let push_started = std::time::Instant::now();
+            while let Some(batch) = rx.blocking_recv() {
+                if batch.num_rows() == 0 {
+                    continue;
+                }
+                let batch = if needs_source_rename {
+                    RecordBatch::try_new(Arc::clone(&plan_schema), batch.columns().to_vec())?
+                } else {
+                    batch
+                };
+                let timestamps =
+                    as_int64_array(batch.column_by_name(TIMESTAMP_COL_NAME).ok_or_else(|| {
+                        anyhow::anyhow!("move-job batch is missing {TIMESTAMP_COL_NAME:?}")
+                    })?)?;
+                let batch = match cleanse_degenerate_ts_rows(&batch, &timestamps)? {
+                    Some((cleansed, dropped)) => {
+                        dropped_rows += dropped;
+                        cleansed
+                    }
+                    None => batch,
+                };
+                if batch.num_rows() == 0 {
+                    continue;
+                }
+                for part in split_batch_by_bytes(&batch, caps, true) {
+                    let source = synthesize_source(&part)?;
+                    let projected = part.project(&writer_indices)?;
+                    let ts_col = as_int64_array(
+                        projected
+                            .column_by_name(TIMESTAMP_COL_NAME)
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("v4 move-job batch missing {TIMESTAMP_COL_NAME:?}")
+                            })?,
+                    )?;
+                    for &t in ts_col.values() {
+                        min_ts = min_ts.min(t);
+                        max_ts = max_ts.max(t);
+                    }
+                    row_count += projected.num_rows() as u64;
+                    let src_vec: Vec<String> = (0..source.len())
+                        .map(|i| source.value(i).to_string())
+                        .collect();
+                    v4_writer.push_batch(projected.clone(), src_vec, None)?;
+                    if let Some(iw) = idx_writer.as_mut() {
+                        iw.push_batch_with_source_index_only(&projected, &source, None)?;
+                    }
+                    docs_batches += 1;
+                }
+            }
+            let push_wall_ms = u64::try_from(push_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let finish_started = std::time::Instant::now();
+            let v4_fin = v4_writer.finish()?;
+            let data_len = v4_fin.output.len();
+            let (min_ts, max_ts) = if row_count == 0 { (0, 0) } else { (min_ts, max_ts) };
+            let (index, stats) = if let Some(mut iw) = idx_writer {
+                iw.set_data_footer(v4_fin.footer_payload);
+                iw.set_data_object_bytes(data_len);
+                let (idx_bytes, mut stats) = iw.finish_index_sidecar(row_count)?;
+                stats.docs_size = v4_fin.cols_bytes + v4_fin.source_bytes;
+                stats.min_ts = min_ts;
+                stats.max_ts = max_ts;
+                stats.timings.push_wall_ms = push_wall_ms;
+                (Some(idx_bytes), stats)
+            } else {
+                let stats = VixWriterStats {
+                    row_count,
+                    term_count: 0,
+                    index_size: 0,
+                    docs_size: v4_fin.cols_bytes + v4_fin.source_bytes,
+                    oversize_skipped: 0,
+                    min_ts,
+                    max_ts,
+                    timings: VixWriterTimings {
+                        push_wall_ms,
+                        finish_wall_ms: u64::try_from(finish_started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                        ..Default::default()
+                    },
+                };
+                (None, stats)
+            };
+            let (data, output) = match v4_fin.output {
+                vortex_index::VixOutput::Bytes(bytes) => (bytes, None),
+                spooled => (Vec::new(), Some(spooled)),
+            };
+            return Ok::<CoreFileResult, anyhow::Error>(CoreFileResult {
+                data,
+                output,
+                index,
+                stats,
+                used_index_merge: false,
+                docs_batches,
+                dropped_rows,
+            });
+        }
         let mut writer = VixWriter::new(&writer_schema, opts, store_original);
         if let Some(rows) = auto_demote_expected_max_rows {
             writer.set_expected_max_rows_for_auto_demotion(rows)?;
@@ -1626,6 +1749,13 @@ impl MergeSource {
         }
     }
 
+    fn ts_desc_row_ranges(&self) -> Option<Vec<std::ops::Range<u64>>> {
+        match self {
+            MergeSource::Indexed(reader) => reader.ts_desc_row_ranges(),
+            MergeSource::DocsOnly(docs) => docs.ts_desc_row_ranges(),
+        }
+    }
+
     fn docs_schema(&self) -> Result<SchemaRef, anyhow::Error> {
         match self {
             MergeSource::Indexed(reader) => reader.docs_schema(),
@@ -2161,6 +2291,20 @@ fn execute_core_merge_inner(
         })
         .collect();
     if let Some(readers) = readers {
+        if get_config().common.vix_data_format_version == 4 && !plan.store_original {
+            match merge_core_files_v4(inputs, &sources, Some(&readers), &plan, require_indexed_merge) {
+                Ok(Some(result)) => return Ok(InternalCoreMergeAttempt::Complete(result)),
+                Ok(None) => {
+                    if require_indexed_merge {
+                        return Err(IndexedMergeRefused::new(anyhow::anyhow!(
+                            "v4 indexed merge requires rebuild (not permitted in IndexedOnly mode)"
+                        )));
+                    }
+                    return Ok(InternalCoreMergeAttempt::NeedsRebuild { sources, plan });
+                }
+                Err(error) => return Err(error),
+            }
+        }
         match merge_core_files_indexed(inputs, &sources, &readers, &plan) {
             Ok(result) => return Ok(InternalCoreMergeAttempt::Complete(result)),
             Err(IndexedMergeFailure::Fatal(error)) => return Err(error),
@@ -2178,6 +2322,13 @@ fn execute_core_merge_inner(
         return Err(IndexedMergeRefused::new(anyhow::anyhow!(
             "one or more inputs has no readable index sidecar"
         )));
+    } else if !plan.opts.index_enabled
+        && get_config().common.vix_data_format_version == 4
+        && !plan.store_original
+    {
+        if let Some(result) = merge_core_files_v4(inputs, &sources, None, &plan, false)? {
+            return Ok(InternalCoreMergeAttempt::Complete(result));
+        }
     }
     Ok(InternalCoreMergeAttempt::NeedsRebuild { sources, plan })
 }
@@ -2606,6 +2757,12 @@ pub enum CoreFileStatus {
     /// dictionary cannot express the plan at all); a rebuild heals it. The
     /// string names the first gap found.
     NeedsRebuild(String),
+    /// The file is capability-current, but uses an older on-disk format than
+    /// the active v4/meta_v2/vxi_v2 target and matched the opt-in compactor
+    /// format-upgrade gate. Upgraded via `execute_core_merge` ->
+    /// `merge_core_files_v4` (streaming or zero-decode passthrough + index
+    /// merge), not `sidecar_only_heal` or `rebuild_over_sources`.
+    NeedsFormatUpgrade(String),
 }
 
 /// Classify ONE stored core file against the CURRENT stream schema and
@@ -2664,6 +2821,34 @@ pub fn classify_core_file(
     )
 }
 
+/// Like [`classify_core_file`], additionally returning
+/// [`CoreFileStatus::NeedsFormatUpgrade`] when `allow_format_upgrade` is `true`
+/// and an otherwise capability-current file uses an older on-disk format than
+/// the active v4 / `MetaV4` / `.vxi` targets.
+#[allow(clippy::too_many_arguments)]
+pub fn classify_core_file_with_upgrade_policy(
+    stream_type: StreamType,
+    key: &str,
+    source: Arc<dyn VixRangeSource>,
+    index_source: Option<Arc<dyn VixRangeSource>>,
+    latest_schema: &Schema,
+    fts_fields: &[String],
+    bloom_fields: &[String],
+    allow_format_upgrade: bool,
+) -> Result<CoreFileStatus, anyhow::Error> {
+    classify_core_file_inner(
+        stream_type,
+        key,
+        source,
+        index_source,
+        latest_schema,
+        fts_fields,
+        bloom_fields,
+        BatchCaps::default(),
+        allow_format_upgrade,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn classify_core_file_with_caps(
     stream_type: StreamType,
@@ -2674,6 +2859,31 @@ fn classify_core_file_with_caps(
     fts_fields: &[String],
     bloom_fields: &[String],
     caps: BatchCaps,
+) -> Result<CoreFileStatus, anyhow::Error> {
+    classify_core_file_inner(
+        stream_type,
+        key,
+        source,
+        index_source,
+        latest_schema,
+        fts_fields,
+        bloom_fields,
+        caps,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_core_file_inner(
+    stream_type: StreamType,
+    key: &str,
+    source: Arc<dyn VixRangeSource>,
+    index_source: Option<Arc<dyn VixRangeSource>>,
+    latest_schema: &Schema,
+    fts_fields: &[String],
+    bloom_fields: &[String],
+    caps: BatchCaps,
+    allow_format_upgrade: bool,
 ) -> Result<CoreFileStatus, anyhow::Error> {
     let reader = match VixReader::open_ranged_with_index(Arc::clone(&source), index_source) {
         Ok(reader) => reader,
@@ -2740,6 +2950,35 @@ fn classify_core_file_with_caps(
     // v2 all-columns: the plan's preserved set IS this file's own column
     // union, so a per-column probe is vacuous — column capabilities can no
     // longer lag settings.
+    if allow_format_upgrade && !plan.store_original {
+        let cfg = get_config();
+        if cfg.common.vix_data_format_version == 4 {
+            let target_meta_ver = cfg.common.vix_v4_meta_version.clamp(1, 2) as u16;
+            if !reader.is_v4() {
+                return Ok(CoreFileStatus::NeedsFormatUpgrade(format!(
+                    "data format < v4 (target v4 meta_v{target_meta_ver})"
+                )));
+            }
+            if let Some(meta_ver) = reader
+                .v4_meta_version()
+                .map_err(|e| anyhow::anyhow!("core file {key}: read v4 meta_version: {e:#}"))?
+                && meta_ver < target_meta_ver
+            {
+                return Ok(CoreFileStatus::NeedsFormatUpgrade(format!(
+                    "v4 meta_version={meta_ver} < target {target_meta_ver}"
+                )));
+            }
+            if plan.opts.index_enabled
+                && cfg.common.vix_index_format_version == 2
+                && reader.term_count() > 0
+                && !reader.is_vxi_v2()
+            {
+                return Ok(CoreFileStatus::NeedsFormatUpgrade(
+                    "index sidecar format < vxi v2 (target layout_gen=3)".to_string(),
+                ));
+            }
+        }
+    }
     Ok(CoreFileStatus::Current)
 }
 
@@ -5350,6 +5589,355 @@ fn scan_bloom_coverage(
 /// chunks are copied verbatim instead (docs re-compression is ~2/3 of a
 /// heal's CPU). Any failure after qualification restarts the standard
 /// rebuild from scratch with a fresh writer (never a partial output).
+/// Format Version 4 compaction merge (`ZO_VIX_DATA_FORMAT_VERSION=4`):
+/// - Uses zero-decode `merge_v4_passthrough` when ALL inputs are v4, share compatible column
+///   dtypes, carry zero degenerate `ts <= 0` rows, and meet the anti-bloat sliver floor
+///   (`avg_rows >= 4,096`).
+/// - Otherwise (mixed v3+v4 during migration, tiny slivers `< 4,096` rows/file, dtype flips,
+///   or degenerate-ts cleansing) streams decoded normalized batches into `VixV4Writer` to
+///   compact slivers into full 8,192-row pages and 1 shared 64 KiB dict per 524k-row stripe.
+fn merge_core_files_v4(
+    inputs: &[MergeInput],
+    sources: &[MergeSource],
+    readers_opt: Option<&[&VixReader]>,
+    plan: &MergePlan,
+    defer_on_rebuild: bool,
+) -> Result<Option<MergedCoreFile>, anyhow::Error> {
+    const V4_PASSTHROUGH_MIN_AVG_ROWS: u64 = 4_096;
+    let started = std::time::Instant::now();
+
+    let timestamps = read_timestamp_columns(inputs, sources, plan.cancellation.as_ref())?;
+    let dropped_rows = count_degenerate_ts_rows(&timestamps);
+
+    let can_index_merge = if !plan.opts.index_enabled {
+        false
+    } else if dropped_rows > 0 {
+        false
+    } else if let Some(readers) = readers_opt {
+        let probe = VixWriter::new(&plan.writer_schema, plan.opts.clone(), false);
+        probe.check_merge_inputs(readers).is_ok()
+    } else {
+        false
+    };
+    if plan.opts.index_enabled && !can_index_merge && defer_on_rebuild {
+        return Ok(None);
+    }
+
+    let clean_timestamps: Vec<Int64Array> = if dropped_rows == 0 {
+        timestamps
+    } else {
+        timestamps
+            .iter()
+            .map(|ts| Int64Array::from_iter_values(ts.values().iter().copied().filter(|t| *t > 0)))
+            .collect()
+    };
+    let total_rows: u64 = clean_timestamps.iter().map(|t| t.len() as u64).sum();
+    let input_order = concat_input_order(inputs, &clean_timestamps);
+
+    let mut opened_docs: Vec<VixDocs> = Vec::with_capacity(inputs.len());
+    for (key, data, _) in inputs {
+        plan.check_cancel_context("v4 merge open", key)?;
+        opened_docs.push(
+            VixDocs::open_ranged(Arc::clone(data))
+                .map_err(|e| anyhow::anyhow!("v4 merge open {key}: {e:#}"))?,
+        );
+    }
+
+    let avg_rows = total_rows / (inputs.len().max(1) as u64);
+    let passthrough_qualified = dropped_rows == 0
+        && total_rows > 0
+        && avg_rows >= V4_PASSTHROUGH_MIN_AVG_ROWS
+        && !plan.caps.force_decode
+        && opened_docs.iter().all(|d| d.as_v4().is_some())
+        && v4_inputs_dtype_compatible(&opened_docs);
+
+    let mut min_ts = i64::MAX;
+    let mut max_ts = i64::MIN;
+    for ts in &clean_timestamps {
+        for &t in ts.values() {
+            min_ts = min_ts.min(t);
+            max_ts = max_ts.max(t);
+        }
+    }
+    if total_rows == 0 {
+        min_ts = 0;
+        max_ts = 0;
+    }
+
+    let extract_source_strings = |arr: &ArrayRef| -> Result<Vec<String>, anyhow::Error> {
+        if let Some(a) = arr.as_any().downcast_ref::<StringArray>() {
+            Ok((0..a.len()).map(|i| a.value(i).to_string()).collect())
+        } else if let Some(a) = arr.as_any().downcast_ref::<StringViewArray>() {
+            Ok((0..a.len()).map(|i| a.value(i).to_string()).collect())
+        } else if let Some(a) = arr.as_any().downcast_ref::<LargeStringArray>() {
+            Ok((0..a.len()).map(|i| a.value(i).to_string()).collect())
+        } else {
+            anyhow::bail!("v4 merge: unexpected _source array type {:?}", arr.data_type())
+        }
+    };
+
+    let merged_idx_writer: Option<VixWriter> = if can_index_merge {
+        let readers = readers_opt.expect("can_index_merge requires readers");
+        let mut iw = VixWriter::new(&plan.writer_schema, plan.opts.clone(), false);
+        let offsets = concat_doc_id_offsets(&input_order, &clean_timestamps)?;
+        let doc_maps: Vec<DocIdMap> = offsets.into_iter().map(DocIdMap::Offset).collect();
+        iw.merge_input_indexes(readers, &doc_maps, merge_threads())?;
+        for (i, (key, data, _)) in inputs.iter().enumerate() {
+            let fields = bloom_scan_fields_for_input(&iw, readers[i]);
+            if !fields.is_empty() {
+                let mut hasher = iw.bloom_only_hasher(&fields);
+                let _ = scan_bloom_coverage(key, Arc::clone(data), &mut hasher)?;
+                iw.absorb_bloom_only_hashes(hasher);
+            }
+        }
+        Some(iw)
+    } else {
+        None
+    };
+
+    let mut docs_batches = 0usize;
+    let mut docs_passthrough_inputs = 0usize;
+    let any_concat_input = sources
+        .iter()
+        .any(|s| s.row_order() == vortex_index::RowOrder::Concat);
+    let output_is_concat = input_order.len() > 1 || any_concat_input;
+    let output_row_regions: Option<Vec<u64>> = if output_is_concat && dropped_rows == 0 {
+        let mut regions = Vec::new();
+        let mut valid = true;
+        for &idx in &input_order {
+            if sources[idx].row_count() == 0 {
+                continue;
+            }
+            if let Some(ranges) = sources[idx].ts_desc_row_ranges() {
+                for r in ranges {
+                    regions.push(r.end - r.start);
+                }
+            } else {
+                valid = false;
+                break;
+            }
+        }
+        valid.then_some(regions).filter(|r| !r.is_empty())
+    } else {
+        None
+    };
+    let (v4_fin, rebuilt_idx_writer) = if passthrough_qualified {
+        let mut ordered_v4: Vec<VixDocsV4> = Vec::with_capacity(input_order.len());
+        for &idx in &input_order {
+            let v4 = opened_docs[idx]
+                .as_v4()
+                .ok_or_else(|| anyhow::anyhow!("v4 passthrough expected v4 docs"))?;
+            ordered_v4.push((**v4).clone());
+        }
+        let target_meta_ver = get_config().common.vix_v4_meta_version.clamp(1, 2) as u16;
+        let fin = merge_v4_passthrough_with_meta_version(
+            &ordered_v4,
+            plan.opts.output_spool_dir.clone(),
+            target_meta_ver,
+        )?;
+        docs_passthrough_inputs = ordered_v4.len();
+
+        let rebuilt = if plan.opts.index_enabled && merged_idx_writer.is_none() {
+            let mut idx_opts = plan.opts.clone();
+            idx_opts.docs_passthrough = true;
+            let mut iw = VixWriter::new(&plan.writer_schema, idx_opts, false);
+            if total_rows > 0 {
+                iw.set_expected_max_rows_for_auto_demotion(total_rows)?;
+            }
+            for &idx in &input_order {
+                let (key, _, _) = &inputs[idx];
+                plan.check_cancel_context("v4 passthrough term index", key)?;
+                let docs = &opened_docs[idx];
+                docs.scan_docs(None, None, None, &mut |batch| {
+                    if batch.num_rows() == 0 {
+                        return Ok(());
+                    }
+                    let src_idx = batch.schema().index_of(SOURCE_COL_NAME)?;
+                    let src_strs = extract_source_strings(batch.column(src_idx))?;
+                    let src_arr = StringArray::from(src_strs);
+                    let widened = widen_batch_to_schema(&batch, &plan.writer_schema)?;
+                    iw.push_batch_with_source_index_only(&widened, &src_arr, None)?;
+                    docs_batches += 1;
+                    Ok(())
+                })?;
+            }
+            Some(iw)
+        } else {
+            None
+        };
+        (fin, rebuilt)
+    } else {
+        let v4_opts = VixV4WriteOptions {
+            encode_threads: merge_threads(),
+            spool_dir: plan.opts.output_spool_dir.clone(),
+            row_order_concat: output_is_concat,
+            row_regions: output_row_regions,
+            columns_complete: plan.opts.columns_complete,
+            meta_version: get_config().common.vix_v4_meta_version.clamp(1, 2) as u16,
+            ..Default::default()
+        };
+        let mut v4_writer = VixV4Writer::new(&plan.writer_schema, v4_opts, false)?;
+        let mut rebuilt = if plan.opts.index_enabled && merged_idx_writer.is_none() {
+            let mut idx_opts = plan.opts.clone();
+            idx_opts.docs_passthrough = true;
+            let mut iw = VixWriter::new(&plan.writer_schema, idx_opts, false);
+            if total_rows > 0 {
+                iw.set_expected_max_rows_for_auto_demotion(total_rows)?;
+            }
+            Some(iw)
+        } else {
+            None
+        };
+        for &idx in &input_order {
+            let (key, _, _) = &inputs[idx];
+            plan.check_cancel_context("v4 compact scan", key)?;
+            let docs = &opened_docs[idx];
+            docs.scan_docs(None, None, None, &mut |batch| {
+                if batch.num_rows() == 0 {
+                    return Ok(());
+                }
+                let ts_arr = as_int64_array(
+                    batch
+                        .column_by_name(TIMESTAMP_COL_NAME)
+                        .ok_or_else(|| anyhow::anyhow!("v4 merge input missing _timestamp"))?,
+                )?;
+                let batch = match cleanse_degenerate_ts_rows(&batch, &ts_arr)? {
+                    Some((cleansed, _)) => cleansed,
+                    None => batch,
+                };
+                if batch.num_rows() == 0 {
+                    return Ok(());
+                }
+                let src_idx = batch.schema().index_of(SOURCE_COL_NAME)?;
+                let src_strs = extract_source_strings(batch.column(src_idx))?;
+                let widened = widen_batch_to_schema(&batch, &plan.writer_schema)?;
+                if let Some(iw) = rebuilt.as_mut() {
+                    let src_arr = StringArray::from(src_strs.clone());
+                    iw.push_batch_with_source_index_only(&widened, &src_arr, None)?;
+                }
+                v4_writer.push_batch(widened, src_strs, None)?;
+                docs_batches += 1;
+                Ok(())
+            })?;
+        }
+        (v4_writer.finish()?, rebuilt)
+    };
+
+    let data_len = v4_fin.output.len();
+    let (index, stats) = if let Some(mut iw) = merged_idx_writer {
+        iw.set_data_footer(v4_fin.footer_payload);
+        iw.set_data_object_bytes(data_len);
+        let (idx_bytes, mut stats) = iw.finish_merged_index_sidecar(total_rows)?;
+        stats.docs_size = v4_fin.cols_bytes + v4_fin.source_bytes;
+        stats.min_ts = min_ts;
+        stats.max_ts = max_ts;
+        (Some(idx_bytes), stats)
+    } else if let Some(mut iw) = rebuilt_idx_writer {
+        iw.set_data_footer(v4_fin.footer_payload);
+        iw.set_data_object_bytes(data_len);
+        let (idx_bytes, mut stats) = iw.finish_index_sidecar(total_rows)?;
+        stats.docs_size = v4_fin.cols_bytes + v4_fin.source_bytes;
+        stats.min_ts = min_ts;
+        stats.max_ts = max_ts;
+        (Some(idx_bytes), stats)
+    } else {
+        let stats = VixWriterStats {
+            row_count: total_rows,
+            term_count: 0,
+            index_size: 0,
+            docs_size: v4_fin.cols_bytes + v4_fin.source_bytes,
+            oversize_skipped: 0,
+            min_ts,
+            max_ts,
+            timings: VixWriterTimings {
+                finish_wall_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                ..Default::default()
+            },
+        };
+        (None, stats)
+    };
+
+    Ok(Some(MergedCoreFile {
+        output: v4_fin.output,
+        index,
+        stats,
+        used_index_merge: can_index_merge,
+        docs_batches,
+        dropped_rows,
+        docs_passthrough_inputs,
+        concat_order: output_is_concat,
+        docs_sliced_windows: 0,
+        docs_failopen_chunks: 0,
+        terms_from_columns: false,
+        perf: MergePerfStats::default(),
+    }))
+}
+
+fn v4_inputs_dtype_compatible(docs: &[VixDocs]) -> bool {
+    let mut seen: FastHashMap<&str, vortex_index::v4::meta::ColDType> = FastHashMap::default();
+    let mut page_rows = None;
+    let mut block_rows = None;
+    for d in docs {
+        let Some(v4) = d.as_v4() else {
+            return false;
+        };
+        let m = v4.meta();
+        if let Some(pr) = page_rows {
+            if m.page_rows != pr {
+                return false;
+            }
+        } else {
+            page_rows = Some(m.page_rows);
+        }
+        if let Some(br) = block_rows {
+            if m.source_block_rows != br {
+                return false;
+            }
+        } else {
+            block_rows = Some(m.source_block_rows);
+        }
+        for col in &m.columns {
+            if let Some(&prev) = seen.get(col.name.as_ref()) {
+                if prev != col.dtype {
+                    return false;
+                }
+            } else {
+                seen.insert(col.name.as_ref(), col.dtype);
+            }
+        }
+    }
+    true
+}
+
+fn widen_batch_to_schema(
+    batch: &RecordBatch,
+    target_schema: &SchemaRef,
+) -> Result<RecordBatch, anyhow::Error> {
+    let n = batch.num_rows();
+    let mut cols: Vec<ArrayRef> = Vec::with_capacity(target_schema.fields().len());
+    let cast_opts = arrow::compute::CastOptions {
+        safe: true,
+        ..Default::default()
+    };
+    for f in target_schema.fields() {
+        if let Ok(idx) = batch.schema().index_of(f.name()) {
+            let col = batch.column(idx);
+            if col.data_type() == f.data_type() {
+                cols.push(Arc::clone(col));
+            } else {
+                cols.push(arrow::compute::cast_with_options(
+                    col.as_ref(),
+                    f.data_type(),
+                    &cast_opts,
+                )?);
+            }
+        } else {
+            cols.push(arrow::array::new_null_array(f.data_type(), n));
+        }
+    }
+    Ok(RecordBatch::try_new(Arc::clone(target_schema), cols)?)
+}
+
 fn rebuild_over_sources(
     inputs: &[MergeInput],
     sources: &[MergeSource],
@@ -5366,6 +5954,10 @@ fn rebuild_over_sources_admitted(
     sources: &[MergeSource],
     plan: &MergePlan,
 ) -> Result<MergedCoreFile, anyhow::Error> {
+    if get_config().common.vix_data_format_version == 4 && !plan.store_original {
+        return merge_core_files_v4(inputs, sources, None, plan, false)?
+            .ok_or_else(|| anyhow::anyhow!("v4 rebuild unexpectedly deferred"));
+    }
     let timestamps = read_timestamp_columns(inputs, sources, plan.cancellation.as_ref())?;
     let dropped_rows = count_degenerate_ts_rows(&timestamps);
     let timestamps: Vec<Int64Array> = if dropped_rows == 0 {
@@ -8537,8 +9129,8 @@ mod tests {
                 assert!(reason.contains("request_route"), "{reason}");
                 assert!(reason.contains("bloom-only"), "{reason}");
             }
-            CoreFileStatus::Current => {
-                panic!("stale AUTO bloom-only marker must require a rebuild")
+            other => {
+                panic!("stale AUTO bloom-only marker must require a rebuild, got {other:?}")
             }
         }
 
@@ -8692,8 +9284,8 @@ mod tests {
                 assert!(reason.contains("events"), "{reason}");
                 assert!(reason.contains("bloom-only"), "{reason}");
             }
-            CoreFileStatus::Current => {
-                panic!("the stale ordinary-string AUTO marker must require a rebuild")
+            other => {
+                panic!("the stale ordinary-string AUTO marker must require a rebuild, got {other:?}")
             }
         }
 
@@ -16459,5 +17051,1186 @@ mod tests {
                 "{context}: the healed output must classify Current"
             );
         }
+    }
+
+    static V4_E2E_CONFIG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// End-to-end verification of `ZO_VIX_DATA_FORMAT_VERSION=4` through
+    /// `core_writer`: L0 build (indexed & index-off), v4+v4 zero-decode
+    /// passthrough merge (with schema drift + index merge), mixed v3+v4 merge,
+    /// `VixReader` sidecar-first open, `classify_core_file`, and `repack_sidecar`.
+    #[tokio::test]
+    async fn v4_l0_build_compaction_passthrough_mixed_v3_v4_and_sidecar_heal_e2e() {
+        let _cfg_lock = V4_E2E_CONFIG_LOCK.lock().await;
+        assert_default_index_policy();
+        struct V4ConfigGuard {
+            prev: Arc<config::config::Config>,
+        }
+        impl Drop for V4ConfigGuard {
+            fn drop(&mut self) {
+                config::config::CONFIG.store(Arc::clone(&self.prev));
+            }
+        }
+        let prev = config::config::CONFIG.load_full();
+        let mut v4_cfg = config::config::init();
+        v4_cfg.common.vix_data_format_version = 4;
+        config::config::CONFIG.store(Arc::new(v4_cfg));
+        let _guard = V4ConfigGuard { prev };
+
+        let result_bytes = |r: &CoreFileResult| -> bytes::Bytes {
+            if !r.data.is_empty() {
+                bytes::Bytes::copy_from_slice(&r.data)
+            } else {
+                bytes::Bytes::from(r.output.as_ref().unwrap().to_bytes().unwrap())
+            }
+        };
+
+        let make_batch = |n: usize, ts_hi: i64, svc_prefix: &str, with_extra: bool| {
+            let ts: Vec<i64> = (0..n).map(|i| ts_hi - (i as i64) * 10).collect();
+            let svc: Vec<String> = (0..n)
+                .map(|i| format!("{svc_prefix}-{}", i % 4))
+                .collect();
+            let code: Vec<i64> = (0..n).map(|i| 200 + (i % 5) as i64).collect();
+            let mut fields = vec![
+                Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
+                Field::new("svc", DataType::Utf8, true),
+                Field::new("code", DataType::Int64, true),
+            ];
+            let mut cols: Vec<ArrayRef> = vec![
+                Arc::new(Int64Array::from(ts)),
+                Arc::new(StringArray::from(svc)),
+                Arc::new(Int64Array::from(code)),
+            ];
+            if with_extra {
+                fields.push(Field::new("extra", DataType::Utf8, true));
+                let extra: Vec<Option<&str>> = (0..n)
+                    .map(|i| if i % 2 == 0 { Some("e-hit") } else { None })
+                    .collect();
+                cols.push(Arc::new(StringArray::from(extra)));
+            }
+            RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).unwrap()
+        };
+
+        // 1. Indexed L0 v4 build (5,000 rows, file A without `extra`, file B with `extra`)
+        let b1 = make_batch(5_000, 200_000, "alpha", false);
+        let r1 = write_core_file_from_sorted_batch(
+            "v4-l0-a",
+            StreamType::Logs,
+            b1,
+            &[],
+            &[],
+            false,
+            0,
+        )
+        .await
+        .unwrap();
+        let r1_bytes = result_bytes(&r1);
+        let r1_idx = r1.index.clone().map(bytes::Bytes::from);
+        assert!(r1_idx.is_some(), "Logs L0 v4 file should carry .vxi sidecar");
+        let docs1 = VixDocs::open_ranged(vortex_index::BytesRangeSource::new("a.vix", r1_bytes.clone()))
+            .unwrap();
+        assert!(docs1.as_v4().is_some(), "L0 output must be Format Version 4");
+        assert_eq!(docs1.row_count(), 5_000);
+
+        // Verify both sidecar-first=true and sidecar-first=false opens on v4 + .vxi
+        for sidecar_first in [true, false] {
+            let rdr = VixReader::open_ranged_with_index_sidecar_first(
+                vortex_index::BytesRangeSource::new("a.vix", r1_bytes.clone()),
+                r1_idx
+                    .as_ref()
+                    .map(|b| vortex_index::BytesRangeSource::new("a.vxi", b.clone())),
+                sidecar_first,
+            )
+            .unwrap();
+            assert!(rdr.has_index());
+            assert_eq!(rdr.row_count(), 5_000);
+            assert_eq!(
+                matching_docs(&rdr, &exact("svc", "alpha-0")).len(),
+                1_250,
+                "sidecar_first={sidecar_first} term query must match exact rows"
+            );
+        }
+
+        let b2 = make_batch(5_000, 100_000, "beta", true);
+        let r2 = write_core_file_from_sorted_batch(
+            "v4-l0-b",
+            StreamType::Logs,
+            b2,
+            &[],
+            &[],
+            false,
+            0,
+        )
+        .await
+        .unwrap();
+        let r2_bytes = result_bytes(&r2);
+        let r2_idx = r2.index.clone().map(bytes::Bytes::from);
+
+        // 2. Index-off L0 v4 build (`StreamType::Metrics`)
+        let bm = make_batch(256, 50_000, "met", false);
+        let rm = write_core_file_from_sorted_batch(
+            "v4-l0-m",
+            StreamType::Metrics,
+            bm,
+            &[],
+            &[],
+            false,
+            0,
+        )
+        .await
+        .unwrap();
+        let rm_bytes = result_bytes(&rm);
+        assert!(rm.index.is_none());
+        assert!(
+            VixDocs::open_ranged(vortex_index::BytesRangeSource::new("m.vix", rm_bytes.clone()))
+                .unwrap()
+                .as_v4()
+                .is_some()
+        );
+
+        // 3. Compaction merge of two 5,000-row v4 files -> zero-decode passthrough + index merge
+        let latest_schema = Schema::new(vec![
+            Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
+            Field::new("svc", DataType::Utf8, true),
+            Field::new("code", DataType::Int64, true),
+            Field::new("extra", DataType::Utf8, true),
+        ]);
+        let inputs: Vec<(String, BuiltPair)> = vec![
+            ("a.vix".to_string(), (r1_bytes.clone(), r1_idx.clone())),
+            ("b.vix".to_string(), (r2_bytes.clone(), r2_idx.clone())),
+        ];
+        let merged = merge_core_files(
+            StreamType::Logs,
+            &as_inputs(&inputs),
+            &latest_schema,
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(merged.stats.row_count, 10_000);
+        assert!(merged.used_index_merge, "v4+v4 merge should merge sidecar indexes");
+        assert_eq!(
+            merged.docs_passthrough_inputs, 2,
+            "avg_rows=5000 >= 4096 must take zero-decode v4 passthrough"
+        );
+        let merged_bytes = bytes::Bytes::from(merged.output.to_bytes().unwrap());
+        let merged_idx = merged.index.clone().map(bytes::Bytes::from).unwrap();
+        let merged_docs = VixDocs::open_ranged(vortex_index::BytesRangeSource::new(
+            "merged.vix",
+            merged_bytes.clone(),
+        ))
+        .unwrap();
+        assert!(merged_docs.as_v4().is_some());
+        let merged_reader = VixReader::open_ranged_with_index_sidecar_first(
+            vortex_index::BytesRangeSource::new("merged.vix", merged_bytes.clone()),
+            Some(vortex_index::BytesRangeSource::new(
+                "merged.vxi",
+                merged_idx.clone(),
+            )),
+            true,
+        )
+        .unwrap();
+        assert_eq!(merged_reader.row_count(), 10_000);
+        assert_eq!(matching_docs(&merged_reader, &exact("svc", "alpha-1")).len(), 1_250);
+        assert_eq!(matching_docs(&merged_reader, &exact("svc", "beta-2")).len(), 1_250);
+        assert_eq!(matching_docs(&merged_reader, &exact("extra", "e-hit")).len(), 2_500);
+        assert!(matches!(
+            classify_core_file(
+                StreamType::Logs,
+                "merged.vix",
+                vortex_index::BytesRangeSource::new("merged.vix", merged_bytes.clone()),
+                Some(vortex_index::BytesRangeSource::new(
+                    "merged.vxi",
+                    merged_idx.clone(),
+                )),
+                &latest_schema,
+                &[],
+                &[],
+            ),
+            Ok(CoreFileStatus::Current)
+        ));
+        // Verify `repack_sidecar` succeeds on a v4 data object + .vxi sidecar
+        let repacked = vortex_index::repack_sidecar(
+            vortex_index::BytesRangeSource::new("merged.vix", merged_bytes.clone()),
+            vortex_index::BytesRangeSource::new("merged.vxi", merged_idx.clone()),
+            &vortex_index::SidecarRepackOptions {
+                sidecar_tail_zstd: true,
+                sidecar_meta_fb: true,
+                sidecar_meta_only: true,
+                auto_bloom: vortex_index::bloom::AutoBloomPolicy::default(),
+                bloom_fpp: 0.01,
+            },
+        )
+        .unwrap();
+        assert_eq!(repacked.row_count, 10_000);
+
+        // 4. Mixed v3 + v4 compaction merge -> re-encodes cleanly into v4
+        let v3_pair = build_core_file(
+            vec![
+                Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
+                Field::new("svc", DataType::Utf8, true),
+                Field::new("code", DataType::Int64, true),
+            ],
+            vec![
+                Arc::new(Int64Array::from(vec![300_000, 299_000])),
+                Arc::new(StringArray::from(vec!["legacy-v3", "alpha-0"])),
+                Arc::new(Int64Array::from(vec![200, 201])),
+            ],
+            &[],
+            None,
+        );
+        let mixed_inputs: Vec<(String, BuiltPair)> = vec![
+            ("v3.vix".to_string(), v3_pair),
+            ("v4.vix".to_string(), (r1_bytes.clone(), r1_idx.clone())),
+        ];
+        let mixed = merge_core_files(
+            StreamType::Logs,
+            &as_inputs(&mixed_inputs),
+            &latest_schema,
+            &[],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(mixed.stats.row_count, 5_002);
+        assert_eq!(mixed.docs_passthrough_inputs, 0, "mixed v3+v4 must compact-reencode");
+        let mixed_bytes = bytes::Bytes::from(mixed.output.to_bytes().unwrap());
+        let mixed_idx = mixed.index.clone().map(bytes::Bytes::from).unwrap();
+        assert!(
+            VixDocs::open_ranged(vortex_index::BytesRangeSource::new(
+                "mixed.vix",
+                mixed_bytes.clone()
+            ))
+            .unwrap()
+            .as_v4()
+            .is_some()
+        );
+        let mixed_reader = VixReader::open_ranged_with_index_sidecar_first(
+            vortex_index::BytesRangeSource::new("mixed.vix", mixed_bytes),
+            Some(vortex_index::BytesRangeSource::new("mixed.vxi", mixed_idx)),
+            true,
+        )
+        .unwrap();
+        assert_eq!(matching_docs(&mixed_reader, &exact("svc", "legacy-v3")).len(), 1);
+        assert_eq!(matching_docs(&mixed_reader, &exact("svc", "alpha-0")).len(), 1_251);
+    }
+
+    /// End-to-end verification of `ZO_VIX_DATA_FORMAT_VERSION=4` + `ZO_VIX_INDEX_FORMAT_VERSION=2`:
+    /// L0 build (v4 data + vxi2 sidecar), v4 zero-decode passthrough + vxi2 index merge,
+    /// mixed v3/vxi1 + v4/vxi2 compaction merge, sidecar-only heal producing vxi2, and
+    /// `classify_core_file == CoreFileStatus::Current` (confirming no false rebuild loops!).
+    #[tokio::test]
+    async fn v4_plus_vxi_v2_l0_compaction_mixed_and_sidecar_heal_e2e() {
+        let _cfg_lock = V4_E2E_CONFIG_LOCK.lock().await;
+        assert_default_index_policy();
+        struct ConfigGuard {
+            prev: Arc<config::config::Config>,
+        }
+        impl Drop for ConfigGuard {
+            fn drop(&mut self) {
+                config::config::CONFIG.store(Arc::clone(&self.prev));
+            }
+        }
+        let prev = config::config::CONFIG.load_full();
+        let mut cfg = config::config::init();
+        cfg.common.vix_data_format_version = 4;
+        cfg.common.vix_index_format_version = 2;
+        cfg.limit.vix_sidecar_tail_zstd = true;
+        cfg.limit.vix_sidecar_meta_fb = true;
+        cfg.limit.vix_sidecar_meta_only = true;
+        config::config::CONFIG.store(Arc::new(cfg));
+        let _guard = ConfigGuard { prev };
+
+        let result_bytes = |r: &CoreFileResult| -> bytes::Bytes {
+            if !r.data.is_empty() {
+                bytes::Bytes::copy_from_slice(&r.data)
+            } else {
+                bytes::Bytes::from(r.output.as_ref().unwrap().to_bytes().unwrap())
+            }
+        };
+        let make_batch = |n: usize, ts_hi: i64, svc_prefix: &str| {
+            let ts: Vec<i64> = (0..n).map(|i| ts_hi - (i as i64) * 10).collect();
+            let svc: Vec<String> = (0..n)
+                .map(|i| format!("{svc_prefix}-{}", i % 4))
+                .collect();
+            let env: Vec<&str> = (0..n)
+                .map(|i| if i % 20 == 0 { "stage" } else { "prod" })
+                .collect();
+            let tid: Vec<String> = (0..n).map(|i| format!("t-{svc_prefix}-{i:06}")).collect();
+            let fields = vec![
+                Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
+                Field::new("svc", DataType::Utf8, true),
+                Field::new("env", DataType::Utf8, true),
+                Field::new("tid", DataType::Utf8, true),
+            ];
+            let cols: Vec<ArrayRef> = vec![
+                Arc::new(Int64Array::from(ts)),
+                Arc::new(StringArray::from(svc)),
+                Arc::new(StringArray::from(env)),
+                Arc::new(StringArray::from(tid)),
+            ];
+            RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).unwrap()
+        };
+
+        // 1. L0 v4 + vxi2 builds
+        let r1 = write_core_file_from_sorted_batch(
+            "v4-vxi2-a",
+            StreamType::Logs,
+            make_batch(5_000, 200_000, "alpha"),
+            &[],
+            &[],
+            false,
+            0,
+        )
+        .await
+        .unwrap();
+        let r1_data = result_bytes(&r1);
+        let r1_idx = bytes::Bytes::from(r1.index.clone().expect("vxi2 sidecar"));
+        let rdr1 = VixReader::open_ranged_with_index_sidecar_first(
+            vortex_index::BytesRangeSource::new("a.vix", r1_data.clone()),
+            Some(vortex_index::BytesRangeSource::new("a.vxi", r1_idx.clone())),
+            true,
+        )
+        .unwrap();
+        assert!(rdr1.is_v4());
+        assert_eq!(rdr1.layout_gen(), 3, "L0 sidecar must be vxi v2 (layout_gen=3)");
+        assert_eq!(matching_docs(&rdr1, &exact("svc", "alpha-0")).len(), 1_250);
+        assert_eq!(matching_docs(&rdr1, &exact("tid", "t-alpha-002345")).len(), 1);
+
+        let r2 = write_core_file_from_sorted_batch(
+            "v4-vxi2-b",
+            StreamType::Logs,
+            make_batch(5_000, 100_000, "beta"),
+            &[],
+            &[],
+            false,
+            0,
+        )
+        .await
+        .unwrap();
+        let r2_data = result_bytes(&r2);
+        let r2_idx = bytes::Bytes::from(r2.index.clone().expect("vxi2 sidecar"));
+
+        // 2. Zero-decode v4 passthrough + vxi2 parallel k-way compaction merge
+        let schema = Schema::new(vec![
+            Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
+            Field::new("svc", DataType::Utf8, true),
+            Field::new("env", DataType::Utf8, true),
+            Field::new("tid", DataType::Utf8, true),
+        ]);
+        let inputs: Vec<(String, BuiltPair)> = vec![
+            ("a.vix".into(), (r1_data.clone(), Some(r1_idx.clone()))),
+            ("b.vix".into(), (r2_data.clone(), Some(r2_idx.clone()))),
+        ];
+        let merged = merge_core_files(StreamType::Logs, &as_inputs(&inputs), &schema, &[], &[])
+            .unwrap();
+        assert_eq!(merged.stats.row_count, 10_000);
+        assert!(merged.used_index_merge);
+        assert_eq!(merged.docs_passthrough_inputs, 2);
+        let m_data = bytes::Bytes::from(merged.output.to_bytes().unwrap());
+        let m_idx = bytes::Bytes::from(merged.index.clone().expect("merged vxi2"));
+        let m_rdr = VixReader::open_ranged_with_index_sidecar_first(
+            vortex_index::BytesRangeSource::new("m.vix", m_data.clone()),
+            Some(vortex_index::BytesRangeSource::new("m.vxi", m_idx.clone())),
+            true,
+        )
+        .unwrap();
+        assert!(m_rdr.is_v4());
+        assert_eq!(m_rdr.layout_gen(), 3);
+        assert_eq!(matching_docs(&m_rdr, &exact("svc", "alpha-2")).len(), 1_250);
+        assert_eq!(matching_docs(&m_rdr, &exact("svc", "beta-3")).len(), 1_250);
+        assert_eq!(matching_docs(&m_rdr, &exact("env", "prod")).len(), 9_500);
+        assert!(matches!(
+            classify_core_file(
+                StreamType::Logs,
+                "m.vix",
+                vortex_index::BytesRangeSource::new("m.vix", m_data.clone()),
+                Some(vortex_index::BytesRangeSource::new("m.vxi", m_idx.clone())),
+                &schema,
+                &[],
+                &[],
+            ),
+            Ok(CoreFileStatus::Current)
+        ));
+
+        // 3. Mixed legacy (v3 + vxi1) + new (v4 + vxi2) compaction merge -> v4 + vxi2
+        let legacy_pair = build_core_file(
+            vec![
+                Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
+                Field::new("svc", DataType::Utf8, true),
+                Field::new("env", DataType::Utf8, true),
+                Field::new("tid", DataType::Utf8, true),
+            ],
+            vec![
+                Arc::new(Int64Array::from(vec![300_000, 299_000])),
+                Arc::new(StringArray::from(vec!["legacy-v1", "alpha-0"])),
+                Arc::new(StringArray::from(vec!["prod", "prod"])),
+                Arc::new(StringArray::from(vec!["t-leg-0", "t-leg-1"])),
+            ],
+            &[],
+            None,
+        );
+        let mixed_inputs: Vec<(String, BuiltPair)> = vec![
+            ("leg.vix".into(), legacy_pair),
+            ("v4.vix".into(), (r1_data.clone(), Some(r1_idx.clone()))),
+        ];
+        let mixed = merge_core_files(
+            StreamType::Logs,
+            &as_inputs(&mixed_inputs),
+            &schema,
+            &[],
+            &[],
+        )
+        .unwrap();
+        let mx_data = bytes::Bytes::from(mixed.output.to_bytes().unwrap());
+        let mx_idx = bytes::Bytes::from(mixed.index.clone().expect("mixed vxi2"));
+        let mx_rdr = VixReader::open_ranged_with_index_sidecar_first(
+            vortex_index::BytesRangeSource::new("mx.vix", mx_data),
+            Some(vortex_index::BytesRangeSource::new("mx.vxi", mx_idx)),
+            true,
+        )
+        .unwrap();
+        assert!(mx_rdr.is_v4());
+        assert_eq!(mx_rdr.layout_gen(), 3);
+        assert_eq!(matching_docs(&mx_rdr, &exact("svc", "legacy-v1")).len(), 1);
+        assert_eq!(matching_docs(&mx_rdr, &exact("svc", "alpha-0")).len(), 1_251);
+
+        // 4. Sidecar-only heal on untouched v4 data object -> emits vxi2 (`layout_gen = 3`)!
+        let heal_in: Vec<(String, BuiltPair)> = vec![("a.vix".into(), (r1_data.clone(), None))];
+        let heal_inputs = as_inputs(&heal_in);
+        let healed_idx = match rebuild_core_file_sidecar(
+            StreamType::Logs,
+            &heal_inputs[0],
+            &schema,
+            &[],
+            &[],
+        )
+        .unwrap()
+        {
+            SidecarHealOutcome::Rebuilt { index, .. } => bytes::Bytes::from(index),
+            other => panic!("expected SidecarHealOutcome::Rebuilt, got {other:?}"),
+        };
+        let h_rdr = VixReader::open_ranged_with_index_sidecar_first(
+            vortex_index::BytesRangeSource::new("a.vix", r1_data),
+            Some(vortex_index::BytesRangeSource::new("a.vxi", healed_idx)),
+            true,
+        )
+        .unwrap();
+        assert_eq!(h_rdr.layout_gen(), 3);
+        assert_eq!(matching_docs(&h_rdr, &exact("svc", "alpha-0")).len(), 1_250);
+        assert_eq!(matching_docs(&h_rdr, &exact("tid", "t-alpha-002345")).len(), 1);
+    }
+
+    /// Full write + merge E2E verification with `ZO_VIX_V4_META_VERSION=2` and
+    /// `ZO_VIX_INDEX_FORMAT_VERSION=2`:
+    /// 1. L0 build with `meta_version=1` (existing .234 file) and `meta_version=2`
+    ///    (including native `Utf8View` input batches, FTS, and bloom-only fields);
+    /// 2. Zero-decode passthrough compaction of mixed `[v1, v2, v2(widened)]` -> `v2` + `vxi2`,
+    ///    verifying `classify_core_file == Current`, exact index + columnar + `_source` parity;
+    /// 3. Re-encode compaction of mixed `[legacy v3, v4(v2)]` and tiny slivers -> `v2` + `vxi2`;
+    /// 4. Sidecar-only heal + `repack_sidecar` over `v4(meta v2)` files.
+    #[tokio::test]
+    async fn v4_meta_v2_plus_vxi_v2_l0_mixed_v1_v2_v3_compaction_and_heal_e2e() {
+        let _cfg_lock = V4_E2E_CONFIG_LOCK.lock().await;
+        assert_default_index_policy();
+        struct ConfigGuard {
+            prev: Arc<config::config::Config>,
+        }
+        impl Drop for ConfigGuard {
+            fn drop(&mut self) {
+                config::config::CONFIG.store(Arc::clone(&self.prev));
+            }
+        }
+        let prev = config::config::CONFIG.load_full();
+        let set_meta_ver = |meta_ver: usize| {
+            let mut cfg = config::config::init();
+            cfg.common.vix_data_format_version = 4;
+            cfg.common.vix_index_format_version = 2;
+            cfg.common.vix_v4_meta_version = meta_ver;
+            cfg.limit.vix_sidecar_tail_zstd = true;
+            cfg.limit.vix_sidecar_meta_fb = true;
+            cfg.limit.vix_sidecar_meta_only = true;
+            config::config::CONFIG.store(Arc::new(cfg));
+        };
+        set_meta_ver(1);
+        let _guard = ConfigGuard { prev };
+
+        let result_bytes = |r: &CoreFileResult| -> bytes::Bytes {
+            if !r.data.is_empty() {
+                bytes::Bytes::copy_from_slice(&r.data)
+            } else {
+                bytes::Bytes::from(r.output.as_ref().unwrap().to_bytes().unwrap())
+            }
+        };
+        let fts_fields = vec!["body".to_string()];
+        let bloom_fields = vec!["tid".to_string()];
+
+        let make_batch =
+            |n: usize, ts_hi: i64, prefix: &str, use_utf8_view: bool, with_extra: bool| {
+                let ts: Vec<i64> = (0..n).map(|i| ts_hi - (i as i64) * 10).collect();
+                let svc: Vec<String> = (0..n).map(|i| format!("{prefix}-svc-{}", i % 4)).collect();
+                let body: Vec<String> = (0..n)
+                    .map(|i| {
+                        if i % 10 == 0 {
+                            format!("upstream error timeout in {prefix} req_{i}")
+                        } else {
+                            format!("ok request {prefix} seq_{i}")
+                        }
+                    })
+                    .collect();
+                let tid: Vec<String> = (0..n).map(|i| format!("tid-{prefix}-{i:06}")).collect();
+                let str_dt = if use_utf8_view {
+                    DataType::Utf8View
+                } else {
+                    DataType::Utf8
+                };
+                let make_str = |vals: Vec<String>| -> ArrayRef {
+                    if use_utf8_view {
+                        Arc::new(StringViewArray::from(vals))
+                    } else {
+                        Arc::new(StringArray::from(vals))
+                    }
+                };
+                let mut fields = vec![
+                    Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
+                    Field::new("svc", str_dt.clone(), true),
+                    Field::new("body", str_dt.clone(), true),
+                    Field::new("tid", str_dt.clone(), true),
+                ];
+                let mut cols: Vec<ArrayRef> = vec![
+                    Arc::new(Int64Array::from(ts)),
+                    make_str(svc),
+                    make_str(body),
+                    make_str(tid),
+                ];
+                if with_extra {
+                    fields.push(Field::new("extra_v2", str_dt, true));
+                    let extra: Vec<Option<String>> = (0..n)
+                        .map(|i| (i % 5 == 0).then(|| format!("ext-{prefix}-{i}")))
+                        .collect();
+                    if use_utf8_view {
+                        cols.push(Arc::new(StringViewArray::from(extra)));
+                    } else {
+                        cols.push(Arc::new(StringArray::from(extra)));
+                    }
+                }
+                RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).unwrap()
+            };
+
+        // 1a. L0 v4(meta_version=1) simulating existing .234 files on S3.
+        let r_v1 = write_core_file_from_sorted_batch(
+            "v4-mv1",
+            StreamType::Logs,
+            make_batch(5_000, 300_000, "oldv1", false, false),
+            &fts_fields,
+            &bloom_fields,
+            false,
+            0,
+        )
+        .await
+        .unwrap();
+        let v1_data = result_bytes(&r_v1);
+        let v1_idx = bytes::Bytes::from(r_v1.index.clone().expect("v1 sidecar"));
+        let d_v1 = VixDocs::open_ranged(vortex_index::BytesRangeSource::new("v1.vix", v1_data.clone()))
+            .unwrap();
+        assert_eq!(d_v1.as_v4().unwrap().meta().meta_version, vortex_index::META_VERSION_V1);
+
+        // 1b. Switch to `ZO_VIX_V4_META_VERSION=2` and write L0 files (including native Utf8View input!).
+        set_meta_ver(2);
+        let r_v2a = write_core_file_from_sorted_batch(
+            "v4-mv2-a",
+            StreamType::Logs,
+            make_batch(5_000, 200_000, "v2a", true, false),
+            &fts_fields,
+            &bloom_fields,
+            false,
+            0,
+        )
+        .await
+        .unwrap();
+        let v2a_data = result_bytes(&r_v2a);
+        let v2a_idx = bytes::Bytes::from(r_v2a.index.clone().expect("v2a sidecar"));
+        let d_v2a = VixDocs::open_ranged(vortex_index::BytesRangeSource::new("v2a.vix", v2a_data.clone()))
+            .unwrap();
+        assert_eq!(d_v2a.as_v4().unwrap().meta().meta_version, vortex_index::META_VERSION_V2);
+
+        let r_v2b = write_core_file_from_sorted_batch(
+            "v4-mv2-b",
+            StreamType::Logs,
+            make_batch(5_000, 100_000, "v2b", false, true),
+            &fts_fields,
+            &bloom_fields,
+            false,
+            0,
+        )
+        .await
+        .unwrap();
+        let v2b_data = result_bytes(&r_v2b);
+        let v2b_idx = bytes::Bytes::from(r_v2b.index.clone().expect("v2b sidecar"));
+        let d_v2b = VixDocs::open_ranged(vortex_index::BytesRangeSource::new("v2b.vix", v2b_data.clone()))
+            .unwrap();
+        assert_eq!(d_v2b.as_v4().unwrap().meta().meta_version, vortex_index::META_VERSION_V2);
+
+        // 2. Zero-decode passthrough compaction of mixed [v1, v2a, v2b(widened)] -> v2 + vxi2!
+        let latest_schema = Schema::new(vec![
+            Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
+            Field::new("svc", DataType::Utf8, true),
+            Field::new("body", DataType::Utf8, true),
+            Field::new("tid", DataType::Utf8, true),
+            Field::new("extra_v2", DataType::Utf8, true),
+        ]);
+        let passthrough_in: Vec<(String, BuiltPair)> = vec![
+            ("v1.vix".into(), (v1_data.clone(), Some(v1_idx.clone()))),
+            ("v2a.vix".into(), (v2a_data.clone(), Some(v2a_idx.clone()))),
+            ("v2b.vix".into(), (v2b_data.clone(), Some(v2b_idx.clone()))),
+        ];
+        let merged = merge_core_files(
+            StreamType::Logs,
+            &as_inputs(&passthrough_in),
+            &latest_schema,
+            &fts_fields,
+            &bloom_fields,
+        )
+        .unwrap();
+        assert_eq!(merged.stats.row_count, 15_000);
+        assert!(merged.used_index_merge, "v1+v2+v2 merge must reuse sidecar index merge");
+        assert_eq!(
+            merged.docs_passthrough_inputs, 3,
+            "mixed meta_v1 + meta_v2 >= 4096 rows must take zero-decode passthrough"
+        );
+        let m_data = bytes::Bytes::from(merged.output.to_bytes().unwrap());
+        let m_idx = bytes::Bytes::from(merged.index.clone().expect("merged vxi2"));
+        let m_docs = VixDocs::open_ranged(vortex_index::BytesRangeSource::new("m.vix", m_data.clone()))
+            .unwrap();
+        assert_eq!(
+            m_docs.as_v4().unwrap().meta().meta_version,
+            vortex_index::META_VERSION_V2,
+            "passthrough merge under ZO_VIX_V4_META_VERSION=2 must upgrade output to META_VERSION_V2"
+        );
+        // Verify every row's `_source` and widened `extra_v2` via columnar scan on merged v2!
+        let mut scanned_rows = 0usize;
+        let mut extra_non_null = 0usize;
+        m_docs
+            .scan_docs(
+                Some(&[
+                    TIMESTAMP_COL_NAME.to_string(),
+                    "extra_v2".to_string(),
+                    SOURCE_COL_NAME.to_string(),
+                ]),
+                None,
+                None,
+                &mut |batch| {
+                    scanned_rows += batch.num_rows();
+                    let ext = batch.column(1);
+                    extra_non_null += ext.len() - ext.null_count();
+                    let src = batch
+                        .column(2)
+                        .as_any()
+                        .downcast_ref::<StringViewArray>()
+                        .expect("v4 _source must be StringViewArray");
+                    assert_eq!(src.null_count(), 0);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(scanned_rows, 15_000);
+        assert_eq!(extra_non_null, 1_000);
+
+        let m_rdr = VixReader::open_ranged_with_index_sidecar_first(
+            vortex_index::BytesRangeSource::new("m.vix", m_data.clone()),
+            Some(vortex_index::BytesRangeSource::new("m.vxi", m_idx.clone())),
+            true,
+        )
+        .unwrap();
+        assert_eq!(m_rdr.layout_gen(), 3);
+        assert_eq!(matching_docs(&m_rdr, &exact("svc", "oldv1-svc-0")).len(), 1_250);
+        assert_eq!(matching_docs(&m_rdr, &exact("svc", "v2a-svc-2")).len(), 1_250);
+        assert_eq!(matching_docs(&m_rdr, &exact("svc", "v2b-svc-3")).len(), 1_250);
+        assert!(matches!(
+            classify_core_file(
+                StreamType::Logs,
+                "m.vix",
+                vortex_index::BytesRangeSource::new("m.vix", m_data.clone()),
+                Some(vortex_index::BytesRangeSource::new("m.vxi", m_idx.clone())),
+                &latest_schema,
+                &fts_fields,
+                &bloom_fields,
+            ),
+            Ok(CoreFileStatus::Current)
+        ));
+
+        // 3. Re-encode compaction path: mixed [legacy v3, v4(v2)] + tiny slivers -> emits v2 + vxi2!
+        let v3_pair = build_core_file(
+            vec![
+                Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
+                Field::new("svc", DataType::Utf8, true),
+                Field::new("body", DataType::Utf8, true),
+                Field::new("tid", DataType::Utf8, true),
+            ],
+            vec![
+                Arc::new(Int64Array::from(vec![400_000, 399_000])),
+                Arc::new(StringArray::from(vec!["leg-v3", "v2a-svc-0"])),
+                Arc::new(StringArray::from(vec!["upstream error legacy", "ok"])),
+                Arc::new(StringArray::from(vec!["tid-leg-0", "tid-leg-1"])),
+            ],
+            &fts_fields,
+            None,
+        );
+        let reenc_in: Vec<(String, BuiltPair)> = vec![
+            ("leg.vix".into(), v3_pair),
+            ("v2a.vix".into(), (v2a_data.clone(), Some(v2a_idx.clone()))),
+        ];
+        let reenc = merge_core_files(
+            StreamType::Logs,
+            &as_inputs(&reenc_in),
+            &latest_schema,
+            &fts_fields,
+            &bloom_fields,
+        )
+        .unwrap();
+        assert_eq!(reenc.stats.row_count, 5_002);
+        assert_eq!(reenc.docs_passthrough_inputs, 0, "mixed v3+v4 must re-encode");
+        let re_data = bytes::Bytes::from(reenc.output.to_bytes().unwrap());
+        let re_idx = bytes::Bytes::from(reenc.index.clone().expect("reenc vxi2"));
+        let re_docs = VixDocs::open_ranged(vortex_index::BytesRangeSource::new("re.vix", re_data.clone()))
+            .unwrap();
+        assert_eq!(re_docs.as_v4().unwrap().meta().meta_version, vortex_index::META_VERSION_V2);
+        let re_rdr = VixReader::open_ranged_with_index_sidecar_first(
+            vortex_index::BytesRangeSource::new("re.vix", re_data),
+            Some(vortex_index::BytesRangeSource::new("re.vxi", re_idx)),
+            true,
+        )
+        .unwrap();
+        assert_eq!(re_rdr.layout_gen(), 3);
+        assert_eq!(matching_docs(&re_rdr, &exact("svc", "leg-v3")).len(), 1);
+        assert_eq!(matching_docs(&re_rdr, &exact("svc", "v2a-svc-0")).len(), 1_251);
+
+        // 4. Sidecar heal & repack on untouched merged `META_VERSION_V2` data file!
+        let heal_in: Vec<(String, BuiltPair)> = vec![("m.vix".into(), (m_data.clone(), None))];
+        let heal_inputs = as_inputs(&heal_in);
+        let healed_idx = match rebuild_core_file_sidecar(
+            StreamType::Logs,
+            &heal_inputs[0],
+            &latest_schema,
+            &fts_fields,
+            &bloom_fields,
+        )
+        .unwrap()
+        {
+            SidecarHealOutcome::Rebuilt { index, .. } => bytes::Bytes::from(index),
+            other => panic!("expected SidecarHealOutcome::Rebuilt, got {other:?}"),
+        };
+        let h_rdr = VixReader::open_ranged_with_index_sidecar_first(
+            vortex_index::BytesRangeSource::new("m.vix", m_data.clone()),
+            Some(vortex_index::BytesRangeSource::new("m.vxi", healed_idx.clone())),
+            true,
+        )
+        .unwrap();
+        assert_eq!(h_rdr.layout_gen(), 3);
+        assert_eq!(h_rdr.row_count(), 15_000);
+        assert_eq!(matching_docs(&h_rdr, &exact("svc", "v2a-svc-2")).len(), 1_250);
+
+        // `repack_sidecar` intentionally rejects already-v2 (`layout_gen = 3`) sidecars.
+        let repack_err = vortex_index::repack_sidecar(
+            vortex_index::BytesRangeSource::new("m.vix", m_data),
+            vortex_index::BytesRangeSource::new("m.vxi", healed_idx),
+            &vortex_index::SidecarRepackOptions {
+                sidecar_tail_zstd: true,
+                sidecar_meta_fb: true,
+                sidecar_meta_only: true,
+                auto_bloom: vortex_index::bloom::AutoBloomPolicy::default(),
+                bloom_fpp: 0.01,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            repack_err.to_string().contains("layout_gen=3"),
+            "unexpected repack_sidecar error: {repack_err:#}"
+        );
+
+        // 5. Tiny slivers (< 4,096 rows) under v2 must compact-reencode into 1 dense v2 page!
+        let sl1 = write_core_file_from_sorted_batch(
+            "v4-sliver-1",
+            StreamType::Logs,
+            make_batch(500, 90_000, "sl1", true, false),
+            &fts_fields,
+            &bloom_fields,
+            false,
+            0,
+        )
+        .await
+        .unwrap();
+        let sl2 = write_core_file_from_sorted_batch(
+            "v4-sliver-2",
+            StreamType::Logs,
+            make_batch(500, 80_000, "sl2", false, true),
+            &fts_fields,
+            &bloom_fields,
+            false,
+            0,
+        )
+        .await
+        .unwrap();
+        let sl_in: Vec<(String, BuiltPair)> = vec![
+            ("sl1.vix".into(), (result_bytes(&sl1), sl1.index.clone().map(bytes::Bytes::from))),
+            ("sl2.vix".into(), (result_bytes(&sl2), sl2.index.clone().map(bytes::Bytes::from))),
+        ];
+        let sl_merged = merge_core_files(
+            StreamType::Logs,
+            &as_inputs(&sl_in),
+            &latest_schema,
+            &fts_fields,
+            &bloom_fields,
+        )
+        .unwrap();
+        assert_eq!(sl_merged.stats.row_count, 1_000);
+        assert_eq!(sl_merged.docs_passthrough_inputs, 0, "tiny slivers must compact-reencode");
+        let sl_bytes = bytes::Bytes::from(sl_merged.output.to_bytes().unwrap());
+        let sl_docs = VixDocs::open_ranged(vortex_index::BytesRangeSource::new("sl.vix", sl_bytes))
+            .unwrap();
+        let sl_v4 = sl_docs.as_v4().unwrap();
+        assert_eq!(sl_v4.meta().meta_version, vortex_index::META_VERSION_V2);
+        assert_eq!(sl_v4.page_count(), 1, "two 500-row slivers must coalesce into 1 v2 page");
+    }
+
+    /// End-to-end verification of the opt-in single-file v4 format-upgrade lane:
+    /// 1. `v3 + vxi1` (both `ts_desc` and multi-region `concat`!) upgrades via
+    ///    `preflight_core_merge(IndexedOnly)` + `execute_core_merge` -> `merge_core_files_v4`
+    ///    with `used_index_merge = true` (zero JSON re-tokenization!), preserving exact
+    ///    `row_order`, `row_regions`, row values, and term lookup parity.
+    /// 2. `v4(meta_v1) + vxi2` (>= 4,096 rows) upgrades via zero-decode passthrough
+    ///    (`docs_passthrough_inputs = 1`, `used_index_merge = true`) while preserving `TsDesc`.
+    /// 3. Default `classify_core_file` (`allow_format_upgrade = false`) keeps legacy files
+    ///    `Current`, while `allow_format_upgrade = true` triggers on old formats and converges
+    ///    to `Current` on upgraded outputs (zero rebuild loops).
+    #[tokio::test]
+    async fn v4_format_upgrade_single_v3_and_v4_meta_v1_end_to_end() {
+        let _v4_lock = V4_E2E_CONFIG_LOCK.lock().await;
+        struct ConfigGuard {
+            prev: Arc<config::config::Config>,
+        }
+        impl Drop for ConfigGuard {
+            fn drop(&mut self) {
+                config::config::CONFIG.store(Arc::clone(&self.prev));
+            }
+        }
+        let prev = config::config::CONFIG.load_full();
+        let set_formats = |data_ver: usize, index_ver: usize, meta_ver: usize| {
+            let mut cfg = config::config::init();
+            cfg.common.vix_data_format_version = data_ver;
+            cfg.common.vix_index_format_version = index_ver;
+            cfg.common.vix_v4_meta_version = meta_ver;
+            cfg.limit.vix_sidecar_tail_zstd = true;
+            cfg.limit.vix_sidecar_meta_fb = true;
+            cfg.limit.vix_sidecar_meta_only = true;
+            config::config::CONFIG.store(Arc::new(cfg));
+        };
+        let _guard = ConfigGuard { prev };
+
+        let fts_fields = vec!["body".to_string()];
+        let bloom_fields = vec!["tid".to_string()];
+        let latest_schema = Arc::new(Schema::new(vec![
+            Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
+            Field::new("svc", DataType::Utf8, true),
+            Field::new("body", DataType::Utf8, true),
+            Field::new("tid", DataType::Utf8, true),
+        ]));
+        let make_batch = |n: usize, base_ts: i64, tag: &str| -> RecordBatch {
+            let ts: Vec<i64> = (0..n).map(|i| base_ts - i as i64 * 10).collect();
+            let svc: Vec<String> = (0..n).map(|i| format!("{tag}-svc-{}", i % 4)).collect();
+            let body: Vec<String> = (0..n)
+                .map(|i| format!("{tag} request handled code={} idx={i}", 200 + (i % 3)))
+                .collect();
+            let tid: Vec<String> = (0..n).map(|i| format!("{tag}-tid-{i:05}")).collect();
+            RecordBatch::try_new(
+                Arc::clone(&latest_schema),
+                vec![
+                    Arc::new(Int64Array::from(ts)),
+                    Arc::new(StringArray::from(svc)),
+                    Arc::new(StringArray::from(body)),
+                    Arc::new(StringArray::from(tid)),
+                ],
+            )
+            .unwrap()
+        };
+        let result_bytes = |r: &CoreFileResult| -> bytes::Bytes {
+            if !r.data.is_empty() {
+                bytes::Bytes::copy_from_slice(&r.data)
+            } else {
+                bytes::Bytes::from(r.output.as_ref().unwrap().to_bytes().unwrap())
+            }
+        };
+
+        // 1. Build legacy v3 + vxi1 files (`ts_desc` and overlapping concat-merged `v3 + vxi1`).
+        set_formats(3, 1, 1);
+        let v3_a = write_core_file_from_sorted_batch(
+            "leg-v3-a",
+            StreamType::Logs,
+            make_batch(200, 1_000_000, "v3a"),
+            &fts_fields,
+            &bloom_fields,
+            false,
+            0,
+        )
+        .await
+        .unwrap();
+        let v3_b = write_core_file_from_sorted_batch(
+            "leg-v3-b",
+            StreamType::Logs,
+            make_batch(150, 999_500, "v3b"),
+            &fts_fields,
+            &bloom_fields,
+            false,
+            0,
+        )
+        .await
+        .unwrap();
+        let v3_ts_desc_pair: BuiltPair = (
+            result_bytes(&v3_a),
+            Some(bytes::Bytes::from(v3_a.index.clone().expect("v3_a vxi1"))),
+        );
+        let v3_concat_inputs = vec![
+            ("v3a.vix".to_string(), v3_ts_desc_pair.clone()),
+            (
+                "v3b.vix".to_string(),
+                (
+                    result_bytes(&v3_b),
+                    Some(bytes::Bytes::from(v3_b.index.clone().expect("v3_b vxi1"))),
+                ),
+            ),
+        ];
+        let v3_concat_merged = merge_core_files(
+            StreamType::Logs,
+            &as_inputs(&v3_concat_inputs),
+            &latest_schema,
+            &fts_fields,
+            &bloom_fields,
+        )
+        .unwrap();
+        assert!(v3_concat_merged.concat_order, "overlapping v3 merge must produce concat v3");
+        let v3_concat_pair: BuiltPair = (
+            bytes::Bytes::from(v3_concat_merged.output.to_bytes().unwrap()),
+            Some(bytes::Bytes::from(
+                v3_concat_merged.index.clone().expect("v3 concat vxi1"),
+            )),
+        );
+        let v3_concat_rdr = VixReader::open_ranged_with_index_sidecar_first(
+            vortex_index::BytesRangeSource::new("v3c.vix", v3_concat_pair.0.clone()),
+            v3_concat_pair
+                .1
+                .clone()
+                .map(|b| vortex_index::BytesRangeSource::new("v3c.vxi", b)),
+            true,
+        )
+        .unwrap();
+        assert!(!v3_concat_rdr.is_v4());
+        assert!(!v3_concat_rdr.is_vxi_v2());
+        assert_eq!(v3_concat_rdr.row_order(), vortex_index::RowOrder::Concat);
+        let expected_concat_ranges = v3_concat_rdr
+            .ts_desc_row_ranges()
+            .expect("v3 concat input must carry row_regions");
+        assert_eq!(expected_concat_ranges.len(), 2);
+
+        // 2. Build v4(meta_v1) + vxi2 file (>= 4,096 rows so zero-decode passthrough qualifies).
+        set_formats(4, 2, 1);
+        let v4_mv1 = write_core_file_from_sorted_batch(
+            "v4-mv1",
+            StreamType::Logs,
+            make_batch(5_000, 2_000_000, "mv1"),
+            &fts_fields,
+            &bloom_fields,
+            false,
+            0,
+        )
+        .await
+        .unwrap();
+        let v4_mv1_pair: BuiltPair = (
+            result_bytes(&v4_mv1),
+            Some(bytes::Bytes::from(
+                v4_mv1.index.clone().expect("v4_mv1 vxi2"),
+            )),
+        );
+
+        // 3. Flip active target to v4 + MetaV4 v2 + vxi v2.
+        set_formats(4, 2, 2);
+
+        // Default classify (allow_format_upgrade = false) must keep healthy v3 & v4(v1) Current!
+        for (name, pair) in [
+            ("v3_ts_desc.vix", &v3_ts_desc_pair),
+            ("v3_concat.vix", &v3_concat_pair),
+            ("v4_mv1.vix", &v4_mv1_pair),
+        ] {
+            let default_status = classify_core_file(
+                StreamType::Logs,
+                name,
+                vortex_index::BytesRangeSource::new(name, pair.0.clone()),
+                pair.1
+                    .clone()
+                    .map(|b| vortex_index::BytesRangeSource::new("idx.vxi", b)),
+                &latest_schema,
+                &fts_fields,
+                &bloom_fields,
+            )
+            .unwrap();
+            assert!(
+                matches!(default_status, CoreFileStatus::Current),
+                "{name} must stay Current when format upgrade is disabled, got {default_status:?}"
+            );
+        }
+
+        // With allow_format_upgrade = true, all 3 classify as NeedsFormatUpgrade!
+        let classify_upgrade = |name: &str, pair: &BuiltPair| {
+            classify_core_file_with_upgrade_policy(
+                StreamType::Logs,
+                name,
+                vortex_index::BytesRangeSource::new(name, pair.0.clone()),
+                pair.1
+                    .clone()
+                    .map(|b| vortex_index::BytesRangeSource::new("idx.vxi", b)),
+                &latest_schema,
+                &fts_fields,
+                &bloom_fields,
+                true,
+            )
+            .unwrap()
+        };
+        assert!(matches!(
+            classify_upgrade("v3_ts_desc.vix", &v3_ts_desc_pair),
+            CoreFileStatus::NeedsFormatUpgrade(ref r) if r.contains("data format < v4")
+        ));
+        assert!(matches!(
+            classify_upgrade("v3_concat.vix", &v3_concat_pair),
+            CoreFileStatus::NeedsFormatUpgrade(ref r) if r.contains("data format < v4")
+        ));
+        assert!(matches!(
+            classify_upgrade("v4_mv1.vix", &v4_mv1_pair),
+            CoreFileStatus::NeedsFormatUpgrade(ref r) if r.contains("meta_version=1")
+        ));
+
+        // Helper executing the exact single-file compactor upgrade path (`IndexedOnly` -> `execute_core_merge`).
+        let run_single_upgrade = |name: &str, pair: &BuiltPair| -> MergedCoreFile {
+            let input: Vec<MergeInput> = vec![(
+                name.to_string(),
+                vortex_index::BytesRangeSource::new(name, pair.0.clone()),
+                pair.1
+                    .clone()
+                    .map(|b| vortex_index::BytesRangeSource::new("idx.vxi", b)),
+            )];
+            let preflight = preflight_core_merge(
+                StreamType::Logs,
+                input,
+                Arc::clone(&latest_schema),
+                fts_fields.clone(),
+                bloom_fields.clone(),
+                VixMergeCancellation::default(),
+                CoreMergeMode::IndexedOnly,
+            )
+            .unwrap();
+            match execute_core_merge(preflight).unwrap() {
+                CoreMergeAttempt::Complete(merged) => merged,
+                CoreMergeAttempt::NeedsRebuild(_) => {
+                    panic!("{name} format upgrade must complete on v4 fast path, not NeedsRebuild")
+                }
+            }
+        };
+
+        // 4a. Upgrade single `v3 + vxi1` (`ts_desc`) -> `v4(meta_v2) + vxi2` (`ts_desc`, `used_index_merge=true`).
+        let up_ts = run_single_upgrade("v3_ts_desc.vix", &v3_ts_desc_pair);
+        assert!(up_ts.used_index_merge, "v3 -> v4 upgrade must reuse .vxi via index merge");
+        assert_eq!(up_ts.docs_passthrough_inputs, 0);
+        assert!(!up_ts.concat_order, "single ts_desc v3 upgrade must stay ts_desc");
+        let up_ts_pair: BuiltPair = (
+            bytes::Bytes::from(up_ts.output.to_bytes().unwrap()),
+            Some(bytes::Bytes::from(up_ts.index.clone().expect("vxi2"))),
+        );
+        let up_ts_rdr = VixReader::open_ranged_with_index_sidecar_first(
+            vortex_index::BytesRangeSource::new("up_ts.vix", up_ts_pair.0.clone()),
+            up_ts_pair
+                .1
+                .clone()
+                .map(|b| vortex_index::BytesRangeSource::new("up_ts.vxi", b)),
+            true,
+        )
+        .unwrap();
+        assert!(up_ts_rdr.is_v4());
+        assert_eq!(up_ts_rdr.v4_meta_version().unwrap(), Some(vortex_index::META_VERSION_V2));
+        assert!(up_ts_rdr.is_vxi_v2());
+        assert_eq!(up_ts_rdr.row_order(), vortex_index::RowOrder::TsDesc);
+        assert_eq!(up_ts_rdr.row_count(), 200);
+        assert_eq!(matching_docs(&up_ts_rdr, &exact("svc", "v3a-svc-1")).len(), 50);
+        assert!(matches!(
+            classify_upgrade("up_ts.vix", &up_ts_pair),
+            CoreFileStatus::Current
+        ));
+
+        // 4b. Upgrade single `v3 + vxi1` (`concat` with `row_regions`) -> must preserve `Concat` + `row_regions`!
+        let up_cc = run_single_upgrade("v3_concat.vix", &v3_concat_pair);
+        assert!(up_cc.used_index_merge);
+        assert!(up_cc.concat_order, "single concat v3 upgrade must keep concat row_order");
+        let up_cc_pair: BuiltPair = (
+            bytes::Bytes::from(up_cc.output.to_bytes().unwrap()),
+            Some(bytes::Bytes::from(up_cc.index.clone().expect("vxi2"))),
+        );
+        let up_cc_rdr = VixReader::open_ranged_with_index_sidecar_first(
+            vortex_index::BytesRangeSource::new("up_cc.vix", up_cc_pair.0.clone()),
+            up_cc_pair
+                .1
+                .clone()
+                .map(|b| vortex_index::BytesRangeSource::new("up_cc.vxi", b)),
+            true,
+        )
+        .unwrap();
+        assert!(up_cc_rdr.is_v4());
+        assert_eq!(up_cc_rdr.v4_meta_version().unwrap(), Some(vortex_index::META_VERSION_V2));
+        assert!(up_cc_rdr.is_vxi_v2());
+        assert_eq!(
+            up_cc_rdr.row_order(),
+            vortex_index::RowOrder::Concat,
+            "upgraded concat v3 file must NEVER be mislabeled as ts_desc"
+        );
+        assert_eq!(up_cc_rdr.ts_desc_row_ranges(), Some(expected_concat_ranges));
+        assert_eq!(up_cc_rdr.row_count(), 350);
+        assert_eq!(
+            matching_docs(&up_cc_rdr, &exact("svc", "v3a-svc-0")),
+            matching_docs(&v3_concat_rdr, &exact("svc", "v3a-svc-0"))
+        );
+        assert_eq!(
+            matching_docs(&up_cc_rdr, &exact("svc", "v3b-svc-2")),
+            matching_docs(&v3_concat_rdr, &exact("svc", "v3b-svc-2"))
+        );
+        assert!(matches!(
+            classify_upgrade("up_cc.vix", &up_cc_pair),
+            CoreFileStatus::Current
+        ));
+
+        // 4c. Upgrade single `v4(meta_v1) + vxi2` -> zero-decode passthrough to `v4(meta_v2) + vxi2`!
+        let up_mv1 = run_single_upgrade("v4_mv1.vix", &v4_mv1_pair);
+        assert!(up_mv1.used_index_merge);
+        assert_eq!(
+            up_mv1.docs_passthrough_inputs, 1,
+            "v4(meta_v1) -> v4(meta_v2) single-file upgrade must take zero-decode passthrough"
+        );
+        let up_mv1_pair: BuiltPair = (
+            bytes::Bytes::from(up_mv1.output.to_bytes().unwrap()),
+            Some(bytes::Bytes::from(up_mv1.index.clone().expect("vxi2"))),
+        );
+        let up_mv1_rdr = VixReader::open_ranged_with_index_sidecar_first(
+            vortex_index::BytesRangeSource::new("up_mv1.vix", up_mv1_pair.0.clone()),
+            up_mv1_pair
+                .1
+                .clone()
+                .map(|b| vortex_index::BytesRangeSource::new("up_mv1.vxi", b)),
+            true,
+        )
+        .unwrap();
+        assert!(up_mv1_rdr.is_v4());
+        assert_eq!(up_mv1_rdr.v4_meta_version().unwrap(), Some(vortex_index::META_VERSION_V2));
+        assert!(up_mv1_rdr.is_vxi_v2());
+        assert_eq!(up_mv1_rdr.row_order(), vortex_index::RowOrder::TsDesc);
+        assert_eq!(up_mv1_rdr.row_count(), 5_000);
+        assert_eq!(matching_docs(&up_mv1_rdr, &exact("svc", "mv1-svc-3")).len(), 1_250);
+        assert!(matches!(
+            classify_upgrade("up_mv1.vix", &up_mv1_pair),
+            CoreFileStatus::Current
+        ));
     }
 }

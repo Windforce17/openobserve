@@ -87,6 +87,13 @@ pub fn repack_sidecar(
 ) -> anyhow::Result<SidecarRepack> {
     let reader = VixReader::open_ranged_with_index(Arc::clone(&data), Some(Arc::clone(&index)))?;
     let from_layout_gen = reader.layout_gen();
+    if from_layout_gen >= 3 {
+        return Err(VixError::UnsupportedFormat(format!(
+            "repack_sidecar applies only to layout_gen < 3; sidecar is already vxi v2 \
+             (layout_gen={from_layout_gen})"
+        ))
+        .into());
+    }
     // the sidecar's own envelope: properties + blob handles, copied verbatim
     let container = parse_container_ranged(&index)?;
     require_supported_index_format(&container.properties)?;

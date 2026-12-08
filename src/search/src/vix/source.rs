@@ -1280,7 +1280,7 @@ fn spawn_ranges(
                         timeout,
                     )
                 })
-                .buffered(10)
+                .buffered(64)
                 .try_collect()
                 .await?;
             let mut result = Vec::with_capacity(ranges.len());

@@ -121,6 +121,7 @@ fn opener(
     VixCoreOpener {
         column_bounds: vec![],
         null_rejected_columns: vec![],
+        str_predicates: vec![],
         late_source_predicate: None,
         selective_source_range_prepass: true,
         emit_ts_desc: ordered,

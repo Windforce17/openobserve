@@ -201,6 +201,7 @@ async fn scan_equality(
     let opener = VixCoreOpener {
         column_bounds: vec![equal_body(needle)],
         null_rejected_columns: vec![],
+        str_predicates: vec![],
         late_source_predicate: None,
         selective_source_range_prepass: enabled,
         emit_ts_desc: false,
@@ -560,6 +561,7 @@ async fn late_source_dropped_consumer_releases_reservation() {
     let opener = VixCoreOpener {
         column_bounds: vec![],
         null_rejected_columns: vec![],
+        str_predicates: vec![],
         late_source_predicate: LateSourcePredicate::try_new(&expr, &schema).unwrap(),
         selective_source_range_prepass: false,
         emit_ts_desc: false,
@@ -740,6 +742,7 @@ async fn late_source_admission_failure_releases_memory_before_io() {
         let opener = VixCoreOpener {
             column_bounds: vec![equal_body("missing")],
             null_rejected_columns: vec![],
+            str_predicates: vec![],
             late_source_predicate: if enabled {
                 LateSourcePredicate::try_new(&expr, &schema).unwrap()
             } else {

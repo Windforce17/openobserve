@@ -1366,6 +1366,25 @@ fn visit_selected_dict_chunks_inner(
     }
     let mut visit_range = |range: std::ops::Range<u64>| -> anyhow::Result<()> {
         const CHUNK_ROWS: u64 = 65_536;
+        // For v4 files, coalesce consecutive dense 65k-row chunks into one
+        // multi-page batched range (up to 1M rows = 128 v4 pages) so cold S3
+        // GROUP BY issues ~5 coalesced range GETs instead of 86 serial RTTs;
+        // v3 keeps its historical 65k chunk boundary semantics untouched.
+        let max_dense_batch_rows: u64 = if reader.is_v4() { 1_048_576 } else { CHUNK_ROWS };
+        let mut pending_dense: Option<std::ops::Range<u64>> = None;
+        let flush_dense = |pending: &mut Option<std::ops::Range<u64>>,
+                           visitor: &mut DocsDictChunkVisitor<'_>|
+         -> anyhow::Result<()> {
+            if let Some(dense) = pending.take() {
+                reader.visit_docs_dict_chunks(
+                    field,
+                    dense,
+                    window.is_some(),
+                    &mut |batch| visitor(batch, None),
+                )?;
+            }
+            Ok(())
+        };
         let mut start = range.start;
         while start < range.end {
             vortex_index::check_read_cancelled()?;
@@ -1374,6 +1393,7 @@ fn visit_selected_dict_chunks_inner(
             let matched = selected.count_set_bits();
             if matched > 0 {
                 if matched.saturating_mul(POINT_READ_DENOMINATOR) <= selected.len() {
+                    flush_dense(&mut pending_dense, visitor)?;
                     let rows: Vec<u64> = selected.set_indices().map(|i| start + i as u64).collect();
                     let (values, timestamps) = if window.is_some() {
                         let projected =
@@ -1404,16 +1424,25 @@ fn visit_selected_dict_chunks_inner(
                     };
                     visitor(batch, Some(&rows))?;
                 } else {
-                    reader.visit_docs_dict_chunks(
-                        field,
-                        start..end,
-                        window.is_some(),
-                        &mut |batch| visitor(batch, None),
-                    )?;
+                    match pending_dense.as_mut() {
+                        Some(dense)
+                            if dense.end == start
+                                && end.saturating_sub(dense.start) <= max_dense_batch_rows =>
+                        {
+                            dense.end = end;
+                        }
+                        _ => {
+                            flush_dense(&mut pending_dense, visitor)?;
+                            pending_dense = Some(start..end);
+                        }
+                    }
                 }
+            } else {
+                flush_dense(&mut pending_dense, visitor)?;
             }
             start = end;
         }
+        flush_dense(&mut pending_dense, visitor)?;
         Ok(())
     };
     if let Some(zones) = reader.zone_chunks() {

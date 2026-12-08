@@ -164,86 +164,210 @@ pub(crate) fn prefix_pattern(prefix: &str) -> String {
     pattern
 }
 
+/// Split a case-sensitive SQL LIKE pattern into its unescaped literal segments
+/// separated by unescaped `%` or `_` wildcards. Arrow's implicit `\` escape
+/// decodes `\%`, `\_`, and `\\`; unknown or trailing escapes fail open (`None`).
+pub(crate) fn like_literal_segments(pattern: &str) -> Option<Vec<String>> {
+    if pattern.len() > MAX_PREFIX_BYTES {
+        return None;
+    }
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '%' | '_' => {
+                if !current.is_empty() {
+                    segments.push(std::mem::take(&mut current));
+                }
+            }
+            '\\' => match chars.next()? {
+                escaped @ ('%' | '_' | '\\') => current.push(escaped),
+                _ => return None,
+            },
+            ch => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        segments.push(current);
+    }
+    (!segments.is_empty()).then_some(segments)
+}
+
+/// Whether `prefix` can be a prefix of any Rust/Arrow integer or floating-point
+/// decimal text (optional sign, digits, at most one `.`, optional exponent).
+/// Rejects multi-dot IPv4 prefixes like `"199.201."` / `"172.31."` and
+/// hyphenated strings like `"2026-11"` that can never be formatted from a number.
+fn is_numeric_prefix(prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    if bytes.is_empty() {
+        return true;
+    }
+    let mut i = 0;
+    if matches!(bytes[i], b'+' | b'-') {
+        i += 1;
+    }
+    let mut saw_digit = false;
+    let mut saw_dot = false;
+    let mut saw_exp = false;
+    let mut exp_sign_allowed = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'0'..=b'9' => {
+                saw_digit = true;
+                exp_sign_allowed = false;
+            }
+            b'.' if !saw_dot && !saw_exp => {
+                saw_dot = true;
+            }
+            b'e' | b'E' if saw_digit && !saw_exp => {
+                saw_exp = true;
+                exp_sign_allowed = true;
+            }
+            b'+' | b'-' if exp_sign_allowed => {
+                exp_sign_allowed = false;
+            }
+            _ => return false,
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Numbers/bools can be indexed before the writer casts the docs column to
 /// strings. FTS emits no tokens for them; raw terms use numeric tags. A string
 /// docs schema alone is therefore insufficient. Refuse predicates that could
 /// match their text, including float specials, instead of trusting that schema.
 fn may_match_scalar_text(value: &str, prefix: bool) -> bool {
-    if value.starts_with(|ch: char| ch.is_ascii_digit() || matches!(ch, '+' | '-' | '.')) {
+    if prefix {
+        if value.is_empty() || is_numeric_prefix(value) {
+            return true;
+        }
+        let lower = value.to_ascii_lowercase();
+        return [
+            "true",
+            "false",
+            "nan",
+            "inf",
+            "infinity",
+            "+inf",
+            "+infinity",
+            "-inf",
+            "-infinity",
+            "+nan",
+            "-nan",
+        ]
+        .iter()
+        .any(|scalar| scalar.starts_with(&lower));
+    }
+    if value.parse::<f64>().is_ok() {
         return true;
     }
     let lower = value.to_ascii_lowercase();
-    ["true", "false", "nan", "inf", "infinity"]
+    matches!(lower.as_str(), "true" | "false")
+}
+
+/// Whether a literal substring segment could occur inside a formatted number
+/// or boolean string (used to fail open on numeric-drifted files for LIKE supersets).
+fn may_match_scalar_substring(segment: &str) -> bool {
+    if segment.is_empty() {
+        return true;
+    }
+    if segment
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.' | b'e' | b'E'))
+    {
+        return true;
+    }
+    let lower = segment.to_ascii_lowercase();
+    // Signed forms cover "-inf", "+inf", "-nan", "+nan", "inf", "nan", "infinity".
+    ["true", "false", "-nan", "+nan", "-infinity", "+infinity"]
         .iter()
-        .any(|scalar| {
-            if prefix {
-                scalar.starts_with(&lower)
-            } else {
-                *scalar == lower
+        .any(|scalar| scalar.contains(&lower))
+}
+
+/// Per-conjunct stored-type and writer-coverage proof for newly extracted
+/// OR / LIKE paths. Checking per conjunct lets safe siblings in a top-level AND
+/// continue pruning files and rows while only unsafe conjuncts skip and fall
+/// back to DataFusion re-filtering.
+pub(crate) fn conjunct_candidates_safe(
+    condition: &super::Condition,
+    reader: &vortex_index::VixReader,
+    docs: &vortex_index::DocsPointReader<'_>,
+) -> anyhow::Result<bool> {
+    use super::Condition;
+
+    vortex_index::check_read_cancelled()?;
+    let field = match condition {
+        Condition::NormalizedOr(inner) => {
+            let Condition::In(field, values, false) = inner.as_ref() else {
+                return Ok(false);
+            };
+            if values
+                .iter()
+                .any(|value| may_match_scalar_text(value, false))
+            {
+                return Ok(false);
             }
-        })
+            field
+        }
+        Condition::Prefix(field, prefix) => {
+            if may_match_scalar_text(prefix, true) {
+                return Ok(false);
+            }
+            field
+        }
+        Condition::Like(field, pattern) => {
+            let Some(segments) = like_literal_segments(pattern) else {
+                return Ok(false);
+            };
+            // Segments are ANDed: a formatted scalar can match only if EVERY
+            // literal segment could appear inside a formatted number/boolean.
+            if segments.iter().all(|seg| may_match_scalar_substring(seg)) {
+                return Ok(false);
+            }
+            field
+        }
+        Condition::And(items) | Condition::Or(items) => {
+            for item in items {
+                if !conjunct_candidates_safe(item, reader, docs)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        Condition::Not(inner) => return conjunct_candidates_safe(inner, reader, docs),
+        _ => return Ok(true),
+    };
+    if reader.field_oversize_skips(field) != 0 || reader.partial_fields().contains(field) {
+        return Ok(false);
+    }
+    // On a columns-complete file, an absent field is provably NULL in every row
+    // (never hidden in `_source` and never numeric-drifted); returning true lets
+    // `FieldCap::Absent` eliminate the entire file without opening the docs footer.
+    if reader.columns_complete() && !reader.has_field(field) {
+        return Ok(true);
+    }
+    let schema = docs
+        .schema()
+        .with_context(|| format!("cannot prove stored string type for {field:?}"))?;
+    Ok(schema
+        .field_with_name(field)
+        .is_ok_and(|f| string_type(f.data_type())))
 }
 
 /// Apply only to newly extracted paths. No row/column decoding: the detached
 /// footer supplies the actual stored type and is released after this check.
 /// Older files without a type proof, oversize omissions, and numeric drift
 /// all fail open. Legacy IN/equality behavior is intentionally unchanged.
+#[cfg(test)]
 pub(crate) fn file_candidates_safe(
     condition: &super::IndexCondition,
     reader: &vortex_index::VixReader,
 ) -> anyhow::Result<bool> {
-    use super::Condition;
-
-    fn check(
-        condition: &Condition,
-        reader: &vortex_index::VixReader,
-        docs: &vortex_index::DocsPointReader<'_>,
-    ) -> anyhow::Result<bool> {
-        vortex_index::check_read_cancelled()?;
-        let field = match condition {
-            Condition::NormalizedOr(inner) => {
-                let Condition::In(field, values, false) = inner.as_ref() else {
-                    return Ok(false);
-                };
-                if values
-                    .iter()
-                    .any(|value| may_match_scalar_text(value, false))
-                {
-                    return Ok(false);
-                }
-                field
-            }
-            Condition::Prefix(field, prefix) => {
-                if may_match_scalar_text(prefix, true) {
-                    return Ok(false);
-                }
-                field
-            }
-            Condition::And(items) | Condition::Or(items) => {
-                for item in items {
-                    if !check(item, reader, docs)? {
-                        return Ok(false);
-                    }
-                }
-                return Ok(true);
-            }
-            Condition::Not(inner) => return check(inner, reader, docs),
-            _ => return Ok(true),
-        };
-        if reader.field_oversize_skips(field) != 0 || reader.partial_fields().contains(field) {
-            return Ok(false);
-        }
-        let schema = docs
-            .schema()
-            .with_context(|| format!("cannot prove stored string type for {field:?}"))?;
-        Ok(schema
-            .field_with_name(field)
-            .is_ok_and(|f| string_type(f.data_type())))
-    }
-
     let docs = reader.detached_docs();
     for conjunct in &condition.conditions {
-        if !check(conjunct, reader, &docs)? {
+        if !conjunct_candidates_safe(conjunct, reader, &docs)? {
             return Ok(false);
         }
     }

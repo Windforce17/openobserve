@@ -511,9 +511,15 @@ pub async fn vix_search(
     // runs at the full evaluation concurrency from the start.
     let staged_topn = cfg.limit.vix_agg_staged_probe_enabled
         && matches!(idx_optimize_mode, Some(IndexOptimizeMode::SimpleTopN(..)));
+    let broad_dict_simple_select = simple_select_pruning
+        && index_condition
+            .as_ref()
+            .is_some_and(index_condition_needs_broad_dict_scan);
     let evaluation_window = |completed, cap| {
         if staged_topn {
             aggregate_window_for(completed, cap)
+        } else if broad_dict_simple_select {
+            broad_select_window_for(completed, cap)
         } else {
             window_for(simple_select_pruning, completed, cap)
         }
@@ -1510,14 +1516,30 @@ impl VixReaderInput {
 /// reuse a data-only reader.
 enum VixDocsInput {
     Bytes(bytes::Bytes),
-    Ranged(Arc<dyn vortex_index::VixRangeSource>),
+    Ranged {
+        key: String,
+        size: u64,
+        source: Arc<dyn vortex_index::VixRangeSource>,
+    },
 }
 
 impl VixDocsInput {
     fn open(self) -> anyhow::Result<VixDocs> {
         match self {
             Self::Bytes(bytes) => VixDocs::open(bytes),
-            Self::Ranged(source) => VixDocs::open_ranged_data_only(source),
+            Self::Ranged { key, size, source } => {
+                if let Some(shared) = crate::datafusion::vix_format::get_cached_v4_docs(&key, size)
+                {
+                    return Ok(VixDocs::from_v4(Arc::new(
+                        vortex_index::VixDocsV4::from_shared(shared, source),
+                    )));
+                }
+                let docs = VixDocs::open_ranged_data_only(source)?;
+                if let Some(v4) = docs.as_v4() {
+                    crate::datafusion::vix_format::put_cached_v4_docs(key, size, v4.shared());
+                }
+                Ok(docs)
+            }
         }
     }
 }
@@ -2004,8 +2026,25 @@ async fn search_vix_index(
     } else {
         source::FileRoute::Postings
     });
+    let v4_share_key = matches!(read_mode, VixReadMode::Ranged)
+        .then(|| u64::try_from(parquet_file.meta.compressed_size).ok())
+        .flatten()
+        .filter(|&sz| sz > 0)
+        .map(|sz| (vix_file_name.clone(), sz));
     let raw = run_evaluation(trace_id, operation, permit, move || {
         let reader = reader_input.open()?;
+        // Bidirectional sharing with `V4_DOCS_CACHE`:
+        // 1) Before evaluation, seed `VixReader`'s lazy v4 docs handle if a DataFusion
+        //    scan already opened this file (0 extra S3 tail GET!).
+        // 2) After evaluation, publish any freshly opened v4 handle into `V4_DOCS_CACHE`
+        //    so subsequent DataFusion scans reuse it with 0 RTT!
+        if let Some((ref key, size)) = v4_share_key
+            && reader.is_v4()
+            && reader.v4_docs_shared().is_none()
+            && let Some(shared) = crate::datafusion::vix_format::get_cached_v4_docs(key, size)
+        {
+            reader.seed_v4_docs_shared(shared);
+        }
         if let Some(answer) = early_exact_access(
             &reader,
             &condition,
@@ -2013,9 +2052,14 @@ async fn search_vix_index(
             covered_for_access,
             idx_optimize_rule.as_ref(),
         )? {
+            if let Some((key, size)) = v4_share_key
+                && let Some(shared) = reader.v4_docs_shared()
+            {
+                crate::datafusion::vix_format::put_cached_v4_docs(key, size, shared);
+            }
             return Ok(answer);
         }
-        evaluate_vix_index(
+        let eval_res = evaluate_vix_index(
             &task_trace_id,
             &reader,
             &condition,
@@ -2025,7 +2069,13 @@ async fn search_vix_index(
             file_range,
             bitmap_cache_key,
             full_text_fields.as_deref(),
-        )
+        );
+        if let Some((key, size)) = v4_share_key
+            && let Some(shared) = reader.v4_docs_shared()
+        {
+            crate::datafusion::vix_format::put_cached_v4_docs(key, size, shared);
+        }
+        eval_res
     })
     .await;
     if let (Some(key), Err(error)) = (reject_key, &raw)
@@ -2332,12 +2382,16 @@ async fn search_vix_docs_optimized(
             .filter(|size| *size > 0)
             .zip(tokio::runtime::Handle::try_current().ok())
             .map(|(size, handle)| {
-                VixDocsInput::Ranged(Arc::new(LadderRangeSource::new(
-                    account.clone(),
-                    &key,
+                VixDocsInput::Ranged {
+                    key: key.clone(),
                     size,
-                    handle,
-                )))
+                    source: Arc::new(LadderRangeSource::new(
+                        account.clone(),
+                        &key,
+                        size,
+                        handle,
+                    )),
+                }
             }),
         VixReadMode::Cached => None,
     };
@@ -2600,17 +2654,6 @@ fn evaluate_vix_index_with_empty_topn(
     let aggregate = idx_optimize_rule
         .as_ref()
         .is_some_and(|mode| !matches!(mode, IndexOptimizeMode::SimpleSelect(..)));
-    // Oversized raw values are omitted without marking the field partial.
-    // Refuse before query conversion: even an apparently empty posting result
-    // would otherwise remove a file containing matching oversized values.
-    if stats_eq.is_none()
-        && condition
-            .get_schema_fields(&[])
-            .iter()
-            .any(|field| reader.field_oversize_skips(field) != 0)
-    {
-        return Ok(RawVixResult::PartialFields);
-    }
     if aggregate {
         let group_fields: &[String] = match idx_optimize_rule.as_ref() {
             Some(IndexOptimizeMode::SimpleTopN(fields, ..)) => fields,
@@ -2639,24 +2682,44 @@ fn evaluate_vix_index_with_empty_topn(
         return Ok(RawVixResult::PartialFields);
     }
 
-    // New OR/LIKE candidates require stored-type and writer-coverage proof.
-    // Keep legacy equality/IN behavior unchanged and fail open before evaluation.
-    if !crate::index::pruning::file_candidates_safe(condition, reader)
-        .map_err(|e| e.context(format!("[trace_id {trace_id}] OR/LIKE coverage check")))?
-    {
-        return Ok(RawVixResult::PartialFields);
-    }
+    // Evaluate oversize-skip and OR/LIKE stored-type safety at CONJUNCT
+    // granularity: unsafe conjuncts skip and force DataFusion filter-back, while
+    // safe sibling conjuncts in the top-level AND still prune files and rows.
+    // Only bail the whole file (PartialFields) when zero conjuncts remain safe.
+    let safe_conjuncts: Vec<bool> = if stats_eq.is_some() {
+        vec![true; condition.conditions.len()]
+    } else {
+        let docs = reader.detached_docs();
+        let mut safe = Vec::with_capacity(condition.conditions.len());
+        for conjunct in &condition.conditions {
+            let has_oversize = conjunct
+                .get_schema_fields(&[])
+                .iter()
+                .any(|field| reader.field_oversize_skips(field) != 0);
+            let ok = !has_oversize
+                && crate::index::pruning::conjunct_candidates_safe(conjunct, reader, &docs)
+                    .map_err(|e| {
+                        e.context(format!("[trace_id {trace_id}] OR/LIKE coverage check"))
+                    })?;
+            safe.push(ok);
+        }
+        if !condition.conditions.is_empty() && safe.iter().all(|&ok| !ok) {
+            return Ok(RawVixResult::PartialFields);
+        }
+        safe
+    };
 
     // build the per-file query. Fields the file carries without raw-value
     // term capability skip their condition (has_skipped => add filter
     // back); fields NO document carries evaluate to the exact empty result
     // (the file is eliminated, not scanned). match_all values tokenize with
     // the canonical index tokenizer (the writer's).
-    let (query, verdicts) = match condition.to_vix_query_detailed(
+    let (query, verdicts) = match condition.to_vix_query_detailed_with_guard(
         trace_id,
         &|field| field_capability(reader, field),
         &index_match_all_tokens,
         fulltext_servable,
+        &|idx| safe_conjuncts.get(idx).copied().unwrap_or(true),
     ) {
         Ok(built) => built,
         // M16 §4: the whole condition is ONE skipped conjunct
@@ -3610,6 +3673,47 @@ fn aggregate_window_for(completed: usize, cap: usize) -> usize {
     size
 }
 
+/// Returns true when any conjunct requires a full-dictionary scan (`StrMatch`,
+/// `Like`, `Regex`, or `FuzzyMatchAll`). Under `SimpleSelect(LIMIT, ...)`,
+/// opening 64 files in the first wave downloads up to several GB of cold `.vxi`
+/// dictionaries from S3 even when the newest 1–2 files already satisfy `LIMIT`.
+fn condition_needs_broad_dict_scan(cond: &crate::index::Condition) -> bool {
+    use crate::index::Condition;
+    match cond {
+        Condition::StrMatch(..)
+        | Condition::Like(..)
+        | Condition::Regex(..)
+        | Condition::FuzzyMatchAll(..) => true,
+        Condition::NormalizedOr(inner) | Condition::Not(inner) => {
+            condition_needs_broad_dict_scan(inner)
+        }
+        Condition::Or(children) | Condition::And(children) => {
+            children.iter().any(condition_needs_broad_dict_scan)
+        }
+        _ => false,
+    }
+}
+
+fn index_condition_needs_broad_dict_scan(cond: &IndexCondition) -> bool {
+    cond.conditions.iter().any(condition_needs_broad_dict_scan)
+}
+
+/// Progressive sliding window for `SimpleSelect` with broad dictionary scans:
+/// `2 -> 4 -> 8 -> 16 -> 32 -> 64 -> ...` up to `cap`.
+/// Common hits satisfy `LIMIT` inside the newest 1–2 files without triggering
+/// a 64-file cold S3 dictionary storm, while rare misses still ramp
+/// exponentially to full concurrency.
+fn broad_select_window_for(completed: usize, cap: usize) -> usize {
+    let cap = cap.max(1);
+    let mut size = 2usize.min(cap);
+    let mut boundary = size;
+    while completed >= boundary && size < cap {
+        size = size.saturating_mul(2).min(cap);
+        boundary = boundary.saturating_add(size);
+    }
+    size
+}
+
 #[cfg(test)]
 mod tests {
     /// Bailing must compare the index projection against the SCAN
@@ -3662,6 +3766,53 @@ mod tests {
             assert_eq!(window_for(false, completed, 256), 256);
             assert_eq!(window_for(false, completed, 1), 1);
         }
+    }
+
+    #[test]
+    fn test_broad_select_window_for_ramps_from_two() {
+        // Boundaries: 2 -> 4 (at 2) -> 8 (at 6) -> 16 (at 14) -> 32 (at 30) -> 64 (at 62)
+        let cases: &[(usize, usize)] = &[
+            (0, 2),
+            (1, 2),
+            (2, 4),
+            (5, 4),
+            (6, 8),
+            (13, 8),
+            (14, 16),
+            (29, 16),
+            (30, 32),
+            (61, 32),
+            (62, 64),
+            (500, 64),
+        ];
+        for &(completed, expected) in cases {
+            assert_eq!(
+                broad_select_window_for(completed, 64),
+                expected,
+                "completed {completed}"
+            );
+        }
+        assert_eq!(broad_select_window_for(0, 1), 1);
+        assert_eq!(broad_select_window_for(0, 0), 1);
+
+        let mut broad = IndexCondition::new();
+        broad.add_condition(Condition::StrMatch(
+            "body".into(),
+            "error".into(),
+            false,
+        ));
+        assert!(index_condition_needs_broad_dict_scan(&broad));
+
+        let mut exact = IndexCondition::new();
+        exact.add_condition(Condition::Equal("level".into(), "ERROR".into()));
+        assert!(!index_condition_needs_broad_dict_scan(&exact));
+
+        let mut nested = IndexCondition::new();
+        nested.add_condition(Condition::And(vec![
+            Condition::Equal("service".into(), "api".into()),
+            Condition::Like("body".into(), "%timeout%".into()),
+        ]));
+        assert!(index_condition_needs_broad_dict_scan(&nested));
     }
 
     use config::meta::stream::FileMeta;

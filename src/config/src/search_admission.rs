@@ -28,7 +28,22 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 // or caller tags. This is a scan-volume hint, not a bound on result memory.
 pub const LIGHT_FILE_LIMIT: usize = 256;
 const MAX_WAIT: Duration = Duration::from_secs(5);
+const UNPRESSURED_MAX_WAIT: Duration = Duration::from_millis(500);
 const PRESSURE_POLL: Duration = Duration::from_millis(25);
+
+pub(crate) fn node_capacity(cpu_num: usize) -> u32 {
+    // One unit per two configured CPUs, bounded to [1, 8] (16-core -> 8, 2-core -> 1).
+    (cpu_num / 2).clamp(1, 8) as u32
+}
+
+pub(crate) fn max_query_weight(capacity: u32) -> u32 {
+    // Never let a single heavy query monopolize every slot on a multi-slot node.
+    if capacity >= 8 {
+        capacity / 4
+    } else {
+        (capacity / 2).max(1)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ScanWork {
@@ -38,7 +53,7 @@ pub struct ScanWork {
 impl ScanWork {
     fn weight(self, capacity: u32) -> u32 {
         if self.files > LIGHT_FILE_LIMIT {
-            (self.files / LIGHT_FILE_LIMIT).min(capacity as usize) as u32
+            (self.files / LIGHT_FILE_LIMIT).min(max_query_weight(capacity) as usize) as u32
         } else {
             0
         }
@@ -46,8 +61,7 @@ impl ScanWork {
 }
 
 static NODE_ADMISSION: LazyLock<Admission> = LazyLock::new(|| {
-    // One unit per four configured CPUs, bounded to [1,4].
-    Admission::new((crate::get_config().limit.cpu_num / 4).clamp(1, 4) as u32)
+    Admission::new(node_capacity(crate::get_config().limit.cpu_num))
 });
 struct ClassMetrics {
     active: IntGauge,
@@ -113,7 +127,11 @@ impl Admission {
         }
         HEAVY.queued.inc();
         let waiting = Waiting(Instant::now());
-        let admitted = tokio::time::timeout(max_wait, async {
+        // Keep the same pinned acquire future across the wait window so FIFO
+        // ordering is preserved: under healthy RSS fail open after
+        // UNPRESSURED_MAX_WAIT (500ms), but if RSS pressure rises before or
+        // during the wait, hold back up to the full `max_wait` (5s).
+        let acquire = async {
             let _turn = self.turn.lock().await;
             let permit = self
                 .budget
@@ -125,8 +143,28 @@ impl Admission {
                 tokio::time::sleep(PRESSURE_POLL).await;
             }
             permit
-        })
-        .await;
+        };
+        tokio::pin!(acquire);
+        let start_tok = tokio::time::Instant::now();
+        let deadline = start_tok + max_wait;
+        let unpressured_deadline = start_tok + max_wait.min(UNPRESSURED_MAX_WAIT);
+        let admitted = loop {
+            let next_stop = if pressured() {
+                deadline
+            } else {
+                unpressured_deadline.min(deadline)
+            };
+            tokio::select! {
+                biased;
+                permit = &mut acquire => break Ok(permit),
+                _ = tokio::time::sleep_until(next_stop) => {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline || !pressured() {
+                        break Err(());
+                    }
+                }
+            }
+        };
         drop(waiting);
         let permit = match admitted {
             Ok(permit) => Some(permit),
@@ -211,17 +249,23 @@ mod tests {
     fn local_file_count_preserves_observed_alerts_without_shape_or_event_hints() {
         // Observed maxima of the four alert shapes, from actual dispatch logs.
         for local_files in [70, 70, 74, 124] {
-            assert_eq!(files(local_files).weight(4), 0);
+            assert_eq!(files(local_files).weight(8), 0);
             assert!(local_files * 2 <= LIGHT_FILE_LIMIT);
         }
         // The 264-file incident is intentionally outside this scan-volume gate.
-        assert_eq!(files(14).weight(4), 0);
-        assert_eq!(files(LIGHT_FILE_LIMIT).weight(4), 0);
-        assert_eq!(files(LIGHT_FILE_LIMIT + 1).weight(4), 1);
-        assert_eq!(files(LIGHT_FILE_LIMIT * 2).weight(4), 2);
-        // The later OOM wave assigns about 1,300 files to each follower.
-        assert_eq!(files(1300).weight(4), 4);
-        assert_eq!(files(usize::MAX).weight(4), 4);
+        assert_eq!(files(14).weight(8), 0);
+        assert_eq!(files(LIGHT_FILE_LIMIT).weight(8), 0);
+        assert_eq!(files(LIGHT_FILE_LIMIT + 1).weight(8), 1);
+        assert_eq!(files(LIGHT_FILE_LIMIT * 2).weight(8), 2);
+        // Single heavy queries are capped so they never monopolize all slots.
+        assert_eq!(files(1300).weight(8), 2);
+        assert_eq!(files(19_761).weight(8), 2);
+        assert_eq!(files(usize::MAX).weight(8), 2);
+        assert_eq!(files(1300).weight(4), 2);
+        assert_eq!(node_capacity(16), 8);
+        assert_eq!(node_capacity(8), 4);
+        assert_eq!(node_capacity(4), 2);
+        assert_eq!(node_capacity(2), 1);
     }
 
     #[test]
@@ -298,32 +342,38 @@ mod tests {
 
     #[tokio::test]
     async fn fifo_prevents_small_heavy_from_overtaking() {
-        let gate = Admission::new(3);
-        let held = enter(&gate, LIGHT_FILE_LIMIT * 2).await;
-        let first = gate.enter(files(LIGHT_FILE_LIMIT * 3), WAIT, || false);
+        // cap=4 => max_query_weight=2. Hold 3 units (2 + 1) leaving 1 free:
+        // a weight-2 waiter must block and prevent a weight-1 waiter behind it from overtaking.
+        let gate = Admission::new(4);
+        let held_a = enter(&gate, LIGHT_FILE_LIMIT * 2).await;
+        let held_b = enter(&gate, LIGHT_FILE_LIMIT + 1).await;
+        assert_eq!(gate.available(), 1);
+        let first = gate.enter(files(LIGHT_FILE_LIMIT * 2), WAIT, || false);
         let second = gate.enter(files(LIGHT_FILE_LIMIT + 1), WAIT, || false);
         tokio::pin!(first, second);
         assert!(futures::poll!(&mut first).is_pending());
         assert!(futures::poll!(&mut second).is_pending());
-        drop(held);
+        drop(held_a);
         let first = first.await;
-        assert!(futures::poll!(&mut second).is_pending());
-        drop(first);
+        assert!(first._permit.is_some());
+        // With held_b (1) + first (2) = 3 held, 1 unit remains for second (1).
         drop(second.await);
-        assert_eq!(gate.available(), 3);
+        drop((first, held_b));
+        assert_eq!(gate.available(), 4);
     }
 
     #[tokio::test]
     async fn cancelling_waiter_and_active_task_releases_every_permit() {
-        let gate = Arc::new(Admission::new(2));
-        let held = enter(&gate, LIGHT_FILE_LIMIT * 2).await;
+        let gate = Arc::new(Admission::new(4));
+        let held_a = enter(&gate, LIGHT_FILE_LIMIT * 2).await;
+        let held_b = enter(&gate, LIGHT_FILE_LIMIT * 2).await;
         {
             let queued = gate.enter(files(LIGHT_FILE_LIMIT * 2), WAIT, || false);
             tokio::pin!(queued);
             assert!(futures::poll!(&mut queued).is_pending());
         }
-        drop(held);
-        assert_eq!(gate.available(), 2);
+        drop((held_a, held_b));
+        assert_eq!(gate.available(), 4);
         let task_gate = gate.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
@@ -334,7 +384,7 @@ mod tests {
         rx.await.unwrap();
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        assert_eq!(gate.available(), 2);
+        assert_eq!(gate.available(), 4);
     }
 
     #[tokio::test]
@@ -383,10 +433,10 @@ mod tests {
     async fn cancellation_and_panic_while_checking_pressure_release_budget() {
         let gate = Arc::new(Admission::new(2));
         {
-            let waiting = gate.enter(files(LIGHT_FILE_LIMIT * 2), WAIT, || true);
+            let waiting = gate.enter(files(LIGHT_FILE_LIMIT + 1), WAIT, || true);
             tokio::pin!(waiting);
             assert!(futures::poll!(&mut waiting).is_pending());
-            assert_eq!(gate.available(), 0);
+            assert_eq!(gate.available(), 1);
         }
         assert_eq!(gate.available(), 2);
         let task_gate = gate.clone();
@@ -422,6 +472,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn multi_heavy_queries_run_concurrently_without_monopoly_or_5s_stall() {
+        let gate = Arc::new(Admission::new(node_capacity(16)));
+        assert_eq!(gate.capacity, 8);
+        // Warm global LazyLock metrics registry before timing.
+        drop(gate.enter(files(19_761), MAX_WAIT, || false).await);
+        // 4 concurrent 19,761-file queries (22:15 forge-server shape) must all
+        // admit immediately with permits and zero wait.
+        let start = Instant::now();
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            let guard = gate.enter(files(19_761), MAX_WAIT, || false).await;
+            assert!(guard._permit.is_some());
+            held.push(guard);
+        }
+        assert_eq!(gate.available(), 0);
+        assert!(start.elapsed() < Duration::from_millis(100));
+
+        // A 5th heavy query while RSS is healthy must fail open within
+        // UNPRESSURED_MAX_WAIT (500ms) instead of stalling for 5s.
+        let overflow_start = Instant::now();
+        let overflow = gate.enter(files(19_761), MAX_WAIT, || false).await;
+        let overflow_elapsed = overflow_start.elapsed();
+        assert!(overflow._permit.is_none());
+        assert!(
+            overflow_elapsed < Duration::from_secs(1),
+            "unpressured overflow waited too long: {overflow_elapsed:?}"
+        );
+        drop((overflow, held));
+        assert_eq!(gate.available(), 8);
+    }
+
+    #[tokio::test]
+    async fn mid_wait_pressure_spike_extends_wait_beyond_unpressured_cap() {
+        let gate = Arc::new(Admission::new(4));
+        let held_a = enter(&gate, LIGHT_FILE_LIMIT * 2).await;
+        let held_b = enter(&gate, LIGHT_FILE_LIMIT * 2).await;
+        let pressured = Arc::new(AtomicBool::new(false));
+        let p_flip = pressured.clone();
+        let flipper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            p_flip.store(true, Ordering::SeqCst);
+        });
+        let t0 = Instant::now();
+        let guard = gate
+            .enter(files(LIGHT_FILE_LIMIT * 2), Duration::from_millis(800), || {
+                pressured.load(Ordering::SeqCst)
+            })
+            .await;
+        flipper.await.unwrap();
+        assert!(guard._permit.is_none());
+        assert!(
+            t0.elapsed() >= Duration::from_millis(750),
+            "mid-wait pressure spike must hold until full max_wait, elapsed={:?}",
+            t0.elapsed()
+        );
+        drop((guard, held_a, held_b));
+        assert_eq!(gate.available(), 4);
+    }
+
+    #[tokio::test]
     async fn concurrent_mixed_load_is_bounded_before_expiry() {
         let gate = Arc::new(Admission::new(4));
         let active = Arc::new(AtomicUsize::new(0));
@@ -449,6 +559,77 @@ mod tests {
         }
         assert!(peak.load(Ordering::SeqCst) <= 4);
         assert_eq!(gate.available(), 4);
+    }
+
+    #[test]
+    #[ignore = "release benchmark comparing legacy monopoly vs non-monopolizing admission"]
+    fn bench_burst_admission_latency() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_time()
+            .build()
+            .unwrap();
+        // Simulate 11 concurrent 19,761-file queries (peak 22:19 forge-server burst),
+        // each holding the follower for 1.5s under healthy RSS (pressured=false).
+        let hold = Duration::from_millis(1500);
+        rt.block_on(async {
+            // Legacy simulation: cap=4, single query takes all 4 permits, max_wait=5s.
+            let legacy_gate = Arc::new(Semaphore::new(4));
+            let legacy_turn = Arc::new(Mutex::new(()));
+            let mut legacy_waits = Vec::new();
+            let legacy_start = Instant::now();
+            let mut set = tokio::task::JoinSet::new();
+            for _ in 0..11 {
+                let (g, t) = (legacy_gate.clone(), legacy_turn.clone());
+                set.spawn(async move {
+                    let t0 = Instant::now();
+                    let _p = tokio::time::timeout(MAX_WAIT, async {
+                        let _l = t.lock().await;
+                        g.acquire_many_owned(4).await.unwrap()
+                    })
+                    .await
+                    .ok();
+                    let w = t0.elapsed();
+                    tokio::time::sleep(hold).await;
+                    w
+                });
+            }
+            while let Some(res) = set.join_next().await {
+                legacy_waits.push(res.unwrap());
+            }
+            let legacy_wall = legacy_start.elapsed();
+
+            // New admission: cap=8 (16-core), weight=2 (4 concurrent), unpressured cap=500ms.
+            let new_gate = Arc::new(Admission::new(node_capacity(16)));
+            let mut new_waits = Vec::new();
+            let new_start = Instant::now();
+            let mut set = tokio::task::JoinSet::new();
+            for _ in 0..11 {
+                let g = new_gate.clone();
+                set.spawn(async move {
+                    let t0 = Instant::now();
+                    let _guard = g.enter(files(19_761), MAX_WAIT, || false).await;
+                    let w = t0.elapsed();
+                    tokio::time::sleep(hold).await;
+                    w
+                });
+            }
+            while let Some(res) = set.join_next().await {
+                new_waits.push(res.unwrap());
+            }
+            let new_wall = new_start.elapsed();
+            legacy_waits.sort();
+            new_waits.sort();
+            println!(
+                "ADMISSION_BENCH burst=11 hold_ms=1500 | legacy_wall_ms={} legacy_wait_p50_ms={} legacy_wait_max_ms={} | new_wall_ms={} new_wait_p50_ms={} new_wait_max_ms={}",
+                legacy_wall.as_millis(),
+                legacy_waits[legacy_waits.len() / 2].as_millis(),
+                legacy_waits.last().unwrap().as_millis(),
+                new_wall.as_millis(),
+                new_waits[new_waits.len() / 2].as_millis(),
+                new_waits.last().unwrap().as_millis(),
+            );
+        });
     }
 
     #[test]

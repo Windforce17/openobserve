@@ -866,7 +866,9 @@ pub(crate) fn block_fetch_pair(
 /// object: the vortex IO bridge's `concurrency`, and the fan-out of the
 /// scalar/bundle helpers below. Reads issued within one such wave cost one
 /// round trip of latency together.
-pub(crate) const FETCH_CONCURRENCY: usize = 8;
+/// Default concurrent range fetches per file/operation (raised 8 -> 64 to saturate
+/// 15 Gbps S3 and 16k-IOPS EBS/NVMe without serializing multi-range waves).
+pub(crate) const FETCH_CONCURRENCY: usize = 64;
 
 /// Fetch planned disjoint metadata windows concurrently without offering
 /// their gaps to a downstream `fetch_many` coalescer.

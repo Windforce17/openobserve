@@ -889,6 +889,12 @@ pub struct VixWriterOptions {
     /// not read metadata blob version 2 cannot open them. Enable only once
     /// every reader does. Ignored without the blob.
     pub sidecar_meta_only: bool,
+    /// Emit `.vxi` Format Version 2 (`layout_gen = 3`, `dict_layout = "blocks_v2"`):
+    /// zero-Vortex `terms_v2`, zstd-1 `dict_blocks_v2` with in-block restart binary search,
+    /// adaptive `plist_v2` (skip tables / complement / chunked bitset / dense-all), and
+    /// 1-RTT fat-tail `dict_v3` + `terms_dir_v2`. Default `false` (v1); enable only after
+    /// all readers support `layout_gen = 3`.
+    pub vxi_v2: bool,
 }
 
 /// Default [`VixWriterOptions::docs_chunk_bytes`]: 16 MiB (owner call
@@ -974,6 +980,7 @@ impl Default for VixWriterOptions {
             sidecar_tail_zstd: false,
             sidecar_meta_fb: false,
             sidecar_meta_only: false,
+            vxi_v2: false,
         }
     }
 }
@@ -2045,6 +2052,7 @@ impl VixWriter {
             threads,
             self.opts.merge_kway_threads,
             self.opts.term_spill_dir.as_deref(),
+            self.opts.vxi_v2,
         )?;
         for reader in inputs {
             self.partial_fields
@@ -3927,6 +3935,99 @@ impl VixWriter {
                     TermAccumulator::new(self.term_fields.len()),
                 );
                 let (blobs, count, bloom) = match self.term_spill.take() {
+                    None if self.opts.vxi_v2 => {
+                        let resident = resident.into_sorted_shards();
+                        let threads = if encode_threads == 0 {
+                            std::thread::available_parallelism().map_or(1, |n| n.get())
+                        } else {
+                            encode_threads
+                        };
+                        let kway = if kway_threads == 0 {
+                            std::thread::available_parallelism()
+                                .map_or(1, |n| n.get())
+                                .min(8)
+                        } else {
+                            kway_threads
+                        }
+                        .min(threads);
+                        let ranges = if kway > 1 {
+                            rebuild_partition_ranges(&resident, kway.saturating_mul(4))
+                        } else {
+                            Vec::new()
+                        };
+                        let (v2_set, count, bloom) = if ranges.is_empty() {
+                            let mut sink =
+                                crate::vxi_v2::VxiV2TermSink::new(row_count)?.with_bloom(make_acc());
+                            push_sorted_shards_v2(&resident, &mut sink, row_count)?;
+                            crate::vxi_v2::stitch_vxi_v2_sink_parts(vec![sink.into_parts()?])?
+                        } else {
+                            let resident = Arc::new(resident);
+                            let bloom_pairs = Arc::new(bloom_pairs.clone());
+                            let auto_pairs = Arc::new(auto_pairs.clone());
+                            let composite_pairs = Arc::new(composite_pairs.clone());
+                            let handle = crate::cpu_executor::shared_vortex_execution_handle()?;
+                            let tasks: Vec<_> = ranges
+                                .iter()
+                                .cloned()
+                                .map(|range| {
+                                    let resident = Arc::clone(&resident);
+                                    let bloom_pairs = Arc::clone(&bloom_pairs);
+                                    let auto_pairs = Arc::clone(&auto_pairs);
+                                    let composite_pairs = Arc::clone(&composite_pairs);
+                                    handle.spawn_cpu(move || {
+                                        let mut acc = crate::bloom::BloomHashAcc::from_pairs(
+                                            bloom_pairs.as_ref().clone(),
+                                        );
+                                        acc.track_auto_candidates(
+                                            auto_pairs.iter().cloned(),
+                                            &auto_policy,
+                                            row_count,
+                                        );
+                                        if !composite_pairs.is_empty() {
+                                            acc.enable_composite(composite_pairs.iter().cloned());
+                                        }
+                                        let mut sink = crate::vxi_v2::VxiV2TermSink::new(row_count)?
+                                            .with_bloom(acc);
+                                        push_sorted_shards_v2(&resident[range], &mut sink, row_count)?;
+                                        sink.into_parts()
+                                    })
+                                })
+                                .collect();
+                            let results =
+                                futures::executor::block_on(futures::future::join_all(tasks));
+                            let mut parts = Vec::with_capacity(results.len());
+                            let mut first_error = None;
+                            for result in results {
+                                match result {
+                                    Ok(part) => parts.push(part),
+                                    Err(error) => {
+                                        first_error.get_or_insert(error);
+                                    }
+                                }
+                            }
+                            if let Some(error) = first_error {
+                                return Err(error);
+                            }
+                            crate::vxi_v2::stitch_vxi_v2_sink_parts(parts)?
+                        };
+                        (v2_set.map(IndexBlobParts::V2), count, bloom)
+                    }
+                    Some(mut spilled) if self.opts.vxi_v2 => {
+                        let mut resident = resident;
+                        if !resident.is_empty() {
+                            spilled.write_run(&mut resident)?;
+                        }
+                        let mut sink =
+                            crate::vxi_v2::VxiV2TermSink::new(row_count)?.with_bloom(make_acc());
+                        let (runs, _spill_dir) = spilled.into_run_readers()?;
+                        spill::merge_spilled_terms(runs, |key, ids| {
+                            sink.push_ids(key, &ids, row_count)?;
+                            Ok(())
+                        })?;
+                        let (v2_set, count, bloom) =
+                            crate::vxi_v2::stitch_vxi_v2_sink_parts(vec![sink.into_parts()?])?;
+                        (v2_set.map(IndexBlobParts::V2), count, bloom)
+                    }
                     None => {
                         let resident = resident.into_sorted_shards();
                         let threads = if encode_threads == 0 {
@@ -4075,7 +4176,7 @@ impl VixWriter {
                             }
                             let (dict, dict_field_pages) = index.finish_with_pages();
                             (
-                                Some(IndexBlobParts {
+                                Some(IndexBlobParts::V1 {
                                     dict,
                                     dict_field_pages,
                                     dict_blocks: parts.dict_blocks,
@@ -4096,22 +4197,64 @@ impl VixWriter {
         let mut directory = None;
         let mut terms = None;
         let mut dict_field_pages = None;
+        let mut v2_tail_blobs: Vec<(&'static str, &'static str, BlobPart)> = Vec::new();
         if let Some(index) = index_blobs {
-            // The out-of-row postings region: RAW concatenated
-            // `encode_record` bytes (pointer-addressed, deliberately not a
-            // Vortex file), present only when at least one pointer cell
-            // exists.
-            if let Some(plist) = index.plist {
-                blobs.push((BLOB_TYPE_PLIST, BLOB_TAG_PLIST, plist));
+            match index {
+                IndexBlobParts::V1 {
+                    dict,
+                    dict_field_pages: pages,
+                    dict_blocks,
+                    terms: v1_terms,
+                    plist,
+                } => {
+                    if let Some(plist) = plist {
+                        blobs.push((BLOB_TYPE_PLIST, BLOB_TAG_PLIST, plist));
+                    }
+                    blobs.push((BLOB_TYPE_DICT_BLOCKS, BLOB_TAG_DICT_BLOCKS, dict_blocks));
+                    terms = Some(v1_terms);
+                    directory = Some(dict);
+                    dict_field_pages = Some(pages);
+                }
+                IndexBlobParts::V2(v2) => {
+                    if let Some(plist_v2) = v2.plist_v2 {
+                        blobs.push((
+                            crate::vxi_v2::BLOB_TYPE_PLIST_V2,
+                            crate::vxi_v2::BLOB_TAG_PLIST_V2,
+                            BlobPart::Mem(plist_v2),
+                        ));
+                    }
+                    if !v2.dict_blocks_v2.is_empty() {
+                        blobs.push((
+                            crate::vxi_v2::BLOB_TYPE_DICT_BLOCKS_V2,
+                            crate::vxi_v2::BLOB_TAG_DICT_BLOCKS_V2,
+                            BlobPart::Mem(v2.dict_blocks_v2),
+                        ));
+                    }
+                    // `terms_v2`, `dict_v3`, `terms_dir_v2` go AFTER `bloom_slot` so
+                    // `dict_v3` and `terms_dir_v2` sit right beside the Puffin footer!
+                    if !v2.terms_v2.is_empty() {
+                        v2_tail_blobs.push((
+                            crate::vxi_v2::BLOB_TYPE_TERMS_V2,
+                            crate::vxi_v2::BLOB_TAG_TERMS_V2,
+                            BlobPart::Mem(v2.terms_v2),
+                        ));
+                    }
+                    if !v2.dict_v3.is_empty() {
+                        v2_tail_blobs.push((
+                            crate::vxi_v2::BLOB_TYPE_DICT_V3,
+                            crate::vxi_v2::BLOB_TAG_DICT_V3,
+                            BlobPart::Mem(v2.dict_v3),
+                        ));
+                    }
+                    if !v2.terms_dir_v2.is_empty() {
+                        v2_tail_blobs.push((
+                            crate::vxi_v2::BLOB_TYPE_TERMS_DIR_V2,
+                            crate::vxi_v2::BLOB_TAG_TERMS_DIR_V2,
+                            BlobPart::Mem(v2.terms_dir_v2),
+                        ));
+                    }
+                }
             }
-            blobs.push((
-                BLOB_TYPE_DICT_BLOCKS,
-                BLOB_TAG_DICT_BLOCKS,
-                index.dict_blocks,
-            ));
-            terms = Some(index.terms);
-            directory = Some(index.dict);
-            dict_field_pages = Some(index.dict_field_pages);
         }
         // Per-file value blooms (byproduct of term emission, both paths).
         // #52: fold bloom-only values in for BOTH build and merge modes —
@@ -4151,6 +4294,7 @@ impl VixWriter {
             };
             blobs.push((BLOB_TYPE_DICT, BLOB_TAG_DICT, part));
         }
+        blobs.extend(v2_tail_blobs);
         Ok(IndexAssembly {
             blobs,
             bloom_slot,
@@ -4254,7 +4398,15 @@ impl VixWriter {
                 serde_json::to_string(&self.partial_fields)?,
             ),
             (PROP_TOKENIZER.to_string(), TOKENIZER_ID.to_string()),
-            (PROP_DICT_LAYOUT.to_string(), DICT_LAYOUT_BLOCKS.to_string()),
+            (
+                PROP_DICT_LAYOUT.to_string(),
+                if self.opts.vxi_v2 {
+                    crate::vxi_v2::DICT_LAYOUT_BLOCKS_V2
+                } else {
+                    DICT_LAYOUT_BLOCKS
+                }
+                .to_string(),
+            ),
             // Stamped unconditionally: readers hard-error on an absent
             // or foreign key_layout instead of silently misreading the
             // field-major dictionary
@@ -4279,7 +4431,7 @@ impl VixWriter {
         // even when no term crossed the threshold (no `plist` blob then)
         // — capability, not blob presence, is what the reader
         // dispatches on.
-        if self.opts.postings_plist_min_docs > 0 {
+        if !self.opts.vxi_v2 && self.opts.postings_plist_min_docs > 0 {
             index_properties.push((
                 PROP_PLIST_MIN_DOCS.to_string(),
                 self.opts.postings_plist_min_docs.to_string(),
@@ -4290,7 +4442,9 @@ impl VixWriter {
         // old-file repack population is `layout_gen < 2`.
         index_properties.push((
             PROP_LAYOUT_GEN.to_string(),
-            if self.opts.sidecar_tail_zstd {
+            if self.opts.vxi_v2 {
+                crate::vxi_v2::LAYOUT_GEN_VXI_V2
+            } else if self.opts.sidecar_tail_zstd {
                 LAYOUT_GEN_ZSTD
             } else {
                 LAYOUT_GEN_PLAIN
@@ -4327,7 +4481,7 @@ impl VixWriter {
         Ok(Some(build_container_parts(
             index_properties,
             blobs,
-            self.opts.sidecar_tail_zstd,
+            self.opts.sidecar_tail_zstd || self.opts.vxi_v2,
             crate::sidecar_meta::SidecarMetaMode::from_switches(
                 self.opts.sidecar_meta_fb,
                 self.opts.sidecar_meta_only,
@@ -4387,6 +4541,63 @@ impl VixWriter {
         let index_assemble_started = std::time::Instant::now();
         let mut assembly = self.assemble_index_blobs(expected_rows)?;
         // W1 budget against the stored data object (`set_data_object_bytes`)
+        self.finish_bloom_blob(&mut assembly, expected_rows, self.data_object_bytes)?;
+        let IndexAssembly {
+            blobs,
+            term_count,
+            dict_field_pages,
+            ..
+        } = assembly;
+        let index_assemble_ms = elapsed_millis_u64(index_assemble_started);
+        let index_container_started = std::time::Instant::now();
+        let container = self
+            .build_index_sidecar_container(expected_rows, term_count, blobs, dict_field_pages)?
+            .expect("index-enabled writers always produce a sidecar");
+        let index_container_ms = elapsed_millis_u64(index_container_started);
+        let oversize_skipped: u64 = self.oversize_skips.values().sum();
+        let stats = VixWriterStats {
+            row_count: expected_rows,
+            term_count,
+            index_size: container.len() as u64,
+            docs_size: 0,
+            oversize_skipped,
+            min_ts: 0,
+            max_ts: 0,
+            timings: VixWriterTimings {
+                finish_wall_ms: elapsed_millis_u64(finish_started),
+                index_assemble_ms,
+                index_container_ms,
+                ..Default::default()
+            },
+        };
+        Ok((container, stats))
+    }
+
+    /// Finalize ONLY the `.vxi` index sidecar after [`Self::merge_input_indexes`]
+    /// when the paired DATA object was produced externally (e.g. `.vix` Format Version 4
+    /// via `merge_v4_passthrough` or `VixV4Writer`).
+    pub fn finish_merged_index_sidecar(
+        mut self,
+        expected_rows: u64,
+    ) -> anyhow::Result<(Vec<u8>, VixWriterStats)> {
+        let finish_started = std::time::Instant::now();
+        if let Some(error) = &self.init_error {
+            return Err(VixError::Writer(error.clone()).into());
+        }
+        if !self.opts.index_enabled {
+            return Err(VixError::Writer(
+                "finish_merged_index_sidecar on an index-off writer".to_string(),
+            )
+            .into());
+        }
+        if self.merged_index.is_none() {
+            return Err(VixError::Writer(
+                "finish_merged_index_sidecar requires a prior merge_input_indexes call".to_string(),
+            )
+            .into());
+        }
+        let index_assemble_started = std::time::Instant::now();
+        let mut assembly = self.assemble_index_blobs(expected_rows)?;
         self.finish_bloom_blob(&mut assembly, expected_rows, self.data_object_bytes)?;
         let IndexAssembly {
             blobs,
@@ -5563,17 +5774,20 @@ pub(crate) struct TermSinkParts {
 /// blobs (`terms`/`dict_blocks`/`plist`) may be spooled ([`BlobPart`]);
 /// the small dictionary block index stays in memory. In-memory builds wrap
 /// their `Vec<u8>`s unchanged via `From<IndexBlobs>`.
-pub(crate) struct IndexBlobParts {
-    pub(crate) dict: Vec<u8>,
-    pub(crate) dict_field_pages: crate::dict_blocks::DictFieldPages,
-    pub(crate) dict_blocks: BlobPart,
-    pub(crate) terms: BlobPart,
-    pub(crate) plist: Option<BlobPart>,
+pub(crate) enum IndexBlobParts {
+    V1 {
+        dict: Vec<u8>,
+        dict_field_pages: crate::dict_blocks::DictFieldPages,
+        dict_blocks: BlobPart,
+        terms: BlobPart,
+        plist: Option<BlobPart>,
+    },
+    V2(crate::vxi_v2::VxiV2BlobSet),
 }
 
 impl From<IndexBlobs> for IndexBlobParts {
     fn from(blobs: IndexBlobs) -> Self {
-        IndexBlobParts {
+        IndexBlobParts::V1 {
             dict: blobs.dict,
             dict_field_pages: blobs.dict_field_pages,
             dict_blocks: BlobPart::Mem(blobs.dict_blocks),
@@ -5707,6 +5921,21 @@ pub(crate) fn write_index_blobs(
 fn push_sorted_shards(
     shards: &[SortedTermShard],
     sink: &mut TermSink,
+    row_count: u64,
+) -> Result<()> {
+    let mut key = Vec::new();
+    for shard in shards {
+        for (token, ids) in &shard.terms {
+            write_composite(&mut key, token, shard.field_id);
+            sink.push_ids(&key, ids, row_count)?;
+        }
+    }
+    Ok(())
+}
+
+fn push_sorted_shards_v2(
+    shards: &[SortedTermShard],
+    sink: &mut crate::vxi_v2::VxiV2TermSink,
     row_count: u64,
 ) -> Result<()> {
     let mut key = Vec::new();

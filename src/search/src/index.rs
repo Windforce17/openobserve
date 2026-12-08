@@ -272,9 +272,38 @@ impl IndexCondition {
         tokenize: &dyn Fn(&str) -> Vec<String>,
         fulltext_servable: bool,
     ) -> anyhow::Result<(VixQuery, Vec<ConjunctVerdict>)> {
+        self.to_vix_query_detailed_with_guard(
+            trace_id,
+            field_cap,
+            tokenize,
+            fulltext_servable,
+            &|_| true,
+        )
+    }
+
+    /// [`Self::to_vix_query_detailed`] with a per-conjunct safety guard
+    /// (`conjunct_safe(idx)`). Unsafe conjuncts emit [`ConjunctVerdict::Skipped`]
+    /// (triggering DataFusion filter-back) while safe siblings in the top-level
+    /// AND continue narrowing the file.
+    pub fn to_vix_query_detailed_with_guard(
+        &self,
+        trace_id: &str,
+        field_cap: &dyn Fn(&str) -> FieldCap,
+        tokenize: &dyn Fn(&str) -> Vec<String>,
+        fulltext_servable: bool,
+        conjunct_safe: &dyn Fn(usize) -> bool,
+    ) -> anyhow::Result<(VixQuery, Vec<ConjunctVerdict>)> {
         let mut exact = Vec::with_capacity(self.conditions.len());
         let mut queries: Vec<VixQuery> = Vec::with_capacity(self.conditions.len());
-        for condition in &self.conditions {
+        for (idx, condition) in self.conditions.iter().enumerate() {
+            if !conjunct_safe(idx) {
+                log::debug!(
+                    "[trace_id {trace_id}] to_vix_query: skipping conjunct {} due to per-file safety guard",
+                    condition.to_query()
+                );
+                exact.push(ConjunctVerdict::Skipped);
+                continue;
+            }
             if !fulltext_servable && condition.uses_full_text() {
                 log::debug!(
                     "[trace_id {trace_id}] to_vix_query: skipping full-text condition {}, an active full-text field is not token-indexed in this file",
@@ -365,8 +394,11 @@ impl IndexCondition {
                 Ok(query) => {
                     queries.push(query);
                     // the index form of a multi-word match_all is the token
-                    // AND: a superset of the substring predicate
-                    exact.push(if condition.can_remove_filter() {
+                    // AND: a superset of the substring predicate; LIKE
+                    // supersets are always supersets even on raw term indexes.
+                    exact.push(if condition.contains_superset_like() {
+                        ConjunctVerdict::Superset
+                    } else if condition.can_remove_filter() {
                         ConjunctVerdict::Exact
                     } else {
                         ConjunctVerdict::Phrase
@@ -516,6 +548,9 @@ pub enum Condition {
     StrMatch(String, String, bool),
     // field, decoded literal prefix (case-sensitive LIKE; filter retained)
     Prefix(String, String),
+    // field, raw SQL LIKE pattern with '_' or interior '%' (case-sensitive,
+    // non-negated; index evaluates a literal-segment superset, filter ALWAYS retained)
+    Like(String, String),
     // field, values, negated
     In(String, Vec<String>, bool),
     // Preserve OR provenance so per-file guards never change legacy IN behavior.
@@ -558,6 +593,7 @@ impl Condition {
             Condition::Equal(field, value) => format!("{field}={value}"),
             Condition::NotEqual(field, value) => format!("{field}!={value}"),
             Condition::Prefix(field, value) => format!("prefix({field}, {value:?})"),
+            Condition::Like(field, pattern) => format!("like({field}, {pattern:?})"),
             Condition::StrMatch(field, value, case_sensitive) => {
                 if *case_sensitive {
                     format!("str_match({field}, '{value}')")
@@ -700,7 +736,11 @@ impl Condition {
                 }
                 Some(LikePatternShape::Equal(value)) => Condition::Equal(field, value.to_string()),
                 Some(LikePatternShape::NotNull) => Condition::IsNotNull(field),
-                None => unreachable!(),
+                None => {
+                    let (like_field, like_pattern) = index_like_superset(expr, index_fields)
+                        .expect("LIKE gated by is_expr_valid_for_index");
+                    Condition::Like(like_field, like_pattern)
+                }
             }
         } else if let Some(expr) = expr.downcast_ref::<ScalarFunctionExpr>() {
             let name = expr.name();
@@ -864,6 +904,24 @@ impl Condition {
                 field: Some(field.clone()),
                 prefix: value.as_bytes().to_vec(),
             },
+            Condition::Like(field, pattern) => {
+                let mut segments = pruning::like_literal_segments(pattern)
+                    .ok_or_else(|| anyhow::anyhow!("LIKE pattern has no indexable literal segments"))?;
+                // On a raw-term dictionary, each `Contains` walks the field's
+                // dictionary. Because Condition::Like is always a superset
+                // (DataFusion re-applies LikeExpr), probing the single longest
+                // literal segment avoids redundant full-dictionary scans while
+                // preserving 100% superset soundness and maximum selectivity.
+                let best = segments
+                    .drain(..)
+                    .max_by_key(|seg| seg.len())
+                    .ok_or_else(|| anyhow::anyhow!("LIKE pattern has no literal segments"))?;
+                VixQuery::Contains {
+                    field: Some(field.clone()),
+                    needle: best.into_bytes(),
+                    case_insensitive: false,
+                }
+            }
             // key terms mark every doc whose flattened record has a
             // (non-null) value at the path — exactly `field IS NOT NULL`
             // (flatten omits nulls, so present == not null)
@@ -964,8 +1022,27 @@ impl Condition {
             // general negation gets NO KeyExists guard (the negated shape can
             // span several fields) — can_remove_filter() is false for it, so
             // the scan-side filter repairs the null-row semantics
-            Condition::Not(condition) => VixQuery::Not(Box::new(condition.to_vix_query(tokenize)?)),
+            Condition::Not(condition) => {
+                if condition.contains_superset_like() {
+                    anyhow::bail!("cannot invert superset LIKE condition");
+                }
+                VixQuery::Not(Box::new(condition.to_vix_query(tokenize)?))
+            }
         })
+    }
+
+    /// Whether this condition contains a superset-only [`Condition::Like`] arm.
+    fn contains_superset_like(&self) -> bool {
+        match self {
+            Condition::Like(..) => true,
+            Condition::Or(items) | Condition::And(items) => {
+                items.iter().any(Condition::contains_superset_like)
+            }
+            Condition::Not(inner) | Condition::NormalizedOr(inner) => {
+                inner.contains_superset_like()
+            }
+            _ => false,
+        }
     }
 
     /// Whether this condition evaluates full-text tokens (match_all /
@@ -1073,6 +1150,50 @@ impl Condition {
             Condition::Prefix(f, prefix) if f == field => {
                 tokens_and(like_prefix_complete_part(prefix), tokenize)
             }
+            Condition::Like(f, pattern) if f == field => {
+                let segments = pruning::like_literal_segments(pattern)?;
+                let min_len = min_token_len();
+                // Flatten decomposed token leaves across all literal segments:
+                // keep EVERY O(log D) TokenAnyField / Prefix leaf (cheap and
+                // short-circuits eval_and immediately on non-matching files),
+                // and keep at most ONE `Contains` leaf (the longest needle) so
+                // patterns like `%sub_1UcJYQ...%` or `%invoice_submission_failed%`
+                // never pay 2-3x redundant O(D) full-dictionary scans.
+                let mut fast_leaves: Vec<VixQuery> = Vec::new();
+                let mut best_contains: Option<VixQuery> = None;
+                let mut best_contains_len: usize = 0;
+                fn collect_leaf(
+                    q: VixQuery,
+                    fast: &mut Vec<VixQuery>,
+                    best_contains: &mut Option<VixQuery>,
+                    best_len: &mut usize,
+                ) {
+                    match q {
+                        VixQuery::And(subs) => {
+                            for sub in subs {
+                                collect_leaf(sub, fast, best_contains, best_len);
+                            }
+                        }
+                        VixQuery::Contains { ref needle, .. } => {
+                            if needle.len() > *best_len {
+                                *best_len = needle.len();
+                                *best_contains = Some(q);
+                            }
+                        }
+                        other => fast.push(other),
+                    }
+                }
+                for seg in &segments {
+                    if let Some(q) = str_match_token_superset(seg, min_len) {
+                        collect_leaf(q, &mut fast_leaves, &mut best_contains, &mut best_contains_len);
+                    }
+                }
+                let mut arms = fast_leaves;
+                if let Some(c) = best_contains {
+                    arms.push(c);
+                }
+                combine(arms, VixQuery::And)
+            }
             Condition::Or(items) => {
                 let arms: Option<Vec<VixQuery>> = items
                     .iter()
@@ -1104,6 +1225,7 @@ impl Condition {
             | Condition::NumericCmp(field, ..)
             | Condition::Regex(field, _)
             | Condition::Prefix(field, _)
+            | Condition::Like(field, _)
             | Condition::StrMatch(field, ..) => {
                 fields.insert(field.clone());
             }
@@ -1147,6 +1269,7 @@ impl Condition {
             | Condition::StrMatch(field, ..)
             | Condition::Regex(field, _)
             | Condition::Prefix(field, _)
+            | Condition::Like(field, _)
             | Condition::IsNotNull(field) => null_fields.contains(field),
             // IS NULL on an all-null field is genuinely TRUE for every row
             Condition::IsNull(_) => false,
@@ -1173,7 +1296,8 @@ impl Condition {
             // comparisons on NULL are UNKNOWN, never genuinely FALSE
             Condition::Equal(field, _)
             | Condition::NotEqual(field, _)
-            | Condition::Prefix(field, _) => null_fields.contains(field),
+            | Condition::Prefix(field, _)
+            | Condition::Like(field, _) => null_fields.contains(field),
             // `NULL IN (..)` / `NULL NOT IN (..)` are UNKNOWN — except the
             // degenerate empty list, which is vacuously FALSE
             Condition::In(field, values, _) => !values.is_empty() && null_fields.contains(field),
@@ -1213,6 +1337,7 @@ impl Condition {
             | Condition::NumericCmp(field, ..)
             | Condition::Regex(field, _)
             | Condition::Prefix(field, _)
+            | Condition::Like(field, _)
             | Condition::IsNotNull(field)
             | Condition::IsNull(field) => {
                 fields.insert(field.clone());
@@ -1271,6 +1396,19 @@ impl Condition {
                     false,
                     Arc::new(Column::new(name, index)),
                     get_scalar_value(&pruning::prefix_pattern(value), data_type)?,
+                )))
+            }
+            Condition::Like(name, pattern) => {
+                let index = schema.index_of(name)?;
+                let data_type = schema.field(index).data_type();
+                if !pruning::string_type(data_type) {
+                    anyhow::bail!("LIKE field {name} has non-string scan type {data_type}");
+                }
+                Ok(Arc::new(LikeExpr::new(
+                    false,
+                    false,
+                    Arc::new(Column::new(name, index)),
+                    get_scalar_value(pattern, data_type)?,
                 )))
             }
             Condition::In(name, values, negated) => {
@@ -1337,25 +1475,35 @@ impl Condition {
                     .trim_start_matches('*') // contains
                     .trim_end_matches('*') // prefix or contains
                     .to_string();
-                let term = if cfg.common.utf8_view_enabled {
-                    Arc::new(Literal::new(ScalarValue::Utf8View(Some(format!(
-                        "%{value}%"
-                    )))))
+                let pattern = format!("%{value}%");
+                let default_term: Arc<dyn PhysicalExpr> = if cfg.common.utf8_view_enabled {
+                    Arc::new(Literal::new(ScalarValue::Utf8View(Some(pattern.clone()))))
                 } else {
-                    Arc::new(Literal::new(ScalarValue::Utf8(Some(format!("%{value}%")))))
+                    Arc::new(Literal::new(ScalarValue::Utf8(Some(pattern.clone()))))
                 };
                 let mut expr_list: Vec<Arc<dyn PhysicalExpr>> =
                     Vec::with_capacity(fst_fields.len());
                 for field in fst_fields.iter() {
-                    let term = if !cfg.common.utf8_view_enabled
-                        && let Some((_idx, schema_field)) = schema.column_with_name(field)
-                        && schema_field.data_type() == &DataType::LargeUtf8
+                    // Always match the column's actual physical DataType so residual evaluation
+                    // over legacy Utf8 or native Utf8View batches never fails with
+                    // `Invalid string/binary operation: Utf8 ILIKE Utf8View`.
+                    let term: Arc<dyn PhysicalExpr> = if let Some((_idx, schema_field)) =
+                        schema.column_with_name(field)
                     {
-                        Arc::new(Literal::new(ScalarValue::LargeUtf8(Some(format!(
-                            "%{value}%"
-                        )))))
+                        match schema_field.data_type() {
+                            DataType::Utf8View => {
+                                Arc::new(Literal::new(ScalarValue::Utf8View(Some(pattern.clone()))))
+                            }
+                            DataType::LargeUtf8 => {
+                                Arc::new(Literal::new(ScalarValue::LargeUtf8(Some(pattern.clone()))))
+                            }
+                            DataType::Utf8 => {
+                                Arc::new(Literal::new(ScalarValue::Utf8(Some(pattern.clone()))))
+                            }
+                            _ => default_term.clone(),
+                        }
                     } else {
-                        term.clone()
+                        default_term.clone()
                     };
                     expr_list.push(create_like_expr_with_not_null(field, term, schema));
                 }
@@ -1368,7 +1516,7 @@ impl Condition {
             }
             Condition::FuzzyMatchAll(value, distance) => {
                 let fuzzy_expr = Arc::new(fuzzy_match_udf::FUZZY_MATCH_UDF.clone());
-                let term = if cfg.common.utf8_view_enabled {
+                let default_term: Arc<dyn PhysicalExpr> = if cfg.common.utf8_view_enabled {
                     Arc::new(Literal::new(ScalarValue::Utf8View(Some(value.to_string()))))
                 } else {
                     Arc::new(Literal::new(ScalarValue::Utf8(Some(value.to_string()))))
@@ -1377,15 +1525,23 @@ impl Condition {
                 let mut expr_list: Vec<Arc<dyn PhysicalExpr>> =
                     Vec::with_capacity(fst_fields.len());
                 for field in fst_fields.iter() {
-                    let term = if !cfg.common.utf8_view_enabled
-                        && let Some((_idx, schema_field)) = schema.column_with_name(field)
-                        && schema_field.data_type() == &DataType::LargeUtf8
+                    let term: Arc<dyn PhysicalExpr> = if let Some((_idx, schema_field)) =
+                        schema.column_with_name(field)
                     {
-                        Arc::new(Literal::new(ScalarValue::LargeUtf8(Some(
-                            value.to_string(),
-                        ))))
+                        match schema_field.data_type() {
+                            DataType::Utf8View => {
+                                Arc::new(Literal::new(ScalarValue::Utf8View(Some(value.to_string()))))
+                            }
+                            DataType::LargeUtf8 => {
+                                Arc::new(Literal::new(ScalarValue::LargeUtf8(Some(value.to_string()))))
+                            }
+                            DataType::Utf8 => {
+                                Arc::new(Literal::new(ScalarValue::Utf8(Some(value.to_string()))))
+                            }
+                            _ => default_term.clone(),
+                        }
                     } else {
-                        term.clone()
+                        default_term.clone()
                     };
                     let new_expr = Arc::new(ScalarFunctionExpr::try_new(
                         fuzzy_expr.clone(),
@@ -1448,6 +1604,7 @@ impl Condition {
             Condition::NumericCmp(_, _, negated, _) => !negated,
             Condition::Regex(..) => false,
             Condition::Prefix(..) => false,
+            Condition::Like(..) => false,
             // exact on core files (key term present == non-null); files without
             // key terms skip the condition and get the filter re-applied
             Condition::IsNotNull(..) => true,
@@ -1489,6 +1646,40 @@ pub(crate) fn index_like_prefix(
     }
     let literal = expr.pattern().downcast_ref::<Literal>()?;
     pruning::like_prefix(pruning::string_literal(literal.value())?)
+}
+
+/// Extract a superset-only indexable `LIKE` predicate for case-sensitive,
+/// non-negated patterns containing `_`, `\` escapes, or interior `%` that
+/// still contain at least one indexable literal segment (e.g. `%sub_1UcJ...%`,
+/// `%invoice_submission_failed%`, `%ipcheck-ufkf7d5t%scheduled%`).
+/// The DataFusion `LikeExpr` is ALWAYS re-applied (`can_remove_filter() == false`).
+pub(crate) fn index_like_superset(
+    expr: &LikeExpr,
+    index_fields: &HashMap<String, DataType>,
+) -> Option<(String, String)> {
+    if !get_config().common.vix_like_prefix_pruning_enabled
+        || expr.negated()
+        || expr.case_insensitive()
+    {
+        return None;
+    }
+    let column = expr.expr().downcast_ref::<Column>()?;
+    if !index_fields
+        .get(column.name())
+        .is_some_and(pruning::string_type)
+    {
+        return None;
+    }
+    let pattern = pruning::string_literal(expr.pattern().downcast_ref::<Literal>()?.value())?;
+    let segments = pruning::like_literal_segments(pattern)?;
+    let min_len = min_token_len();
+    if !segments
+        .iter()
+        .any(|seg| str_match_token_superset(seg, min_len).is_some())
+    {
+        return None;
+    }
+    Some((column.name().to_string(), pattern.to_string()))
 }
 
 // TODO: duplication with datafusion/optimizer/physical_optimizer/utils.rs
@@ -4168,5 +4359,45 @@ mod tests {
             .expect("spawn small-stack thread")
             .join()
             .expect("deep OR chain must not overflow the stack");
+    }
+
+    #[test]
+    fn test_match_all_residual_handles_utf8_and_utf8view_mixed_schemas() {
+        use datafusion::arrow::array::{BooleanArray, RecordBatch, StringArray, StringViewArray};
+        use datafusion::arrow::datatypes::{Field, Schema};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("legacy_utf8", DataType::Utf8, true),
+            Field::new("native_view", DataType::Utf8View, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec![
+                    Some("ok"),
+                    Some("upstream ERROR happened"),
+                    None,
+                ])),
+                Arc::new(StringViewArray::from(vec![
+                    Some("another error line"),
+                    Some("healthy"),
+                    Some("healthy"),
+                ])),
+            ],
+        )
+        .unwrap();
+        let cond = Condition::MatchAll("error".to_string());
+        let expr = cond
+            .to_physical_expr(&schema, &["legacy_utf8".to_string(), "native_view".to_string()])
+            .expect("MatchAll expr builds cleanly for mixed Utf8 + Utf8View schema");
+        let col_val = expr
+            .evaluate(&batch)
+            .expect("ILIKE residual must never fail with Utf8 ILIKE Utf8View");
+        let arr = col_val.into_array(batch.num_rows()).unwrap();
+        let flags = arr.as_any().downcast_ref::<BooleanArray>().unwrap();
+        assert_eq!(flags.len(), 3);
+        assert!(flags.value(0)); // matched in native_view
+        assert!(flags.value(1)); // matched in legacy_utf8
+        assert!(!flags.value(2)); // neither matched
     }
 }

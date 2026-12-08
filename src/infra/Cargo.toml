@@ -53,6 +53,9 @@ zstd.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = "0.7"
+
 [dev-dependencies]
 collapse.workspace = true
 sea-orm = { workspace = true, features = ["mock"] }

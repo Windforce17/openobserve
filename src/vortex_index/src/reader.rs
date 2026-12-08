@@ -161,9 +161,17 @@ impl ReaderMemory {
         self.peak.fetch_max(total, Ordering::AcqRel);
     }
 
-    fn subtract(&self, bytes: usize) {
-        self.bytes.fetch_sub(bytes, Ordering::AcqRel);
-        self.total.fetch_sub(bytes, Ordering::AcqRel);
+    pub(crate) fn subtract(&self, bytes: usize) {
+        let _ = self
+            .bytes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(bytes))
+            });
+        let _ = self
+            .total
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(bytes))
+            });
     }
 
     fn size(&self) -> usize {
@@ -423,7 +431,7 @@ pub(crate) const PARTIAL_RECORD_MIN_BYTES: u64 = 1024 * 1024;
 /// production shape — a handful of tokens scoped to the FTS fields — plans
 /// ~5 blocks / 40 KB, an unscoped match_all over a 1,000-field schema plans
 /// megabytes (one block per field).
-pub(crate) const MERGED_POINT_WAVE_MAX_BYTES: u64 = 256 * 1024;
+pub(crate) const MERGED_POINT_WAVE_MAX_BYTES: u64 = 512 * 1024;
 
 /// Bytes one wave of a merged OR point run ([`VixReader::union_point_run`])
 /// may plan to fetch: the terms-table chunks one scan reads, or the
@@ -588,6 +596,17 @@ enum PlistCursorRecord {
         prefix: Bytes,
         header_len: usize,
         reuse: Option<PlistCursorReuse>,
+    },
+    V2Memory {
+        record: Bytes,
+        row_count: u32,
+    },
+    V2Ranged {
+        source: Arc<dyn VixRangeSource>,
+        range: Range<u64>,
+        prefix: Bytes,
+        header: crate::vxi_v2::PostingV2Header,
+        row_count: u32,
     },
 }
 
@@ -807,6 +826,133 @@ impl PlistCursor {
                     })
                     .collect()
             }
+            PlistCursorRecord::V2Memory { record, row_count } => targets
+                .iter()
+                .map(|&target| {
+                    check_read_cancelled()?;
+                    crate::vxi_v2::rank_at_posting_v2(record, *row_count, target)
+                        .map_err(anyhow::Error::from)
+                })
+                .collect(),
+            PlistCursorRecord::V2Ranged {
+                source,
+                range,
+                prefix,
+                header,
+                row_count,
+            } => {
+                let total_len = (range.end - range.start) as usize;
+                match header {
+                    crate::vxi_v2::PostingV2Header::DenseAll => Ok(targets
+                        .iter()
+                        .map(|&t| u64::from(t.min(*row_count)))
+                        .collect()),
+                    crate::vxi_v2::PostingV2Header::BitPackSkip {
+                        complement,
+                        list_count,
+                        blocks_start,
+                        skips,
+                    } => {
+                        let mut needed_spans: Vec<usize> = Vec::new();
+                        for &t in targets {
+                            let clamped = t.min(*row_count);
+                            if clamped == 0 {
+                                continue;
+                            }
+                            let span = skips.partition_point(|s| s.last_doc_id < clamped);
+                            if !needed_spans.contains(&span) {
+                                needed_spans.push(span);
+                            }
+                        }
+                        needed_spans.sort_unstable();
+                        let mut span_bytes: HashMap<usize, Bytes> =
+                            HashMap::with_capacity(needed_spans.len());
+                        let mut miss_spans = Vec::new();
+                        let mut miss_ranges = Vec::new();
+                        for &span in &needed_spans {
+                            let rel_lo = if span == 0 {
+                                *blocks_start
+                            } else {
+                                *blocks_start + skips[span - 1].byte_offset as usize
+                            };
+                            let rel_hi = if span < skips.len() {
+                                *blocks_start + skips[span].byte_offset as usize
+                            } else {
+                                total_len
+                            };
+                            if rel_hi <= prefix.len() {
+                                span_bytes.insert(span, prefix.slice(rel_lo..rel_hi));
+                            } else {
+                                miss_spans.push(span);
+                                miss_ranges.push(
+                                    (range.start + rel_lo as u64)..(range.start + rel_hi as u64),
+                                );
+                            }
+                        }
+                        if !miss_ranges.is_empty() {
+                            let fetched =
+                                crate::source::block_fetch_many(source.as_ref(), miss_ranges)?;
+                            for (span, bytes) in miss_spans.into_iter().zip(fetched) {
+                                span_bytes.insert(span, bytes);
+                            }
+                        }
+                        let mut decoded_cache: HashMap<usize, Vec<u32>> =
+                            HashMap::with_capacity(needed_spans.len());
+                        let mut out = Vec::with_capacity(targets.len());
+                        for &t in targets {
+                            check_read_cancelled()?;
+                            let clamped = t.min(*row_count);
+                            if clamped == 0 {
+                                out.push(0);
+                                continue;
+                            }
+                            let span = skips.partition_point(|s| s.last_doc_id < clamped);
+                            let buf = match decoded_cache.entry(span) {
+                                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                                std::collections::hash_map::Entry::Vacant(v) => {
+                                    let mut tmp =
+                                        Vec::with_capacity(crate::vxi_v2::PLIST_V2_SKIP_DOCS);
+                                    crate::vxi_v2::postings_v2::decode_skip_span(
+                                        &span_bytes[&span],
+                                        span,
+                                        *list_count,
+                                        skips,
+                                        &mut tmp,
+                                    )?;
+                                    v.insert(tmp)
+                                }
+                            };
+                            let before =
+                                (span * crate::vxi_v2::PLIST_V2_SKIP_DOCS).min(*list_count as usize);
+                            let in_span = buf.partition_point(|&id| id < clamped);
+                            let raw_rank = (before + in_span) as u64;
+                            out.push(if *complement {
+                                u64::from(clamped).saturating_sub(raw_rank)
+                            } else {
+                                raw_rank
+                            });
+                        }
+                        Ok(out)
+                    }
+                    crate::vxi_v2::PostingV2Header::ChunkedBitset { .. } => {
+                        // ChunkedBitset is at most row_count/8 bytes (<= 1 MiB for 8M rows);
+                        // load once to answer all histogram bucket ranks with zero extra RTTs!
+                        let full = if prefix.len() == total_len {
+                            prefix.clone()
+                        } else {
+                            crate::source::block_fetch(source.as_ref(), range.clone())?
+                        };
+                        targets
+                            .iter()
+                            .map(|&target| {
+                                check_read_cancelled()?;
+                                crate::vxi_v2::rank_at_posting_v2(&full, *row_count, target)
+                                    .map_err(anyhow::Error::from)
+                            })
+                            .collect()
+                    }
+                }
+            }
         }
     }
 
@@ -867,7 +1013,268 @@ impl PlistCursor {
                     }
                 }
             }
+            PlistCursorRecord::V2Memory { record, row_count } => {
+                Ok(crate::vxi_v2::for_each_in_range_posting_v2(
+                    record,
+                    *row_count,
+                    start,
+                    end,
+                    |doc| {
+                        check_read_cancelled()?;
+                        on_doc(doc).map_err(VixError::Callback)?;
+                        Ok(())
+                    },
+                )?)
+            }
+            PlistCursorRecord::V2Ranged {
+                source,
+                range,
+                prefix,
+                header,
+                row_count,
+            } => {
+                let hi = end.min(*row_count);
+                if start >= hi {
+                    return Ok(());
+                }
+                let total_len = (range.end - range.start) as usize;
+                match header {
+                    crate::vxi_v2::PostingV2Header::DenseAll => {
+                        for doc in start..hi {
+                            if doc.is_multiple_of(4096) {
+                                check_read_cancelled()?;
+                            }
+                            on_doc(doc)?;
+                        }
+                        Ok(())
+                    }
+                    crate::vxi_v2::PostingV2Header::BitPackSkip {
+                        complement,
+                        list_count,
+                        blocks_start,
+                        skips,
+                    } => {
+                        let first_span = skips.partition_point(|s| s.last_doc_id < start);
+                        let last_span = skips.partition_point(|s| s.last_doc_id < hi - 1);
+                        let rel_lo = if first_span == 0 {
+                            *blocks_start
+                        } else {
+                            *blocks_start + skips[first_span - 1].byte_offset as usize
+                        };
+                        let rel_hi = if last_span < skips.len() {
+                            *blocks_start + skips[last_span].byte_offset as usize
+                        } else {
+                            total_len
+                        };
+                        let window = if rel_hi <= prefix.len() {
+                            prefix.slice(rel_lo..rel_hi)
+                        } else {
+                            crate::source::block_fetch(
+                                source.as_ref(),
+                                (range.start + rel_lo as u64)..(range.start + rel_hi as u64),
+                            )?
+                        };
+                        let mut span_buf = Vec::with_capacity(crate::vxi_v2::PLIST_V2_SKIP_DOCS);
+                        if !*complement {
+                            for span in first_span..=last_span {
+                                check_read_cancelled()?;
+                                let s_lo = if span == 0 {
+                                    *blocks_start - rel_lo
+                                } else {
+                                    (*blocks_start + skips[span - 1].byte_offset as usize) - rel_lo
+                                };
+                                let s_hi = if span < skips.len() {
+                                    (*blocks_start + skips[span].byte_offset as usize) - rel_lo
+                                } else {
+                                    rel_hi - rel_lo
+                                };
+                                crate::vxi_v2::postings_v2::decode_skip_span(
+                                    &window[s_lo..s_hi],
+                                    span,
+                                    *list_count,
+                                    skips,
+                                    &mut span_buf,
+                                )?;
+                                let p0 = span_buf.partition_point(|&d| d < start);
+                                for &d in &span_buf[p0..] {
+                                    if d >= hi {
+                                        return Ok(());
+                                    }
+                                    on_doc(d)?;
+                                }
+                            }
+                            Ok(())
+                        } else {
+                            let mut absent = Vec::new();
+                            for span in first_span..=last_span {
+                                check_read_cancelled()?;
+                                let s_lo = if span == 0 {
+                                    *blocks_start - rel_lo
+                                } else {
+                                    (*blocks_start + skips[span - 1].byte_offset as usize) - rel_lo
+                                };
+                                let s_hi = if span < skips.len() {
+                                    (*blocks_start + skips[span].byte_offset as usize) - rel_lo
+                                } else {
+                                    rel_hi - rel_lo
+                                };
+                                crate::vxi_v2::postings_v2::decode_skip_span(
+                                    &window[s_lo..s_hi],
+                                    span,
+                                    *list_count,
+                                    skips,
+                                    &mut span_buf,
+                                )?;
+                                let p0 = span_buf.partition_point(|&d| d < start);
+                                for &d in &span_buf[p0..] {
+                                    if d >= hi {
+                                        break;
+                                    }
+                                    absent.push(d);
+                                }
+                            }
+                            let mut ai = 0usize;
+                            for d in start..hi {
+                                if ai < absent.len() && absent[ai] == d {
+                                    ai += 1;
+                                } else {
+                                    on_doc(d)?;
+                                }
+                            }
+                            Ok(())
+                        }
+                    }
+                    crate::vxi_v2::PostingV2Header::ChunkedBitset {
+                        row_count: hdr_rows,
+                        chunk_tags,
+                        chunk_offsets,
+                        ..
+                    } => {
+                        let c0 = (start as usize) / crate::vxi_v2::BITSET_CHUNK_ROWS;
+                        let c1 = ((hi - 1) as usize) / crate::vxi_v2::BITSET_CHUNK_ROWS;
+                        let mut touched = Vec::new();
+                        let mut ranges = Vec::new();
+                        let total = (*hdr_rows) as usize;
+                        for (c, &tag) in chunk_tags
+                            .iter()
+                            .enumerate()
+                            .skip(c0)
+                            .take(c1.saturating_sub(c0) + 1)
+                        {
+                            if tag == 2 {
+                                let chunk_rows = crate::vxi_v2::BITSET_CHUNK_ROWS
+                                    .min(total.saturating_sub(c * crate::vxi_v2::BITSET_CHUNK_ROWS));
+                                let nbytes = chunk_rows.div_ceil(8) as u64;
+                                let off = chunk_offsets[c] as u64;
+                                touched.push(c);
+                                ranges.push((range.start + off)..(range.start + off + nbytes));
+                            }
+                        }
+                        let fetched = if ranges.is_empty() {
+                            Vec::new()
+                        } else {
+                            crate::source::block_fetch_many(source.as_ref(), ranges)?
+                        };
+                        let mut cmap: HashMap<usize, Bytes> = HashMap::with_capacity(touched.len());
+                        for (c, b) in touched.into_iter().zip(fetched) {
+                            cmap.insert(c, b);
+                        }
+                        for c in c0..=c1.min(chunk_tags.len().saturating_sub(1)) {
+                            check_read_cancelled()?;
+                            let chunk_lo = (c * crate::vxi_v2::BITSET_CHUNK_ROWS) as u32;
+                            let chunk_hi = (((c + 1) * crate::vxi_v2::BITSET_CHUNK_ROWS) as u32)
+                                .min(hi);
+                            let lo = start.max(chunk_lo);
+                            match chunk_tags[c] {
+                                0 => {}
+                                1 => {
+                                    for d in lo..chunk_hi {
+                                        on_doc(d)?;
+                                    }
+                                }
+                                2 => {
+                                    let bits = &cmap[&c];
+                                    let local_lo = (lo - chunk_lo) as usize;
+                                    let local_hi = (chunk_hi - chunk_lo) as usize;
+                                    let mut bi = local_lo >> 3;
+                                    let end_bi = local_hi.div_ceil(8);
+                                    while bi < end_bi && bi < bits.len() {
+                                        let mut byte = bits[bi];
+                                        if bi == (local_lo >> 3) {
+                                            byte &= !((1u8 << (local_lo & 7)) - 1);
+                                        }
+                                        let base = chunk_lo + (bi as u32) * 8;
+                                        while byte != 0 {
+                                            let tz = byte.trailing_zeros();
+                                            let doc = base + tz;
+                                            if doc < chunk_hi {
+                                                on_doc(doc)?;
+                                            }
+                                            byte &= byte - 1;
+                                        }
+                                        bi += 1;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        Ok(())
+                    }
+                }
+            }
         }
+    }
+
+    /// Zero-index-change streaming top-N doc-id extraction over `[start, end)` using the
+    /// existing `SKIP_STRIDE=8` skip table.
+    ///
+    /// Walks in 8,192-row windows from `start` forward (`ascend == false`, newest first in
+    /// `ts_desc` files) or from `end` backward (`ascend == true`, oldest first) and stops
+    /// as soon as `limit` doc IDs are collected — avoiding full-file postings decoding on
+    /// dense terms!
+    pub fn take_first_n_in_range(
+        &self,
+        start: u32,
+        end: u32,
+        limit: usize,
+        ascend: bool,
+    ) -> anyhow::Result<Vec<u32>> {
+        if limit == 0 || start >= end || self.doc_count == 0 {
+            return Ok(Vec::new());
+        }
+        const WINDOW_ROWS: u32 = 8_192;
+        let mut out = Vec::with_capacity(limit.min(1024));
+        if !ascend {
+            let mut cur = start;
+            while cur < end && out.len() < limit {
+                let w_end = cur.saturating_add(WINDOW_ROWS).min(end);
+                self.for_each_in_range(cur, w_end, |doc| {
+                    if out.len() < limit {
+                        out.push(doc);
+                    }
+                    Ok(())
+                })?;
+                cur = w_end;
+            }
+        } else {
+            let mut cur = end;
+            while cur > start && out.len() < limit {
+                let w_start = cur.saturating_sub(WINDOW_ROWS).max(start);
+                let mut win = Vec::new();
+                self.for_each_in_range(w_start, cur, |doc| {
+                    win.push(doc);
+                    Ok(())
+                })?;
+                for doc in win.into_iter().rev() {
+                    out.push(doc);
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+                cur = w_start;
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -976,6 +1383,12 @@ pub struct VixReader {
     dict_decoded_len: Option<usize>,
     terms_blob: Option<BlobHandle>,
     docs_blob: BlobHandle,
+    /// Format Version 4 data object source (eager in-memory or lazily opened on first
+    /// docs access so pure `.vxi` index queries never fetch v4 data bytes).
+    v4_docs: Option<V4DocsBacking>,
+    /// Format Version 2 `.vxi` index sidecar reader (`layout_gen = 3`, `dict_layout = "blocks_v2"`),
+    /// `None` on v1 sidecars or zero-term files.
+    vxi_v2: Option<Arc<crate::vxi_v2::VxiV2Reader>>,
     /// The per-file value-bloom blob (`None` on files written before the
     /// capability existed).
     bloom_blob: Option<BlobHandle>,
@@ -1051,6 +1464,50 @@ pub struct VixReader {
     layout_gen: u32,
 }
 
+/// Backing handle for Format Version 4 data objects opened via [`VixReader`].
+enum V4DocsBacking {
+    Mem(Arc<crate::v4::VixDocsV4>),
+    Ranged {
+        source: Arc<dyn VixRangeSource>,
+        /// Store only the source-agnostic, tail-free [`VixDocsV4Shared`] handle so
+        /// `VixReader` entries cached in `GLOBAL_CACHE` never pin the 768 KiB `tail_bytes`
+        /// buffer and can share parsed metadata directly with `V4_DOCS_CACHE`.
+        opened: OnceLock<Arc<crate::v4::VixDocsV4Shared>>,
+    },
+}
+
+impl V4DocsBacking {
+    fn get_or_open(&self) -> Result<Arc<crate::v4::VixDocsV4>> {
+        match self {
+            Self::Mem(v4) => Ok(Arc::clone(v4)),
+            Self::Ranged { source, opened } => {
+                if let Some(shared) = opened.get() {
+                    return Ok(Arc::new(crate::v4::VixDocsV4::from_shared(
+                        Arc::clone(shared),
+                        Arc::clone(source),
+                    )));
+                }
+                let v4 = crate::v4::VixDocsV4::open_ranged(Arc::clone(source))?;
+                let _ = opened.set(v4.shared());
+                Ok(Arc::new(v4))
+            }
+        }
+    }
+
+    fn peek_shared(&self) -> Option<Arc<crate::v4::VixDocsV4Shared>> {
+        match self {
+            Self::Mem(v4) => Some(v4.shared()),
+            Self::Ranged { opened, .. } => opened.get().cloned(),
+        }
+    }
+
+    fn seed_shared(&self, shared: Arc<crate::v4::VixDocsV4Shared>) {
+        if let Self::Ranged { opened, .. } = self {
+            let _ = opened.set(shared);
+        }
+    }
+}
+
 /// One resolved dictionary index for a field-qualified operation: the
 /// shared whole-dictionary index (no field pages) or the field's own
 /// retained restart-page index. Derefs to [`crate::dict_blocks::DictIndex`]
@@ -1116,6 +1573,11 @@ impl DocsPointReader<'_> {
         if let Some(schema) = self.schema.get() {
             return Ok(Arc::clone(schema));
         }
+        if let Some(v4) = self.reader.v4_docs()? {
+            return Ok(Arc::clone(
+                self.schema.get_or_init(|| Arc::clone(v4.schema())),
+            ));
+        }
         let _scope = self.reader.memory.enter();
         check_read_cancelled()?;
         let (schema, _opening) = crate::container::blob_arrow_schema_owned(&self.blob)?;
@@ -1134,6 +1596,9 @@ impl DocsPointReader<'_> {
 
     fn read_columns_rows_inner(&self, names: &[&str], row_ids: &[u64]) -> Result<RecordBatch> {
         check_read_cancelled()?;
+        if self.reader.v4_docs.is_some() {
+            return self.reader.read_docs_columns_rows(names, row_ids);
+        }
         let schema = self.schema_inner()?;
         let _memo = match &self.blob {
             BlobHandle::Ranged(ranged) => Some(ranged.prefetch_scope(Arc::clone(&self.windows))),
@@ -1170,12 +1635,25 @@ impl VixReader {
             Some(bytes) => Some(parse_container(bytes)?),
             None => None,
         };
+        let v4_docs = if container
+            .properties
+            .get(crate::container::PROP_VERSION)
+            .map(String::as_str)
+            == Some(crate::v4::VIX_DATA_FORMAT_V4)
+        {
+            Some(V4DocsBacking::Mem(Arc::new(crate::v4::VixDocsV4::open(
+                data.clone(),
+            )?)))
+        } else {
+            None
+        };
         Ok(Self::from_containers(
             container,
             index_container,
             true,
             owned_bytes,
             None,
+            v4_docs,
         )?)
     }
 
@@ -1289,12 +1767,26 @@ impl VixReader {
                 None,
             ),
         };
+        let v4_docs = if container
+            .properties
+            .get(crate::container::PROP_VERSION)
+            .map(String::as_str)
+            == Some(crate::v4::VIX_DATA_FORMAT_V4)
+        {
+            Some(V4DocsBacking::Ranged {
+                source: Arc::clone(&source),
+                opened: OnceLock::new(),
+            })
+        } else {
+            None
+        };
         Ok(Self::from_containers(
             container,
             index_container,
             false,
             0,
             lazy_dict,
+            v4_docs,
         )?)
     }
 
@@ -1335,6 +1827,7 @@ impl VixReader {
         eager_docs_schema: bool,
         owned_bytes: usize,
         lazy_dict: Option<bool>,
+        v4_docs: Option<V4DocsBacking>,
     ) -> Result<Self> {
         crate::reader_compact::initialize_reader_compact()
             .map_err(|error| VixError::Malformed(error.to_string()))?;
@@ -1571,110 +2064,134 @@ impl VixReader {
         let mut dict_decoded_bytes = 0usize;
         let mut dict_decoded_len = None;
         let mut _dict_pending = None;
+        let mut vxi_v2: Option<Arc<crate::vxi_v2::VxiV2Reader>> = None;
         if let Some(mut index) = index_container {
             if term_count > 0 {
-                // The dictionary is the BLOCK layout — the only readable
-                // layout. Monolithic-FST files were retired without read
-                // support (ENGINE-BACKLOG #18): absent/foreign layouts
-                // hard-error here.
-                match index.properties.get(PROP_DICT_LAYOUT).map(String::as_str) {
-                    Some(DICT_LAYOUT_BLOCKS) => {}
-                    other => {
-                        return Err(VixError::Malformed(format!(
-                            "unsupported dict layout {other:?}: this reader only supports \
-                             {DICT_LAYOUT_BLOCKS:?} (pre-block dictionaries were retired)",
-                        )));
-                    }
-                }
-                if let Some(codec) = index.dict_codec.as_ref() {
-                    if !matches!(codec, puffin::CompressionCodec::Zstd) {
-                        return Err(VixError::Malformed(format!(
-                            "unsupported dict blob codec {codec:?}: this reader decodes zstd only"
-                        )));
-                    }
-                    let handle = index
-                        .dict
-                        .take()
-                        .ok_or_else(|| VixError::Malformed("missing dict blob".to_string()))?;
-                    if lazy_dict {
-                        let compressed_len = usize::try_from(handle.len()).map_err(|_| {
-                            VixError::Malformed("compressed dict length exceeds usize".into())
-                        })?;
-                        let _fetch =
-                            crate::source::current_reader_memory().reserve(compressed_len)?;
-                        let compressed = match handle {
-                            // Moved, not cloned: as the sole owner of a
-                            // tail-resident frame the compaction below keeps
-                            // its allocation instead of copying it.
-                            BlobHandle::Mem(bytes) => bytes,
-                            BlobHandle::Ranged(blob) => crate::source::block_fetch(
-                                blob.source.as_ref(),
-                                blob.range.clone(),
-                            )?,
-                        };
-                        let len = zstd::zstd_safe::get_frame_content_size(&compressed)
-                            .map_err(|e| {
-                                VixError::Malformed(format!("dict index zstd frame header: {e}"))
-                            })?
-                            .ok_or_else(|| {
-                                VixError::Malformed(
-                                    "dict index zstd frame lacks a content size".into(),
-                                )
-                            })?;
-                        if len > DICT_RESIDENT_MAX_BYTES {
-                            return Err(VixError::Malformed(
-                                "compressed dict exceeds maximum".into(),
-                            ));
+                let is_vxi_v2 = index.properties.get(PROP_DICT_LAYOUT).map(String::as_str)
+                    == Some(crate::vxi_v2::DICT_LAYOUT_BLOCKS_V2)
+                    || index.dict_v3.is_some()
+                    || index.terms_v2.is_some();
+                if is_vxi_v2 {
+                    let mut fields_by_name = HashMap::new();
+                    for (idx, entry) in fields.iter().enumerate() {
+                        if let Ok(fid) = u16::try_from(idx) {
+                            fields_by_name.insert(entry.name.to_owned(), fid);
                         }
-                        dict_decoded_len = Some(usize::try_from(len).map_err(|_| {
-                            VixError::Malformed("decoded dict length exceeds usize".into())
-                        })?);
-                        _dict_pending = Some(_fetch);
-                        index.dict = Some(BlobHandle::Mem(compact_bytes(compressed)));
-                    } else {
-                        let (decoded, pending) = Self::decode_dict_index(
-                            &handle,
-                            &crate::source::current_reader_memory(),
-                        )?;
-                        dict_decoded_bytes = decoded.len() + RETAINED_BYTES_OVERHEAD;
-                        _dict_pending = Some(pending);
-                        index.dict = Some(BlobHandle::Mem(decoded));
                     }
-                }
-                let pages = match &sidecar_meta {
-                    Some(meta) => meta.dict_field_pages(),
-                    None => index
-                        .properties
-                        .get(crate::container::PROP_DICT_FIELD_PAGES)
-                        .map(|property| {
-                            serde_json::from_str::<crate::dict_blocks::DictFieldPages>(property)
+                    let v2_reader = crate::vxi_v2::VxiV2Reader::from_container_blobs(
+                        row_count,
+                        term_count,
+                        fields_by_name,
+                        index.dict_v3.take(),
+                        index.terms_dir_v2.take(),
+                        index.dict_blocks_v2.take(),
+                        index.terms_v2.take(),
+                        index.plist_v2.take(),
+                    )?;
+                    vxi_v2 = Some(Arc::new(v2_reader));
+                } else {
+                    // The dictionary is the BLOCK layout — the only readable v1
+                    // layout. Monolithic-FST files were retired without read
+                    // support (ENGINE-BACKLOG #18): absent/foreign layouts
+                    // hard-error here.
+                    match index.properties.get(PROP_DICT_LAYOUT).map(String::as_str) {
+                        Some(DICT_LAYOUT_BLOCKS) => {}
+                        other => {
+                            return Err(VixError::Malformed(format!(
+                                "unsupported dict layout {other:?}: this reader only supports \
+                                 {DICT_LAYOUT_BLOCKS:?} or {:?} (pre-block dictionaries were retired)",
+                                crate::vxi_v2::DICT_LAYOUT_BLOCKS_V2,
+                            )));
+                        }
+                    }
+                    if let Some(codec) = index.dict_codec.as_ref() {
+                        if !matches!(codec, puffin::CompressionCodec::Zstd) {
+                            return Err(VixError::Malformed(format!(
+                                "unsupported dict blob codec {codec:?}: this reader decodes zstd only"
+                            )));
+                        }
+                        let handle = index
+                            .dict
+                            .take()
+                            .ok_or_else(|| VixError::Malformed("missing dict blob".to_string()))?;
+                        if lazy_dict {
+                            let compressed_len = usize::try_from(handle.len()).map_err(|_| {
+                                VixError::Malformed("compressed dict length exceeds usize".into())
+                            })?;
+                            let _fetch =
+                                crate::source::current_reader_memory().reserve(compressed_len)?;
+                            let compressed = match handle {
+                                BlobHandle::Mem(bytes) => bytes,
+                                BlobHandle::Ranged(blob) => crate::source::block_fetch(
+                                    blob.source.as_ref(),
+                                    blob.range.clone(),
+                                )?,
+                            };
+                            let len = zstd::zstd_safe::get_frame_content_size(&compressed)
                                 .map_err(|e| {
-                                    VixError::Malformed(format!("invalid dict field pages: {e}"))
-                                })
-                        })
-                        .transpose()?,
-                };
-                if let Some(mut pages) = pages {
-                    let blob_len = match index.dict.as_ref() {
-                        Some(BlobHandle::Mem(bytes)) => bytes.len() as u64,
-                        Some(BlobHandle::Ranged(blob)) => blob.len(),
-                        None => 0,
+                                    VixError::Malformed(format!("dict index zstd frame header: {e}"))
+                                })?
+                                .ok_or_else(|| {
+                                    VixError::Malformed(
+                                        "dict index zstd frame lacks a content size".into(),
+                                    )
+                                })?;
+                            if len > DICT_RESIDENT_MAX_BYTES {
+                                return Err(VixError::Malformed(
+                                    "compressed dict exceeds maximum".into(),
+                                ));
+                            }
+                            dict_decoded_len = Some(usize::try_from(len).map_err(|_| {
+                                VixError::Malformed("decoded dict length exceeds usize".into())
+                            })?);
+                            _dict_pending = Some(_fetch);
+                            index.dict = Some(BlobHandle::Mem(compact_bytes(compressed)));
+                        } else {
+                            let (decoded, pending) = Self::decode_dict_index(
+                                &handle,
+                                &crate::source::current_reader_memory(),
+                            )?;
+                            dict_decoded_bytes = decoded.len() + RETAINED_BYTES_OVERHEAD;
+                            _dict_pending = Some(pending);
+                            index.dict = Some(BlobHandle::Mem(decoded));
+                        }
+                    }
+                    let pages = match &sidecar_meta {
+                        Some(meta) => meta.dict_field_pages(),
+                        None => index
+                            .properties
+                            .get(crate::container::PROP_DICT_FIELD_PAGES)
+                            .map(|property| {
+                                serde_json::from_str::<crate::dict_blocks::DictFieldPages>(property)
+                                    .map_err(|e| {
+                                        VixError::Malformed(format!("invalid dict field pages: {e}"))
+                                    })
+                            })
+                            .transpose()?,
                     };
-                    pages.validate(dict_decoded_len.map_or(blob_len, |n| n as u64))?;
-                    pages.pages.shrink_to_fit();
-                    dict_field_pages = Some(pages);
-                }
-                dict_blob = Some(
-                    index
-                        .dict
-                        .ok_or_else(|| VixError::Malformed("missing dict blob".to_string()))?,
-                );
-                dict_blocks_blob =
-                    Some(index.dict_blocks.ok_or_else(|| {
-                        VixError::Malformed("missing dict_blocks blob".to_string())
-                    })?);
-                if index.terms.is_none() {
-                    return Err(VixError::Malformed("missing terms blob".to_string()));
+                    if let Some(mut pages) = pages {
+                        let blob_len = match index.dict.as_ref() {
+                            Some(BlobHandle::Mem(bytes)) => bytes.len() as u64,
+                            Some(BlobHandle::Ranged(blob)) => blob.len(),
+                            None => 0,
+                        };
+                        pages.validate(dict_decoded_len.map_or(blob_len, |n| n as u64))?;
+                        pages.pages.shrink_to_fit();
+                        dict_field_pages = Some(pages);
+                    }
+                    dict_blob = Some(
+                        index
+                            .dict
+                            .ok_or_else(|| VixError::Malformed("missing dict blob".to_string()))?,
+                    );
+                    dict_blocks_blob = Some(
+                        index.dict_blocks.ok_or_else(|| {
+                            VixError::Malformed("missing dict_blocks blob".to_string())
+                        })?,
+                    );
+                    if index.terms.is_none() {
+                        return Err(VixError::Malformed("missing terms blob".to_string()));
+                    }
                 }
             }
             terms_blob = index.terms;
@@ -1686,9 +2203,13 @@ impl VixReader {
         // schema even for zero-row files). In-memory readers load its schema
         // eagerly (zero IO); ranged readers defer it to the first docs
         // access so pure index queries never fetch docs bytes.
-        let docs_blob = container
-            .docs
-            .ok_or_else(|| VixError::Malformed("missing docs blob".to_string()))?;
+        let docs_blob = if v4_docs.is_some() {
+            BlobHandle::Mem(Bytes::new())
+        } else {
+            container
+                .docs
+                .ok_or_else(|| VixError::Malformed("missing docs blob".to_string()))?
+        };
         let columns_source = match &sidecar_meta {
             Some(meta) if meta.has_data_columns() => ColumnsSource::Flat(Arc::clone(meta)),
             _ => match container.properties.remove(PROP_COLUMNS) {
@@ -1726,6 +2247,8 @@ impl VixReader {
             dict_decoded_len,
             terms_blob,
             docs_blob,
+            v4_docs,
+            vxi_v2,
             bloom_blob,
             plist_blob,
             plist_min_docs,
@@ -1809,6 +2332,22 @@ impl VixReader {
     /// Number of documents in the indexed data file.
     pub fn row_count(&self) -> u64 {
         self.row_count
+    }
+
+    /// Whether the underlying data object uses Format Version 4 (`cols_v4` / `source_v4`).
+    pub fn is_v4(&self) -> bool {
+        self.v4_docs.is_some()
+    }
+
+    /// Whether the attached `.vxi` sidecar uses Format Version 2 (`layout_gen = 3`, `blocks_v2`).
+    pub fn is_vxi_v2(&self) -> bool {
+        self.vxi_v2.is_some()
+    }
+
+    /// Format Version 4 metadata encoding version (`1` = legacy inline `meta_v4`, `2` = sparse
+    /// `MetaV4 v2`), or `None` for non-v4 data files.
+    pub fn v4_meta_version(&self) -> Result<Option<u16>> {
+        Ok(self.v4_docs()?.map(|v4| v4.meta().meta_version))
     }
 
     /// Physical row order of the stored docs rows (`row_order` property,
@@ -1982,10 +2521,18 @@ impl VixReader {
         if self.term_count == 0 {
             return 0;
         }
+        if let Some(v2) = &self.vxi_v2 {
+            return v2.dict_index().blocks.len();
+        }
         if let Some(directory) = &self.dict_field_pages {
             return directory.block_count as usize;
         }
         self.dict_index().map(|i| i.block_count()).unwrap_or(0)
+    }
+
+    /// Access the `.vxi` v2 index reader when the sidecar uses Format Version 2 (`layout_gen = 3`).
+    pub(crate) fn vxi_v2(&self) -> Option<&Arc<crate::vxi_v2::VxiV2Reader>> {
+        self.vxi_v2.as_ref()
     }
 
     /// The field id of a field whose **raw whole values** are term-indexed
@@ -2098,6 +2645,9 @@ impl VixReader {
     /// directory (legacy whole-dictionary files).
     pub fn field_dictionary_bytes(&self, name: &str) -> Option<u64> {
         let fid = self.field_id(name)?;
+        if let Some(v2) = &self.vxi_v2 {
+            return Some(v2.field_compressed_dict_bytes(fid));
+        }
         self.dict_field_pages.as_ref()?;
         let index = self.field_index(fid).ok()?;
         let blob_len = self.dict_blocks_len().ok()?;
@@ -2302,6 +2852,9 @@ impl VixReader {
         if let Some(schema) = self.docs_schema.take() {
             released += schema_memory_size(&schema);
         }
+        if let Some(v2) = &self.vxi_v2 {
+            released += v2.clear_caches();
+        }
         // Eager-tail prefixes retained by ranged sources: keep each
         // blob's Vortex footer window servable (the RETAINED footer state
         // of an opened blob — which already serves every later open with
@@ -2373,6 +2926,10 @@ impl VixReader {
         bytes += self.dict_field_pages.as_ref().map_or(0, |p| {
             p.pages.capacity() * std::mem::size_of::<crate::dict_blocks::DictFieldPage>()
         });
+        if let Some(v2) = &self.vxi_v2 {
+            bytes += v2.retained_bytes();
+            v2.track_memory(Arc::clone(&self.memory));
+        }
         let mut sources = HashSet::new();
         for blob in [
             Some(&self.docs_blob),
@@ -3212,6 +3769,44 @@ impl VixReader {
         query: &VixQuery,
     ) -> anyhow::Result<Option<PlistCursor>> {
         let _pending = self.memory.reserve(0)?;
+        if let Some(v2) = &self.vxi_v2 {
+            if self.term_count == 0 {
+                return Ok(None);
+            }
+            let Some(ordinals) = self.cursor_ordinals(query, None)? else {
+                return Ok(None);
+            };
+            let [ordinal] = ordinals.value[..] else {
+                return Ok(None);
+            };
+            return Ok(v2.open_plist_v2_for_ordinal(ordinal)?.map(|h| match h {
+                crate::vxi_v2::V2PlistHandle::Memory {
+                    record,
+                    doc_count,
+                    row_count,
+                } => PlistCursor {
+                    record: PlistCursorRecord::V2Memory { record, row_count },
+                    doc_count,
+                },
+                crate::vxi_v2::V2PlistHandle::Ranged {
+                    source,
+                    range,
+                    prefix,
+                    header,
+                    doc_count,
+                    row_count,
+                } => PlistCursor {
+                    record: PlistCursorRecord::V2Ranged {
+                        source,
+                        range,
+                        prefix,
+                        header,
+                        row_count,
+                    },
+                    doc_count,
+                },
+            }));
+        }
         if self.plist_min_docs == 0 || self.term_count == 0 {
             return Ok(None);
         }
@@ -3426,6 +4021,31 @@ impl VixReader {
         {
             return Ok(Vec::new());
         }
+        if let Some(v2) = &self.vxi_v2 {
+            let idx = v2.dict_index();
+            let total = self.term_count();
+            let mut ids: Vec<(u16, &str)> = self.term_fields().collect();
+            ids.sort_unstable_by_key(|(id, _)| *id);
+            let mut out = Vec::with_capacity(ids.len());
+            for (id, name) in ids {
+                let count = if let Some(br) = idx.field_block_range(id) {
+                    if br.is_empty() {
+                        0
+                    } else {
+                        let start_ord = u64::from(idx.blocks[br.start].first_ordinal);
+                        let end_ord = idx
+                            .blocks
+                            .get(br.end)
+                            .map_or(total, |m| u64::from(m.first_ordinal));
+                        end_ord.saturating_sub(start_ord)
+                    }
+                } else {
+                    0
+                };
+                out.push((name.to_string(), count));
+            }
+            return Ok(out);
+        }
         let index = self.dict_index()?;
         let total = self.term_count();
         let mut ids: Vec<(u16, &str)> = self.term_fields().collect();
@@ -3484,6 +4104,13 @@ impl VixReader {
     fn for_each_term_inner(&self, on_term: &mut TermVisitor<'_>) -> anyhow::Result<()> {
         if self.term_count == 0 {
             return Ok(());
+        }
+        if let Some(v2) = &self.vxi_v2 {
+            return v2.for_each_term_raw(on_term).map_err(|e| match e.downcast::<VixError>() {
+                Ok(v @ VixError::Malformed(_)) => unbuildable(v),
+                Ok(other) => other.into(),
+                Err(orig) => orig,
+            });
         }
         let terms_blob = self
             .terms_blob
@@ -3591,12 +4218,42 @@ impl VixReader {
         Ok(())
     }
 
+    fn v4_docs(&self) -> Result<Option<Arc<crate::v4::VixDocsV4>>> {
+        match &self.v4_docs {
+            Some(backing) => Ok(Some(backing.get_or_open()?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Non-blocking peek of this reader's cached [`crate::v4::VixDocsV4Shared`] handle,
+    /// if this is a Format Version 4 file whose data metadata has already been opened.
+    pub fn v4_docs_shared(&self) -> Option<Arc<crate::v4::VixDocsV4Shared>> {
+        self.v4_docs.as_ref().and_then(V4DocsBacking::peek_shared)
+    }
+
+    /// Seed this reader's lazy Format Version 4 metadata handle from an external cache
+    /// (such as `V4_DOCS_CACHE`) so subsequent docs reads through `VixReader` skip the
+    /// data-file tail fetch.
+    pub fn seed_v4_docs_shared(&self, shared: Arc<crate::v4::VixDocsV4Shared>) {
+        if let Some(backing) = &self.v4_docs {
+            backing.seed_shared(shared);
+        }
+    }
+
     /// Load (or return the cached) docs-blob schema.
     fn docs_schema_inner(&self) -> Result<SchemaRef> {
         let _scope = self.memory.enter();
         check_read_cancelled()?;
         if let Some(schema) = self.docs_schema.get() {
             return Ok(Arc::clone(schema));
+        }
+        if let Some(v4) = self.v4_docs()? {
+            let schema = Arc::clone(v4.schema());
+            if self.docs_schema.set(Arc::clone(&schema)).is_ok() {
+                self.memory.add(schema_memory_size(&schema));
+                self.memory.notify();
+            }
+            return Ok(Arc::clone(self.docs_schema.get().unwrap_or(&schema)));
         }
         let (schema, _opening) = crate::container::blob_arrow_schema_owned(&self.docs_blob)?;
         let schema = Arc::new(crate::reader_compact::schema(schema));
@@ -3677,6 +4334,55 @@ impl VixReader {
     pub fn read_docs_columns_rows(&self, names: &[&str], row_ids: &[u64]) -> Result<RecordBatch> {
         check_read_cancelled()?;
         let schema = self.docs_schema_inner()?;
+        if let Some(v4) = self.v4_docs()? {
+            if names.is_empty()
+                || names
+                    .iter()
+                    .enumerate()
+                    .any(|(i, name)| names[..i].contains(name))
+            {
+                return Err(VixError::InvalidQuery(
+                    "docs point projection requires nonempty, distinct column names".into(),
+                ));
+            }
+            if row_ids.len() > 65_536 || row_ids.windows(2).any(|rows| rows[0] >= rows[1]) {
+                return Err(VixError::InvalidQuery(
+                    "docs point projection requires at most 65536 ascending, unique rows".into(),
+                ));
+            }
+            self.check_row_bounds(row_ids)?;
+            let indices = names
+                .iter()
+                .map(|name| {
+                    schema
+                        .index_of(name)
+                        .map_err(|_| VixError::ColumnNotFound((*name).to_string()))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let projected_schema = Arc::new(schema.project(&indices)?);
+            if row_ids.is_empty() {
+                return Ok(RecordBatch::new_empty(projected_schema));
+            }
+            let mut batches = Vec::new();
+            v4.scan_page_range(
+                0..v4.page_count(),
+                names,
+                Some(row_ids),
+                None,
+                &[],
+                &[],
+                &crate::v4::VixV4ScanOptions::default(),
+                &mut |b| {
+                    batches.push(b);
+                    Ok(())
+                },
+            )?;
+            return if batches.len() == 1 {
+                Ok(batches.into_iter().next().unwrap())
+            } else {
+                Ok(arrow::compute::concat_batches(&projected_schema, &batches)?)
+            };
+        }
         self.read_columns_rows_from(&self.docs_blob, &schema, names, row_ids)
     }
 
@@ -3757,6 +4463,66 @@ impl VixReader {
         });
         let mut next = 0usize;
         let mut row_ids = selected.set_indices();
+        if let Some(v4) = self.v4_docs()? {
+            let sel_vec: Vec<u64> = selected.set_indices().map(|r| r as u64).collect();
+            let v4_res = crate::source::with_residual_read_operation(operation.clone(), || {
+                v4.scan_page_range(
+                    0..v4.page_count(),
+                    names,
+                    Some(&sel_vec),
+                    None,
+                    &[],
+                    &[],
+                    &crate::v4::VixV4ScanOptions::default(),
+                    &mut |batch| {
+                        check_read_cancelled()?;
+                        if batch.num_rows() > count - next {
+                            return Err(VixError::Malformed(
+                                "docs filter returned unexpected row count".into(),
+                            ));
+                        }
+                        let pending = operation.reserve(
+                            batch
+                                .get_array_memory_size()
+                                .saturating_mul(2)
+                                .saturating_add(batch.num_rows().saturating_mul(2)),
+                        )?;
+                        let batch = Admitted {
+                            value: batch,
+                            _pending: pending,
+                        };
+                        let mask = predicate(&batch.value).map_err(VixError::Callback)?;
+                        if mask.len() != batch.value.num_rows() {
+                            return Err(VixError::Malformed(
+                                "docs filter predicate returned wrong row count".into(),
+                            ));
+                        }
+                        for (offset, row) in
+                            row_ids.by_ref().take(batch.value.num_rows()).enumerate()
+                        {
+                            if mask.is_valid(offset) && mask.value(offset) {
+                                exact.set_bit(row, true);
+                            }
+                        }
+                        next += batch.value.num_rows();
+                        check_read_cancelled()?;
+                        Ok(())
+                    },
+                )
+            });
+            check_read_cancelled()?;
+            if operation.refused.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            v4_res?;
+            if next != count {
+                return Err(VixError::Malformed(format!(
+                    "docs filter returned {next} candidates, expected {count}"
+                ))
+                .into());
+            }
+            return Ok(Some(exact.finish()));
+        }
         let result = crate::source::with_residual_read_operation(operation.clone(), || {
             scan_blob_streaming(
                 &self.docs_blob,
@@ -4431,6 +5197,13 @@ impl VixReader {
         if values.is_empty() {
             return Ok((field_docs == skips).then(Vec::new));
         }
+        if let Some(v2) = &self.vxi_v2 {
+            let (unfiltered_sum, filtered) = v2.count_ordinals_filtered(&ordinals, filter)?;
+            if unfiltered_sum + skips != field_docs {
+                return Ok(None);
+            }
+            return Ok(Some(values.into_iter().zip(filtered).collect()));
+        }
         let terms_blob = self
             .terms_blob
             .as_ref()
@@ -4678,6 +5451,9 @@ impl VixReader {
         if self.row_count == 0 {
             return Ok(new_empty_array(field.data_type()));
         }
+        if let Some(v4) = self.v4_docs()? {
+            return v4.read_column_all(name);
+        }
         self.scan_column_all(&self.docs_blob, name)
     }
 
@@ -4686,6 +5462,19 @@ impl VixReader {
         let _ = self.docs_field(name)?;
         if self.row_count == 0 {
             return Ok(Vec::new());
+        }
+        if let Some(v4) = self.v4_docs()? {
+            let chunks = v4
+                .read_column_dict_chunks(name)?
+                .into_iter()
+                .map(|(codes_u32, values)| {
+                    let codes = arrow::array::UInt64Array::from_iter(
+                        codes_u32.iter().map(|opt| opt.map(u64::from)),
+                    );
+                    DocsDictChunk { codes, values }
+                })
+                .collect::<Vec<_>>();
+            return Ok(chunks);
         }
         let _scope = self.memory.enter();
         let chunks = scan_blob_dict_column(&self.docs_blob, name)?
@@ -4747,6 +5536,23 @@ impl VixReader {
             .into());
         }
         let _ = self.docs_field(name)?;
+        if let Some(v4) = self.v4_docs()? {
+            if range.start == range.end {
+                return Ok(());
+            }
+            let v4_res = v4.visit_dict_chunks_in_range(
+                name,
+                range,
+                include_timestamps,
+                visitor,
+            );
+            check_read_cancelled()?;
+            match v4_res {
+                Err(VixError::Callback(e)) => return Err(e),
+                Err(e) => return Err(e.into()),
+                Ok(()) => return Ok(()),
+            }
+        }
         let mut next = range.start;
         let _scope = self.memory.enter();
         let result = visit_blob_dict_chunks(
@@ -4808,6 +5614,12 @@ impl VixReader {
             return Ok(new_empty_array(field.data_type()));
         }
         self.check_row_bounds(rows)?;
+        if let Some(v4) = self.v4_docs()? {
+            let mut unique = rows.to_vec();
+            unique.sort_unstable();
+            unique.dedup();
+            return v4.read_column_rows(name, &unique);
+        }
         self.scan_column_rows(&self.docs_blob, name, rows)
     }
 
@@ -5010,6 +5822,36 @@ impl VixReader {
         broad: bool,
         admit: impl Fn(usize, u16) -> bool,
     ) -> Result<Admitted<Vec<Admitted<Vec<u64>>>>> {
+        if let Some(v2) = &self.vxi_v2 {
+            let mut out = self.query_vec(tokens.len())?;
+            for _ in tokens {
+                check_read_cancelled()?;
+                out.value.push(self.query_vec::<u64>(0)?);
+            }
+            if self.term_count == 0 || fields.is_empty() || tokens.is_empty() {
+                return Ok(out);
+            }
+            let mut queries: Vec<(usize, Vec<u8>)> = Vec::new();
+            for &fid in fields {
+                for (leaf, token) in tokens.iter().enumerate() {
+                    if !admit(leaf, fid) {
+                        continue;
+                    }
+                    let mut key = Vec::with_capacity(2 + token.len());
+                    write_composite(&mut key, token, fid);
+                    queries.push((leaf, key));
+                }
+            }
+            let resolved = v2.resolve_composite_keys_batch(&queries, tokens.len())?;
+            for (leaf, mut ords) in resolved.into_iter().enumerate() {
+                ords.sort_unstable();
+                ords.dedup();
+                for ord in ords {
+                    out.value[leaf].push(ord)?;
+                }
+            }
+            return Ok(out);
+        }
         const BATCH_BYTES: u64 = 8 * 1024 * 1024;
         const BATCH_TARGETS: usize = 4096;
         let mut out = self.query_vec(tokens.len())?;
@@ -5061,6 +5903,19 @@ impl VixReader {
         admit: &impl Fn(usize, u16) -> bool,
         cap: u64,
     ) -> Result<u64> {
+        if let Some(v2) = &self.vxi_v2 {
+            let mut keys = Vec::new();
+            for &fid in fields {
+                for (leaf, token) in tokens.iter().enumerate() {
+                    if admit(leaf, fid) {
+                        let mut key = Vec::with_capacity(2 + token.len());
+                        write_composite(&mut key, token, fid);
+                        keys.push(key);
+                    }
+                }
+            }
+            return v2.planned_point_bytes_for_keys(&keys, cap);
+        }
         let mut bytes = 0u64;
         let mut last_offset = None;
         self.walk_point_targets(tokens, fields, broad, admit, |target, length| {
@@ -5771,6 +6626,13 @@ impl VixReader {
             _ => return None,
         };
         let fid = self.field_id(field)?;
+        if let Some(v2) = &self.vxi_v2 {
+            let walk_bytes = v2.field_compressed_dict_bytes(fid);
+            return (walk_bytes >= self.walk_verify_min_bytes).then_some(WalkPlan {
+                field,
+                walk_bytes,
+            });
+        }
         let directory = self.dict_field_pages.as_ref()?;
         let slot = directory
             .pages
@@ -6034,6 +6896,10 @@ impl VixReader {
             .retain(|_| !*keep.next().expect("one flag per leaf"));
         if leaves.value.is_empty() {
             return Ok(None);
+        }
+        if let Some(v2) = &self.vxi_v2 {
+            let slices: Vec<&[u64]> = leaves.value.iter().map(|l| l.value.as_slice()).collect();
+            return v2.intersect_ordinal_leaves(&slices);
         }
 
         // one terms-table read for every ordinal of every leaf
@@ -6530,6 +7396,9 @@ impl VixReader {
         if self.term_count == 0 {
             return Ok(true);
         }
+        if let Some(v2) = &self.vxi_v2 {
+            return v2.cached_key_misses(&key);
+        }
         // The bundle also resolves this index before fetching blocks or
         // terms, so this probe does not add a metadata fetch wave.
         let index = self.field_index(fid)?;
@@ -6778,6 +7647,9 @@ impl VixReader {
         if self.term_count == 0 {
             return Ok(None);
         }
+        if let Some(v2) = &self.vxi_v2 {
+            return v2.lookup_exact_key(key);
+        }
         let (_, fid) =
             split_key(key).ok_or_else(|| VixError::Malformed("invalid composite key".into()))?;
         let index = self.field_index(fid)?;
@@ -6812,6 +7684,9 @@ impl VixReader {
     ) -> Result<()> {
         if self.term_count == 0 {
             return Ok(());
+        }
+        if let Some(v2) = &self.vxi_v2 {
+            return v2.scan_key_range(lower, upper, on_key);
         }
         let (_, fid) =
             split_key(lower).ok_or_else(|| VixError::Malformed("invalid composite key".into()))?;
@@ -7114,6 +7989,20 @@ impl VixReader {
         if self.term_count == 0 {
             return Ok([0..0, 0..0]);
         }
+        if let Some(v2) = &self.vxi_v2 {
+            let (lower, upper) = Self::v2_field_range(field_id);
+            let field_start = v2.ordinal_lower_bound(&lower)?;
+            let field_end = v2.ordinal_lower_bound(&upper)?;
+            let (num_lower, num_upper) =
+                Self::v2_prefix_range(field_id, &[crate::numeric::NUMERIC_TERM_TAG]);
+            let num_start = v2
+                .ordinal_lower_bound(&num_lower)?
+                .clamp(field_start, field_end);
+            let num_end = v2
+                .ordinal_lower_bound(&num_upper)?
+                .clamp(field_start, field_end);
+            return Ok([field_start..num_start, num_end..field_end]);
+        }
         let index = self.field_index(field_id)?;
         let (lower, upper) = Self::v2_field_range(field_id);
         let index: &crate::dict_blocks::DictIndex = &index;
@@ -7145,6 +8034,9 @@ impl VixReader {
     ) -> Result<Option<Vec<Vec<u8>>>> {
         if ordinals.is_empty() {
             return Ok(Some(Vec::new()));
+        }
+        if let Some(v2) = &self.vxi_v2 {
+            return v2.keys_for_ordinals(ordinals, max_bytes);
         }
         debug_assert!(ordinals.windows(2).all(|w| w[0] < w[1]));
         let index = self.field_index(field_id)?;
@@ -7262,6 +8154,25 @@ impl VixReader {
         if self.term_count == 0 {
             return Ok(ordinals);
         }
+        if let Some(v2) = &self.vxi_v2 {
+            let mut failure = None;
+            v2.scan_all_keys(|key, ordinal| {
+                if let Some((token, field_id)) = split_key(key)
+                    && field_id != KEY_FIELD_ID
+                    && !is_numeric_value_token(token)
+                    && matches(token)
+                    && let Err(error) = ordinals.push(ordinal)
+                {
+                    failure = Some(error);
+                }
+                failure.is_none()
+            })?;
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            check_read_cancelled()?;
+            return Ok(ordinals);
+        }
         let index = self.dict_index()?;
         let all = self.dict_blocks_all()?;
         let blob_len = all.len() as u64;
@@ -7321,6 +8232,11 @@ impl VixReader {
                     term_count: self.term_count,
                 });
             }
+        }
+        if let Some(v2) = &self.vxi_v2 {
+            ordinals.sort_unstable();
+            ordinals.dedup();
+            return v2.postings_union_into(&ordinals, allow_dense_shortcut);
         }
         let terms_blob = self
             .terms_blob
@@ -7490,6 +8406,10 @@ impl VixReader {
         }
         union.value.sort_unstable();
         union.value.dedup();
+        if let Some(v2) = &self.vxi_v2 {
+            let bm = v2.postings_union_into(&union.value, false)?;
+            return Ok(Some(bm));
+        }
         let terms_blob = self
             .terms_blob
             .as_ref()
@@ -7806,6 +8726,45 @@ impl VixReader {
         visitor: &mut dyn FnMut(RecordBatch) -> Result<()>,
     ) -> Result<()> {
         check_read_cancelled()?;
+        if let Some(v2) = &self.vxi_v2 {
+            let schema = Arc::new(arrow::datatypes::Schema::new(vec![Field::new(
+                "doc_count",
+                DataType::UInt32,
+                false,
+            )]));
+            match selection {
+                RowSelection::All => {
+                    v2.scan_doc_count_range(0..self.term_count, |slice| {
+                        let arr = arrow::array::UInt32Array::from(slice.to_vec());
+                        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(arr)])
+                            .map_err(|e| VixError::Malformed(format!("v2 doc_count batch: {e}")))?;
+                        visitor(batch)
+                    })?;
+                }
+                RowSelection::Range(range) => {
+                    v2.scan_doc_count_range(range, |slice| {
+                        let arr = arrow::array::UInt32Array::from(slice.to_vec());
+                        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(arr)])
+                            .map_err(|e| VixError::Malformed(format!("v2 doc_count batch: {e}")))?;
+                        visitor(batch)
+                    })?;
+                }
+                RowSelection::Indices(indices) => {
+                    let counts = v2.read_doc_counts(&indices)?;
+                    let vals: Vec<u32> = counts.into_iter().map(|c| c as u32).collect();
+                    let arr = arrow::array::UInt32Array::from(vals);
+                    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(arr)])
+                        .map_err(|e| VixError::Malformed(format!("v2 doc_count batch: {e}")))?;
+                    visitor(batch)?;
+                }
+                RowSelection::Vortex(_) | RowSelection::VortexRange(_, _) => {
+                    return Err(VixError::UnsupportedFormat(
+                        "vxi_v2 scan_doc_count_batches does not accept Vortex selections".into(),
+                    ));
+                }
+            }
+            return Ok(());
+        }
         let terms_blob = self
             .terms_blob
             .as_ref()
@@ -7840,6 +8799,9 @@ impl VixReader {
                     term_count: self.term_count,
                 });
             }
+        }
+        if let Some(v2) = &self.vxi_v2 {
+            return v2.read_doc_counts(ordinals);
         }
         let mut counts = Vec::with_capacity(ordinals.len());
         self.scan_doc_count_batches(RowSelection::Indices(ordinals.to_vec()), &mut |batch| {
@@ -8031,6 +8993,15 @@ impl VixReader {
     /// `doc_count` and the decoded doc-id set — in global ordinal order.
     /// The workhorse of extraction-parity assertions.
     pub(crate) fn debug_all_terms(&self) -> Result<Vec<DebugTerm>> {
+        if let Some(v2) = &self.vxi_v2 {
+            let mut terms = Vec::new();
+            v2.for_each_term_raw(&mut |key, doc_count, ids| {
+                terms.push((key.to_vec(), doc_count, ids.iter().copied().collect()));
+                Ok(())
+            })
+            .map_err(|e| VixError::Malformed(format!("v2 debug_all_terms: {e:#}")))?;
+            return Ok(terms);
+        }
         let mut out = Vec::new();
         if self.term_count > 0 {
             let index = self.dict_index()?;
@@ -8071,6 +9042,9 @@ impl VixReader {
         let Some(ordinal) = self.lookup_exact(&self.composite(token, field_id))? else {
             return Ok(None);
         };
+        if let Some(v2) = &self.vxi_v2 {
+            return Ok(Some(v2.debug_postings_len_for_ordinal(ordinal)?));
+        }
         let terms_blob = self
             .terms_blob
             .as_ref()
@@ -8133,8 +9107,11 @@ impl VixReader {
             .as_ref()
             .map_or(0, |v| v.len() * std::mem::size_of::<u64>());
         floor += self.dict_field_pages.as_ref().map_or(0, |p| {
-            p.pages.len() * std::mem::size_of::<crate::dict_blocks::DictFieldPage>()
+            p.pages.capacity() * std::mem::size_of::<crate::dict_blocks::DictFieldPage>()
         });
+        if let Some(v2) = &self.vxi_v2 {
+            floor += v2.retained_bytes();
+        }
         // per-field index map: empty at open, charge a bucket allowance for
         // the guard cell itself
         floor += std::mem::size_of::<

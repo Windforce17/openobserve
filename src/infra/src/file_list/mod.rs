@@ -30,6 +30,7 @@ use config::{
 
 use crate::errors::{Error, Result};
 
+pub mod mem_cache;
 pub mod postgres;
 pub mod sqlite;
 
@@ -65,7 +66,9 @@ pub fn connect_default() -> Box<dyn FileList> {
 }
 
 pub fn connect_local_cache() -> Box<dyn FileList> {
-    Box::<sqlite::SqliteFileList>::default()
+    Box::new(mem_cache::CachedLocalFileList::new(
+        sqlite::SqliteFileList::default(),
+    ))
 }
 
 fn index_data_key_columns(file: &FileKey) -> Result<(String, String, String)> {

@@ -72,6 +72,10 @@ pub(crate) struct SharedPercentiles {
 }
 
 impl SharedPercentiles {
+    pub(crate) fn max_centroids(&self) -> usize {
+        self.config.max_centroids
+    }
+
     pub(crate) fn try_new(quantiles: Vec<f64>, max_centroids: usize) -> Result<Self> {
         if quantiles.is_empty() {
             return plan_err!("{NAME} requires at least one percentile");
@@ -671,7 +675,7 @@ fn decode_digest(states: &[ArrayRef], row: usize) -> Result<TDigest> {
 
 /// Serialize through the pinned public TDigest helpers. Only one digest's temporary
 /// scalar/list state is live at a time; output is six contiguous Arrow columns.
-fn digest_states<I, D>(digests: I) -> Result<Vec<ArrayRef>>
+pub(crate) fn digest_states<I, D>(digests: I) -> Result<Vec<ArrayRef>>
 where
     I: IntoIterator<Item = D>,
     D: std::borrow::Borrow<TDigest>,

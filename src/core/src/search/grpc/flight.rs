@@ -1025,6 +1025,12 @@ fn apply_pushdowns_and_optimizations(
         );
     }
 
+    physical_plan = search::datafusion::v4_partial_agg::push_v4_partial_agg(physical_plan)
+        .map_err(|e| {
+            log::error!("[trace_id {trace_id}] flight->search: v4 partial agg pushdown error: {e}");
+            e
+        })?;
+
     Ok(physical_plan)
 }
 
