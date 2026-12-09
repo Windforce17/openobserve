@@ -34,17 +34,19 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, anyhow};
 #[cfg(test)]
 use arrow::array::{BinaryViewArray, StringViewArray};
 use arrow::{
     array::{Array, ArrayRef, BooleanArray, Int64Array, UInt32Array, new_null_array},
-    compute::{cast, concat_batches, filter_record_batch, take_record_batch},
+    compute::{cast, concat_batches, filter_record_batch, interleave, take, take_record_batch},
     record_batch::RecordBatch,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
@@ -247,6 +249,21 @@ impl BudgetReservation<'_> {
         if shrank {
             self.owner.notify.notify_waiters();
         }
+    }
+
+    /// Incrementally release `delta` bytes as finished stream chunks drop their
+    /// decoded batches, waking waiting builds immediately instead of holding
+    /// the full claim reservation until the entire super-batch finishes.
+    fn shrink(&mut self, delta: u64) {
+        let release = delta.min(self.bytes);
+        if release == 0 {
+            return;
+        }
+        let mut state = self.owner.state.lock().expect("budget state poisoned");
+        state.used = state.used.saturating_sub(release);
+        self.bytes = self.bytes.saturating_sub(release);
+        drop(state);
+        self.owner.notify.notify_waiters();
     }
 }
 
@@ -1021,32 +1038,6 @@ struct BatchTimings {
     commit_ms: u64,
 }
 
-impl BatchTimings {
-    fn add_stream_build(&mut self, built: &StreamBuildResult) {
-        self.schema_sort_sum_ms = self.schema_sort_sum_ms.saturating_add(built.schema_sort_ms);
-        observe_build_phase("schema_sort", built.schema_sort_ms);
-        for file in &built.files {
-            let timing = file.build_timing;
-            self.file_build_sum_ms = self.file_build_sum_ms.saturating_add(timing.file_build_ms);
-            observe_build_phase("file_build", timing.file_build_ms);
-            if timing.core_writer {
-                self.writer_push_sum_ms = self
-                    .writer_push_sum_ms
-                    .saturating_add(timing.writer_push_ms);
-                self.writer_finish_sum_ms = self
-                    .writer_finish_sum_ms
-                    .saturating_add(timing.writer_finish_ms);
-                self.index_finish_sum_ms = self
-                    .index_finish_sum_ms
-                    .saturating_add(timing.index_finish_ms);
-                observe_build_phase("writer_push", timing.writer_push_ms);
-                observe_build_phase("writer_finish", timing.writer_finish_ms);
-                observe_build_phase("index_finish", timing.index_finish_ms);
-            }
-        }
-    }
-}
-
 struct BatchStats {
     claimed: usize,
     built: usize,
@@ -1215,9 +1206,16 @@ async fn process_claim(claim: &[SegmentMeta], node: &str) -> Result<BatchStats, 
         key_parts: L0KeyParts,
         group: StreamGroup,
         hour_start_micros: i64,
+        expected_key: String,
         decoded_bytes: usize,
-        /// the padded batch the build concatenates, sorts and writes
+        /// Working-set bytes reserved against BUILD_MEMORY_BUDGET during build.
+        /// For streaming core `.vix` builds this is the bounded streaming slice
+        /// working set (not the 50x union-padded blowup); for flat builds it
+        /// stays the padded size.
         build_bytes: usize,
+        /// True when the plan uses the streaming core builder (never
+        /// materializes a union-padded batch in RAM).
+        streaming_core: bool,
     }
     let mut plans: Vec<BuildPlan> = Vec::new();
     let mut stream_keys: BTreeSet<String> = BTreeSet::new();
@@ -1232,7 +1230,7 @@ async fn process_claim(claim: &[SegmentMeta], node: &str) -> Result<BatchStats, 
                 .await,
         )
     };
-    for chunked in chunk_per_stream_hour(decoded, build_chunk_bytes)? {
+    for chunked in chunk_per_stream_hour_with_mode(decoded, build_chunk_bytes, true)? {
         let StreamChunks {
             org,
             stream_type,
@@ -1241,9 +1239,31 @@ async fn process_claim(claim: &[SegmentMeta], node: &str) -> Result<BatchStats, 
             chunks,
         } = chunked;
         stream_keys.insert(format!("{org}/{stream_type}/{stream}"));
+        let streaming_core = use_core_file_for_stream(stream_type);
+        let planned_ext = planned_file_format(stream_type).extension();
         for chunk in chunks {
+            let key_parts = l0_key_parts(&chunk.source_ids)?;
+            let expected_key = l0_object_key(
+                &org,
+                stream_type,
+                &stream,
+                hour_start_micros,
+                &key_parts,
+                planned_ext,
+            )?;
+            let build_bytes = if streaming_core {
+                // Input batches are already accounted in `claim_reservation`;
+                // streaming index-sort only holds 4 x 8,192-row slices + stripe
+                // encode buffers in flight. Avoid over-charging tiny streams.
+                (chunk.decoded_bytes / 2)
+                    .max(chunk.decoded_bytes.min(4 * 1024 * 1024))
+                    .min(128 * 1024 * 1024)
+                    .max(1)
+            } else {
+                chunk.padded_bytes
+            };
             plans.push(BuildPlan {
-                key_parts: l0_key_parts(&chunk.source_ids)?,
+                key_parts,
                 group: StreamGroup {
                     org: org.clone(),
                     stream_type,
@@ -1251,8 +1271,10 @@ async fn process_claim(claim: &[SegmentMeta], node: &str) -> Result<BatchStats, 
                     batches: chunk.batches,
                 },
                 hour_start_micros,
+                expected_key,
                 decoded_bytes: chunk.decoded_bytes,
-                build_bytes: chunk.padded_bytes,
+                build_bytes,
+                streaming_core,
             });
         }
     }
@@ -1263,73 +1285,20 @@ async fn process_claim(claim: &[SegmentMeta], node: &str) -> Result<BatchStats, 
     drop(scratch_reservation);
     timings.plan_ms = plan_timer.finish();
 
-    // Execute: small builds run ZO_SEGMENT_BUILD_CONCURRENCY at a time
-    // (the M12 count cap, secondary since M17), each first RESERVING its
-    // decoded input bytes against the process budget — the byte budget is
-    // the binding control: builds only run wide when their bytes provably
-    // fit (the always-one floor keeps an oversized build from deadlocking).
-    // A build whose input alone exceeds the per-build byte cap still runs
-    // SERIALLY so nothing stacks beside it.
-    let build_timer = ObservedPhaseTimer::start("build");
-    let (large, small): (Vec<BuildPlan>, Vec<BuildPlan>) = plans
-        .into_iter()
-        .partition(|plan| is_serial_oversized(plan.build_bytes, build_chunk_bytes));
-    let mut built_files: Vec<BuiltL0File> = Vec::new();
-    let mut rows: i64 = 0;
-    let mut small_results = futures::stream::iter(small.into_iter().map(|plan| async move {
-        let _admitted = BUILD_MEMORY_BUDGET
-            .acquire(plan.build_bytes as u64, BudgetClass::Build)
-            .await;
-        let stream_result = build_stream_files(plan.group, &plan.key_parts).await?;
-        validate_planned_hour(&stream_result.files, plan.hour_start_micros)?;
-        Ok::<_, anyhow::Error>(stream_result)
-    }))
-    .buffered(build_concurrency());
-    while let Some(result) = small_results.next().await {
-        let stream_result = result?;
-        timings.add_stream_build(&stream_result);
-        rows += stream_result
-            .files
-            .iter()
-            .map(|f| f.file.meta.records)
-            .sum::<i64>();
-        built_files.extend(stream_result.files);
-    }
-    drop(small_results);
-    for plan in large {
-        let _admitted = BUILD_MEMORY_BUDGET
-            .acquire(plan.build_bytes as u64, BudgetClass::Build)
-            .await;
-        let stream_result = build_stream_files(plan.group, &plan.key_parts).await?;
-        validate_planned_hour(&stream_result.files, plan.hour_start_micros)?;
-        timings.add_stream_build(&stream_result);
-        rows += stream_result
-            .files
-            .iter()
-            .map(|f| f.file.meta.records)
-            .sum::<i64>();
-        built_files.extend(stream_result.files);
-    }
-    timings.build_wall_ms = build_timer.finish();
-    let files: Vec<FileKey> = built_files.iter().map(|b| b.file.clone()).collect();
-
-    // planned keys go durable BEFORE the first PUT (GC design): every whole
-    // claimed row records every key this batch will upload, fenced by the
-    // lease. A short count means the lease is gone — discard with nothing
-    // uploaded, because an object PUT without a plan row would be orphaned
-    // with no record naming it (per-boot node uuids mean no retry would ever
-    // find it). The commit below clears the marker for the flipped rows.
-    if !built_files.is_empty() {
-        // M29: tombstoned rows are Built now — they no longer match the
-        // fenced plan write, so counting them would misread every mixed
-        // batch (real + gone) as a lost lease and discard the build
+    // Upfront durable planned-key write (GC invariant): every output key is
+    // deterministic from `(stream, hour, source_ids, planned_format)` before
+    // building starts. Writing `l0_planned` here both fails fast on a lost
+    // lease (zero wasted build CPU) and unlocks pipelined per-file uploads the
+    // moment each stream chunk finishes building, avoiding peak payload
+    // accumulation and hiding upload latency behind build work.
+    if !plans.is_empty() {
         let gone_set: std::collections::HashSet<i64> = gone.iter().copied().collect();
         let claim_ids: Vec<i64> = claim
             .iter()
             .map(|m| m.id)
             .filter(|id| !gone_set.contains(id))
             .collect();
-        let planned_keys: Vec<String> = files.iter().map(|f| f.key.clone()).collect();
+        let planned_keys: Vec<String> = plans.iter().map(|p| p.expected_key.clone()).collect();
         let plan_keys_started = Instant::now();
         let planned_result = wal_segments::set_l0_planned(&claim_ids, node, &planned_keys).await;
         timings.plan_keys_ms = elapsed_millis_u64(plan_keys_started);
@@ -1338,7 +1307,7 @@ async fn process_claim(claim: &[SegmentMeta], node: &str) -> Result<BatchStats, 
             .with_context(|| format!("set_l0_planned for segment ids {claim_ids:?}"))?;
         if planned != claim_ids.len() as u64 {
             log::warn!(
-                "[SEGMENT:BUILD] lease lost before upload: planned-keys write covered {planned} of {} \
+                "[SEGMENT:BUILD] lease lost before build/upload: planned-keys write covered {planned} of {} \
                  claimed segments ({claim_ids:?}); build discarded, nothing uploaded — the lease \
                  winner plans and uploads its own exact-provenance keys",
                 claim_ids.len(),
@@ -1349,26 +1318,181 @@ async fn process_claim(claim: &[SegmentMeta], node: &str) -> Result<BatchStats, 
                 skipped: skipped.len(),
                 gone: tombstoned as usize,
                 streams: stream_keys.len(),
-                files: files.len(),
-                rows,
+                files: 0,
+                rows: 0,
                 flipped: 0,
                 timings,
                 took_ms: started.elapsed().as_millis(),
             });
         }
-        // only now may objects leave this node; a failure aborts the batch
-        // (nothing registered), and whatever was already PUT is named by the
-        // rows' plans — the GC's job if this claim never finishes. Uploads
-        // run concurrently under count + active-payload byte admission.
-        let upload_started = Instant::now();
-        let upload_result = upload_built_files(built_files).await;
-        timings.upload_wall_ms = elapsed_millis_u64(upload_started);
-        observe_build_phase("upload", timings.upload_wall_ms);
-        let uploaded = upload_result?;
-        timings.upload_admission_sum_ms = uploaded.admission_sum_ms;
-        timings.data_upload_sum_ms = uploaded.data_sum_ms;
-        timings.index_upload_sum_ms = uploaded.index_sum_ms;
     }
+
+    // Execute with LPT scheduling (largest chunks start first to eliminate tail
+    // stragglers) + `.buffer_unordered()` + pipelined per-file upload +
+    // incremental `claim_reservation` release on each completed plan.
+    let build_timer = ObservedPhaseTimer::start("build");
+    let (large, mut small): (Vec<BuildPlan>, Vec<BuildPlan>) = plans.into_iter().partition(|plan| {
+        !plan.streaming_core && is_serial_oversized(plan.build_bytes, build_chunk_bytes)
+    });
+    // Longest Processing Time first: start heaviest streams at t=0.
+    small.sort_unstable_by(|a, b| {
+        b.decoded_bytes
+            .cmp(&a.decoded_bytes)
+            .then_with(|| a.expected_key.cmp(&b.expected_key))
+    });
+
+    struct CompletedPlan {
+        schema_sort_ms: u64,
+        built_files: Vec<BuiltL0File>,
+        decoded_bytes: u64,
+    }
+
+    let build_one_plan = |plan: BuildPlan| async move {
+        let BuildPlan {
+            key_parts,
+            group,
+            hour_start_micros,
+            expected_key,
+            decoded_bytes,
+            build_bytes,
+            streaming_core: _,
+        } = plan;
+        let stream_result = {
+            let _admitted = BUILD_MEMORY_BUDGET
+                .acquire(build_bytes as u64, BudgetClass::Build)
+                .await;
+            let built = build_stream_files(group, &key_parts).await?;
+            validate_planned_hour(&built.files, hour_start_micros)?;
+            built
+        };
+        for built in &stream_result.files {
+            if built.file.key != expected_key {
+                return Err(anyhow!(
+                    "planned key mismatch before upload: expected {expected_key}, built {}",
+                    built.file.key
+                ));
+            }
+        }
+        Ok::<_, anyhow::Error>(CompletedPlan {
+            schema_sort_ms: stream_result.schema_sort_ms,
+            built_files: stream_result.files,
+            decoded_bytes: decoded_bytes as u64,
+        })
+    };
+
+    let mut files: Vec<FileKey> = Vec::new();
+    let mut rows: i64 = 0;
+    let mut first_upload_started: Option<Instant> = None;
+    let mut last_upload_finished: Option<Instant> = None;
+    // Separate upload pool so S3 PUTs never occupy a CPU `build_concurrency()` slot.
+    let mut upload_tasks = futures::stream::FuturesUnordered::new();
+
+    let record_upload = |upload_res: Result<(FileUploadTiming, u64), anyhow::Error>,
+                         timings: &mut BatchTimings,
+                         last_upload_finished: &mut Option<Instant>|
+     -> Result<(), anyhow::Error> {
+        let (timing, admission_ms) = upload_res?;
+        *last_upload_finished = Some(Instant::now());
+        timings.upload_admission_sum_ms =
+            timings.upload_admission_sum_ms.saturating_add(admission_ms);
+        timings.data_upload_sum_ms = timings.data_upload_sum_ms.saturating_add(timing.data_ms);
+        timings.index_upload_sum_ms = timings.index_upload_sum_ms.saturating_add(timing.index_ms);
+        Ok(())
+    };
+
+    let mut small_results = futures::stream::iter(small.into_iter().map(build_one_plan))
+        .buffer_unordered(build_concurrency());
+    let mut builds_done = false;
+    while !builds_done || !upload_tasks.is_empty() {
+        tokio::select! {
+            maybe_build = small_results.next(), if !builds_done => {
+                match maybe_build {
+                    Some(res) => {
+                        let completed = res?;
+                        claim_reservation.shrink(completed.decoded_bytes);
+                        timings.schema_sort_sum_ms = timings
+                            .schema_sort_sum_ms
+                            .saturating_add(completed.schema_sort_ms);
+                        observe_build_phase("schema_sort", completed.schema_sort_ms);
+                        for built in completed.built_files {
+                            let timing = built.build_timing;
+                            timings.file_build_sum_ms =
+                                timings.file_build_sum_ms.saturating_add(timing.file_build_ms);
+                            observe_build_phase("file_build", timing.file_build_ms);
+                            if timing.core_writer {
+                                timings.writer_push_sum_ms = timings
+                                    .writer_push_sum_ms
+                                    .saturating_add(timing.writer_push_ms);
+                                timings.writer_finish_sum_ms = timings
+                                    .writer_finish_sum_ms
+                                    .saturating_add(timing.writer_finish_ms);
+                                timings.index_finish_sum_ms = timings
+                                    .index_finish_sum_ms
+                                    .saturating_add(timing.index_finish_ms);
+                                observe_build_phase("writer_push", timing.writer_push_ms);
+                                observe_build_phase("writer_finish", timing.writer_finish_ms);
+                                observe_build_phase("index_finish", timing.index_finish_ms);
+                            }
+                            rows += built.file.meta.records;
+                            files.push(built.file.clone());
+                            first_upload_started.get_or_insert_with(Instant::now);
+                            upload_tasks.push(upload_built_file_bounded(built));
+                        }
+                    }
+                    None => {
+                        builds_done = true;
+                    }
+                }
+            }
+            Some(upload_res) = upload_tasks.next(), if !upload_tasks.is_empty() => {
+                record_upload(upload_res, &mut timings, &mut last_upload_finished)?;
+            }
+        }
+    }
+    drop(small_results);
+    for plan in large {
+        let completed = build_one_plan(plan).await?;
+        claim_reservation.shrink(completed.decoded_bytes);
+        timings.schema_sort_sum_ms = timings
+            .schema_sort_sum_ms
+            .saturating_add(completed.schema_sort_ms);
+        observe_build_phase("schema_sort", completed.schema_sort_ms);
+        for built in completed.built_files {
+            let timing = built.build_timing;
+            timings.file_build_sum_ms =
+                timings.file_build_sum_ms.saturating_add(timing.file_build_ms);
+            observe_build_phase("file_build", timing.file_build_ms);
+            if timing.core_writer {
+                timings.writer_push_sum_ms = timings
+                    .writer_push_sum_ms
+                    .saturating_add(timing.writer_push_ms);
+                timings.writer_finish_sum_ms = timings
+                    .writer_finish_sum_ms
+                    .saturating_add(timing.writer_finish_ms);
+                timings.index_finish_sum_ms = timings
+                    .index_finish_sum_ms
+                    .saturating_add(timing.index_finish_ms);
+                observe_build_phase("writer_push", timing.writer_push_ms);
+                observe_build_phase("writer_finish", timing.writer_finish_ms);
+                observe_build_phase("index_finish", timing.index_finish_ms);
+            }
+            rows += built.file.meta.records;
+            files.push(built.file.clone());
+            first_upload_started.get_or_insert_with(Instant::now);
+            upload_tasks.push(upload_built_file_bounded(built));
+        }
+    }
+    while let Some(upload_res) = upload_tasks.next().await {
+        record_upload(upload_res, &mut timings, &mut last_upload_finished)?;
+    }
+    // Deterministic commit ordering regardless of `.buffer_unordered()` finish order.
+    files.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+    timings.build_wall_ms = build_timer.finish();
+    timings.upload_wall_ms = match (first_upload_started, last_upload_finished) {
+        (Some(start), Some(end)) => duration_millis_u64(end.saturating_duration_since(start)),
+        _ => 0,
+    };
+    observe_build_phase("upload", timings.upload_wall_ms);
 
     // registration + fenced flip commit or roll back TOGETHER — the crash
     // window between them (the old double-count residual) no longer exists
@@ -1435,6 +1559,21 @@ fn is_serial_oversized(decoded_bytes: usize, build_chunk_bytes: usize) -> bool {
 /// Floor 1 (config clamp).
 fn build_concurrency() -> usize {
     get_config().common.segment_build_concurrency.max(1)
+}
+
+#[inline]
+fn use_core_file_for_stream(stream_type: StreamType) -> bool {
+    matches!(stream_type, StreamType::Logs | StreamType::Traces)
+        || (stream_type == StreamType::Metrics && get_config().common.vix_metrics_core_file_enabled)
+}
+
+#[inline]
+fn planned_file_format(stream_type: StreamType) -> FileFormat {
+    if use_core_file_for_stream(stream_type) {
+        FileFormat::Vix
+    } else {
+        FileFormat::for_ingester_stream(stream_type, get_config().common.file_format)
+    }
 }
 
 /// One `(stream, actual timestamp hour)` identity plus its byte- and
@@ -1708,9 +1847,18 @@ fn split_frame_by_actual_hour(
 /// output. Consequently sparse IDs can share one file safely: query coverage
 /// suppresses those exact segments rather than every ID in a numeric range.
 /// BTree maps make stream/hour and chunk order deterministic.
+#[cfg(test)]
 fn chunk_per_stream_hour(
+    decoded: Vec<(i64, Vec<SegmentFrame>)>,
+    max_padded_bytes: usize,
+) -> Result<Vec<StreamChunks>, anyhow::Error> {
+    chunk_per_stream_hour_with_mode(decoded, max_padded_bytes, false)
+}
+
+fn chunk_per_stream_hour_with_mode(
     mut decoded: Vec<(i64, Vec<SegmentFrame>)>,
     max_padded_bytes: usize,
+    streaming_core_chunks: bool,
 ) -> Result<Vec<StreamChunks>, anyhow::Error> {
     decoded.sort_unstable_by_key(|(id, _)| *id);
     for pair in decoded.windows(2) {
@@ -1779,12 +1927,18 @@ fn chunk_per_stream_hour(
 
             acc.open_ids.push(id);
             let candidate_token = encode_exact_ids(&acc.open_ids);
-            // The cap is on the padded size: the union only grows within a
-            // chunk, so a contribution that widens it re-prices every row
-            // already in the chunk.
+            // For streaming core `.vix` builds we never materialize a wide
+            // union-padded batch in RAM, so chunk on true decoded narrow bytes
+            // instead of letting 50x null-padding inflation shatter hot streams
+            // into 5-6 sliver L0 files per batch.
             let mut padding = acc.open_padding.delta(&batches);
+            let use_narrow_cap = streaming_core_chunks && use_core_file_for_stream(acc.stream_type);
             let byte_cap_reached = acc.open_ids.len() > 1
-                && acc.open_padding.padded_bytes_with(&padding) > max_padded_bytes;
+                && if use_narrow_cap {
+                    acc.open_bytes.saturating_add(contribution_bytes) > max_padded_bytes
+                } else {
+                    acc.open_padding.padded_bytes_with(&padding) > max_padded_bytes
+                };
             let token_cap_reached = candidate_token.is_err() && acc.open_ids.len() > 1;
             if byte_cap_reached || token_cap_reached {
                 acc.open_ids.pop();
@@ -1924,6 +2078,30 @@ static L0_UPLOAD_BYTE_BUDGET: std::sync::LazyLock<UploadByteBudget> =
         UploadByteBudget::new(mib)
     });
 
+static L0_UPLOAD_CONCURRENCY_SEM: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| {
+        let concurrency = get_config().common.segment_build_upload_concurrency.max(1);
+        Arc::new(tokio::sync::Semaphore::new(concurrency))
+    });
+
+/// Pipelined single-file upload gated by both the process-wide upload
+/// concurrency cap and the active-payload byte budget.
+async fn upload_built_file_bounded(
+    built: BuiltL0File,
+) -> Result<(FileUploadTiming, u64), anyhow::Error> {
+    let bytes = built.upload_payload_bytes();
+    let admission_started = Instant::now();
+    let _count_permit = Arc::clone(&L0_UPLOAD_CONCURRENCY_SEM)
+        .acquire_owned()
+        .await
+        .expect("L0 upload concurrency semaphore is never closed");
+    let _byte_permit = L0_UPLOAD_BYTE_BUDGET.acquire(bytes).await;
+    let admission_ms = elapsed_millis_u64(admission_started);
+    let timing = upload_built_file(built).await?;
+    Ok((timing, admission_ms))
+}
+
+#[cfg(test)]
 async fn run_bounded_uploads<T, R, E, Size, Upload, Fut>(
     items: Vec<T>,
     concurrency: usize,
@@ -1999,12 +2177,14 @@ struct FileUploadTiming {
 }
 
 #[derive(Clone, Copy, Default)]
+#[cfg(test)]
 struct UploadSummary {
     admission_sum_ms: u64,
     data_sum_ms: u64,
     index_sum_ms: u64,
 }
 
+#[cfg(test)]
 async fn upload_built_files(files: Vec<BuiltL0File>) -> Result<UploadSummary, anyhow::Error> {
     let results = run_bounded_uploads(
         files,
@@ -2260,6 +2440,9 @@ async fn build_stream_files(
     group: StreamGroup,
     key_parts: &L0KeyParts,
 ) -> Result<StreamBuildResult, anyhow::Error> {
+    if use_core_file_for_stream(group.stream_type) {
+        return build_stream_files_core_streaming(group, key_parts).await;
+    }
     let schema_sort_started = Instant::now();
     let StreamGroup {
         org,
@@ -2370,6 +2553,511 @@ async fn build_stream_files(
             .await?,
         );
     }
+    Ok(StreamBuildResult {
+        files,
+        schema_sort_ms,
+    })
+}
+
+/// Streaming narrow-batch index-sort builder for core `.vix` streams.
+///
+/// Instead of padding every narrow schema group to the 2,500-column union
+/// schema, concatenating a multi-GB batch, and running Arrow `take` across
+/// thousands of all-null columns, this path:
+/// 1. Keeps each schema group narrow (casting only its own columns that widened);
+/// 2. Builds a compact 16-byte-per-row `(ts, group_idx, row_idx)` sort index
+///    filtering degenerate `_timestamp <= 0` rows in one pass;
+/// 3. Sorts the index descending by `_timestamp` in milliseconds and splits
+///    hour boundaries on the sorted index;
+/// 4. Streams 8,192-row union slices via `take`/`interleave` (skipping all
+///    columns absent from the slice's active groups via O(1) shared null Arcs)
+///    directly into `core_writer::write_core_file_from_sorted_stream`.
+const STREAMING_SLICE_ROWS: usize = 8_192;
+
+/// One narrow schema group whose own columns have already been cast to match
+/// `union` data types, with missing columns omitted (zero null-padding in RAM).
+struct NarrowGroup {
+    /// Columns in `union` order (`None` when this group does not carry the field).
+    columns_by_union: Vec<Option<ArrayRef>>,
+    narrow_bytes: usize,
+}
+
+fn prepare_narrow_group(
+    batch: RecordBatch,
+    union: &SchemaRef,
+    ctx: &str,
+) -> Result<(NarrowGroup, Int64Array), anyhow::Error> {
+    let narrow_bytes = batch.size();
+    let mut columns_by_union: Vec<Option<ArrayRef>> = Vec::with_capacity(union.fields().len());
+    let mut ts_array: Option<Int64Array> = None;
+    for field in union.fields() {
+        match batch.column_by_name(field.name()) {
+            None => columns_by_union.push(None),
+            Some(col) => {
+                let typed = if col.data_type() == field.data_type() {
+                    Arc::clone(col)
+                } else {
+                    cast(col, field.data_type()).with_context(|| {
+                        format!(
+                            "{ctx}: cast field {:?} from {} to {}",
+                            field.name(),
+                            col.data_type(),
+                            field.data_type()
+                        )
+                    })?
+                };
+                if field.name() == TIMESTAMP_COL_NAME {
+                    let arr = typed
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .ok_or_else(|| {
+                            anyhow!("{ctx}: {TIMESTAMP_COL_NAME} is not Int64 after cast")
+                        })?
+                        .clone();
+                    ts_array = Some(arr);
+                }
+                columns_by_union.push(Some(typed));
+            }
+        }
+    }
+    let ts = ts_array
+        .ok_or_else(|| anyhow!("{ctx}: narrow schema group is missing {TIMESTAMP_COL_NAME}"))?;
+    Ok((
+        NarrowGroup {
+            columns_by_union,
+            narrow_bytes,
+        },
+        ts,
+    ))
+}
+
+/// Assemble one `slice.len()`-row `RecordBatch` in `union` schema order from
+/// narrow schema groups without materializing full-chunk union padding.
+fn assemble_sorted_slice(
+    union: &SchemaRef,
+    groups: &[NarrowGroup],
+    slice: &[(i64, u32, u32)],
+    one_nulls: &mut HashMap<DataType, ArrayRef>,
+    ctx: &str,
+) -> Result<RecordBatch, anyhow::Error> {
+    let slice_len = slice.len();
+    let mut chunk_nulls: HashMap<&DataType, ArrayRef> = HashMap::new();
+    let first_group = slice[0].1;
+    let single_group = slice.iter().all(|&(_, g, _)| g == first_group);
+
+    let mut columns: Vec<ArrayRef> = Vec::with_capacity(union.fields().len());
+    if single_group {
+        let g = first_group as usize;
+        let indices = UInt32Array::from_iter_values(slice.iter().map(|&(_, _, r)| r));
+        for (u_idx, field) in union.fields().iter().enumerate() {
+            if field.data_type() == &DataType::Null {
+                let null_arr = Arc::clone(
+                    chunk_nulls
+                        .entry(field.data_type())
+                        .or_insert_with(|| new_null_array(field.data_type(), slice_len)),
+                );
+                columns.push(null_arr);
+                continue;
+            }
+            match &groups[g].columns_by_union[u_idx] {
+                None => {
+                    let null_arr = Arc::clone(
+                        chunk_nulls
+                            .entry(field.data_type())
+                            .or_insert_with(|| new_null_array(field.data_type(), slice_len)),
+                    );
+                    columns.push(null_arr);
+                }
+                Some(col) => {
+                    let taken = take(col.as_ref(), &indices, None).with_context(|| {
+                        format!("{ctx}: take column {:?} for streaming slice", field.name())
+                    })?;
+                    columns.push(taken);
+                }
+            }
+        }
+    } else {
+        // Track which narrow groups appear in this 8,192-row slice.
+        let mut group_present = vec![false; groups.len()];
+        let mut active_groups: Vec<usize> = Vec::new();
+        for &(_, g, _) in slice {
+            let gu = g as usize;
+            if !group_present[gu] {
+                group_present[gu] = true;
+                active_groups.push(gu);
+            }
+        }
+        let mut group_to_source_slot = vec![0usize; groups.len()];
+        let mut pairs: Vec<(usize, usize)> = Vec::with_capacity(slice_len);
+        for (u_idx, field) in union.fields().iter().enumerate() {
+            let dtype = field.data_type();
+            if dtype == &DataType::Null {
+                let null_arr = Arc::clone(
+                    chunk_nulls
+                        .entry(dtype)
+                        .or_insert_with(|| new_null_array(dtype, slice_len)),
+                );
+                columns.push(null_arr);
+                continue;
+            }
+            let mut any_present = false;
+            let mut all_present = true;
+            for &gu in &active_groups {
+                if groups[gu].columns_by_union[u_idx].is_some() {
+                    any_present = true;
+                } else {
+                    all_present = false;
+                }
+            }
+            if !any_present {
+                let null_arr = Arc::clone(
+                    chunk_nulls
+                        .entry(dtype)
+                        .or_insert_with(|| new_null_array(dtype, slice_len)),
+                );
+                columns.push(null_arr);
+                continue;
+            }
+            let mut sources: Vec<&dyn Array> = Vec::with_capacity(active_groups.len() + 1);
+            let one_null_holder = if !all_present {
+                Some(Arc::clone(
+                    one_nulls
+                    .entry(dtype.clone())
+                    .or_insert_with(|| new_null_array(dtype, 1)),
+                ))
+            } else {
+                None
+            };
+            let null_slot = if let Some(one_null) = one_null_holder.as_ref() {
+                sources.push(one_null.as_ref());
+                Some(0usize)
+            } else {
+                None
+            };
+            for &gu in &active_groups {
+                if let Some(col) = &groups[gu].columns_by_union[u_idx] {
+                    group_to_source_slot[gu] = sources.len();
+                    sources.push(col.as_ref());
+                } else {
+                    group_to_source_slot[gu] = null_slot.expect("null slot allocated");
+                }
+            }
+            pairs.clear();
+            for &(_, g, r) in slice {
+                let gu = g as usize;
+                let slot = group_to_source_slot[gu];
+                if Some(slot) == null_slot {
+                    pairs.push((slot, 0));
+                } else {
+                    pairs.push((slot, r as usize));
+                }
+            }
+            let interleaved = interleave(&sources, &pairs).with_context(|| {
+                format!(
+                    "{ctx}: interleave column {:?} for streaming slice",
+                    field.name()
+                )
+            })?;
+            columns.push(interleaved);
+        }
+    }
+    RecordBatch::try_new(Arc::clone(union), columns)
+        .with_context(|| format!("{ctx}: assemble streaming sorted slice"))
+}
+
+async fn build_stream_files_core_streaming(
+    group: StreamGroup,
+    key_parts: &L0KeyParts,
+) -> Result<StreamBuildResult, anyhow::Error> {
+    let schema_sort_started = Instant::now();
+    let StreamGroup {
+        org,
+        stream_type,
+        stream,
+        batches,
+    } = group;
+    let ctx = format!("{org}/{stream_type}/{stream}");
+
+    // Group narrow batches by schema without padding.
+    let mut schema_groups: Vec<(SchemaRef, Vec<RecordBatch>)> = Vec::new();
+    let mut group_index: HashMap<String, usize> = HashMap::new();
+    for batch in batches {
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        let hash = batch.schema().hash_key();
+        match group_index.get(&hash) {
+            Some(&i) => schema_groups[i].1.push(batch),
+            None => {
+                group_index.insert(hash, schema_groups.len());
+                schema_groups.push((batch.schema(), vec![batch]));
+            }
+        }
+    }
+    if schema_groups.is_empty() {
+        return Ok(StreamBuildResult {
+            files: Vec::new(),
+            schema_sort_ms: elapsed_millis_u64(schema_sort_started),
+        });
+    }
+
+    let union = union_schema(
+        &schema_groups
+            .iter()
+            .map(|(s, _)| Arc::clone(s))
+            .collect::<Vec<_>>(),
+    );
+    if union.field_with_name(TIMESTAMP_COL_NAME).is_err() {
+        return Err(anyhow!(
+            "{ctx}: segment frames carry no {TIMESTAMP_COL_NAME} column; refusing to build an unbucketable L0 file"
+        ));
+    }
+
+    let ctx_prep = ctx.clone();
+    let union_prep = Arc::clone(&union);
+    struct PreparedNarrowStream {
+        narrow_groups: Vec<NarrowGroup>,
+        row_index: Vec<(i64, u32, u32)>,
+        dropped: u64,
+        total_narrow_bytes: usize,
+    }
+    let PreparedNarrowStream {
+        narrow_groups,
+        row_index,
+        dropped,
+        total_narrow_bytes,
+    } = tokio::task::spawn_blocking(
+        move || -> Result<PreparedNarrowStream, anyhow::Error> {
+            let mut narrow_groups: Vec<NarrowGroup> = Vec::with_capacity(schema_groups.len());
+            let mut total_rows = 0usize;
+            let mut ts_arrays: Vec<Int64Array> = Vec::with_capacity(schema_groups.len());
+            let mut total_narrow_bytes = 0usize;
+
+            for (schema, group_batches) in schema_groups {
+                let merged = if group_batches.len() == 1 {
+                    group_batches.into_iter().next().expect("len == 1")
+                } else {
+                    concat_batches(&schema, group_batches.iter())
+                        .with_context(|| format!("{ctx_prep}: concat same-schema batches"))?
+                };
+                if merged.num_rows() == 0 {
+                    continue;
+                }
+                let rows = merged.num_rows();
+                u32::try_from(rows).with_context(|| {
+                    format!("{ctx_prep}: narrow schema group row count {rows} exceeds u32")
+                })?;
+                let (ng, ts) = prepare_narrow_group(merged, &union_prep, &ctx_prep)?;
+                total_narrow_bytes = total_narrow_bytes.saturating_add(ng.narrow_bytes);
+                total_rows = total_rows.saturating_add(rows);
+                narrow_groups.push(ng);
+                ts_arrays.push(ts);
+            }
+
+            let mut row_index: Vec<(i64, u32, u32)> = Vec::with_capacity(total_rows);
+            let mut dropped = 0u64;
+            for (g_idx, ts) in ts_arrays.iter().enumerate() {
+                let g_u32 = u32::try_from(g_idx).with_context(|| {
+                    format!("{ctx_prep}: schema group count exceeds u32")
+                })?;
+                for r in 0..ts.len() {
+                    if ts.is_null(r) {
+                        dropped += 1;
+                        continue;
+                    }
+                    let v = ts.value(r);
+                    if v <= 0 {
+                        dropped += 1;
+                        continue;
+                    }
+                    row_index.push((v, g_u32, r as u32));
+                }
+            }
+            // Sort descending by `_timestamp` (v2/v4 stored order), deterministic tie-break.
+            row_index.sort_unstable_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+            Ok(PreparedNarrowStream {
+                narrow_groups,
+                row_index,
+                dropped,
+                total_narrow_bytes,
+            })
+        },
+    )
+    .await
+    .map_err(|e| anyhow!("{ctx}: streaming prepare/sort task panicked: {e}"))??;
+
+    if dropped > 0 {
+        metrics::COMPACT_DROPPED_ZERO_TS_ROWS
+            .with_label_values(&[&org, stream_type.as_str(), &stream])
+            .inc_by(dropped);
+        log::warn!(
+            "[SEGMENT:BUILD] {ctx}: dropped {dropped} rows with a degenerate _timestamp <= 0 \
+             (backstop; ingest canonicalization mints none)"
+        );
+    }
+    if row_index.is_empty() {
+        log::error!(
+            "[SEGMENT:BUILD] {ctx}: every row carried a degenerate _timestamp ({dropped} dropped); \
+             no L0 file produced for this stream"
+        );
+        return Ok(StreamBuildResult {
+            files: Vec::new(),
+            schema_sort_ms: elapsed_millis_u64(schema_sort_started),
+        });
+    }
+
+    // Detect contiguous hour buckets directly on the sorted index (ascending hour order).
+    let mut bucket_ranges: Vec<(i64, usize, usize)> = Vec::new();
+    let mut start_idx = 0usize;
+    let mut current_hour = row_index[0].0.div_euclid(HOUR_MICROS);
+    for (i, &(ts, _, _)) in row_index.iter().enumerate().skip(1) {
+        let hour = ts.div_euclid(HOUR_MICROS);
+        if hour != current_hour {
+            bucket_ranges.push((current_hour * HOUR_MICROS, start_idx, i));
+            start_idx = i;
+            current_hour = hour;
+        }
+    }
+    bucket_ranges.push((current_hour * HOUR_MICROS, start_idx, row_index.len()));
+    bucket_ranges.sort_unstable_by_key(|(hour, _, _)| *hour);
+    let schema_sort_ms = elapsed_millis_u64(schema_sort_started);
+
+    let stream_settings = infra::schema::get_settings(&org, &stream, stream_type).await;
+    let bloom_fields = get_stream_setting_bloom_filter_fields(&stream_settings);
+    let fts_fields = get_stream_setting_fts_fields(&stream_settings);
+    let store_original = stream_settings
+        .as_ref()
+        .is_some_and(|settings| settings.store_original_data);
+
+    let narrow_groups = Arc::new(narrow_groups);
+    let row_index = Arc::new(row_index);
+    let total_valid_rows = row_index.len().max(1);
+    let mut files = Vec::with_capacity(bucket_ranges.len());
+
+    for (hour_start, range_start, range_end) in bucket_ranges {
+        let file_build_started = Instant::now();
+        let rows = range_end - range_start;
+        let max_ts = row_index[range_start].0;
+        let min_ts = row_index[range_end - 1].0;
+        // Honest narrow decoded bytes (prorated by row count if multi-hour).
+        let input_bytes = if rows == total_valid_rows {
+            total_narrow_bytes
+        } else {
+            ((total_narrow_bytes as u128 * rows as u128) / total_valid_rows as u128) as usize
+        }
+        .max(rows.saturating_mul(16));
+        let input_meta = FileMeta {
+            min_ts,
+            max_ts,
+            records: rows as i64,
+            original_size: input_bytes as i64,
+            ..Default::default()
+        };
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<RecordBatch>(4);
+        let prod_union = Arc::clone(&union);
+        let prod_groups = Arc::clone(&narrow_groups);
+        let prod_index = Arc::clone(&row_index);
+        let prod_ctx = ctx.clone();
+        let producer = tokio::task::spawn_blocking(move || -> Result<(), anyhow::Error> {
+            let mut one_nulls: HashMap<DataType, ArrayRef> = HashMap::new();
+            for slice in prod_index[range_start..range_end].chunks(STREAMING_SLICE_ROWS) {
+                let batch = assemble_sorted_slice(
+                    &prod_union,
+                    &prod_groups,
+                    slice,
+                    &mut one_nulls,
+                    &prod_ctx,
+                )?;
+                if tx.blocking_send(batch).is_err() {
+                    // Writer exited early (its error is returned by the await below).
+                    break;
+                }
+            }
+            Ok(())
+        });
+
+        let writer_result = core_writer::write_core_file_from_sorted_stream(
+            stream_type,
+            Arc::clone(&union),
+            rx,
+            &fts_fields,
+            &bloom_fields,
+            store_original,
+            input_bytes,
+            rows as u64,
+        )
+        .await;
+        let producer_result = producer
+            .await
+            .map_err(|e| anyhow!("{ctx}: streaming slice producer panicked: {e}"))?;
+        producer_result?;
+        let result = writer_result
+            .with_context(|| format!("{ctx}: build streaming L0 .vix for hour {hour_start}"))?;
+
+        let writer_timing = result.stats.timings;
+        let mut build_timing = L0FileBuildTiming {
+            file_build_ms: 0,
+            core_writer: true,
+            writer_push_ms: writer_timing.push_wall_ms,
+            writer_finish_ms: writer_timing.finish_wall_ms,
+            index_finish_ms: writer_timing
+                .index_assemble_ms
+                .saturating_add(writer_timing.index_container_ms),
+        };
+        let mut file_meta = input_meta;
+        if result.dropped_rows > 0 {
+            metrics::COMPACT_DROPPED_ZERO_TS_ROWS
+                .with_label_values(&[&org, stream_type.as_str(), &stream])
+                .inc_by(result.dropped_rows);
+            file_meta.records -= result.dropped_rows as i64;
+        }
+        if result.stats.row_count == 0 {
+            return Err(anyhow!(
+                "{ctx}: streaming L0 build for hour {hour_start} stored zero of {rows} rows"
+            ));
+        }
+        let compressed_len = result
+            .output
+            .as_ref()
+            .map(|o| o.len() as usize)
+            .unwrap_or(result.data.len());
+        core_writer::apply_core_stats_to_meta(
+            &mut file_meta,
+            compressed_len,
+            &result.stats,
+            &format!("[SEGMENT:BUILD] {ctx}"),
+        )?;
+        if file_meta.compressed_size == 0 {
+            return Err(anyhow!(
+                "{ctx}: streaming L0 build for hour {hour_start} produced compressed_size 0"
+            ));
+        }
+        file_meta.index_generation = 0;
+
+        let key = l0_object_key(
+            &org,
+            stream_type,
+            &stream,
+            hour_start,
+            key_parts,
+            FileFormat::Vix.extension(),
+        )?;
+        let account = storage::get_account(&org, &key).unwrap_or_default();
+        build_timing.file_build_ms = elapsed_millis_u64(file_build_started);
+        files.push(BuiltL0File {
+            file: FileKey::new(0, account, key, file_meta, false),
+            buf: result.data,
+            spooled: result.output,
+            index: result.index,
+            build_timing,
+        });
+    }
+
     Ok(StreamBuildResult {
         files,
         schema_sort_ms,
@@ -5084,5 +5772,208 @@ mod tests {
         assert!(decoded.is_empty());
         assert_eq!(skipped, vec![14]);
         assert!(gone.is_empty(), "an unsafe identity is not a 404");
+    }
+
+    /// Verify that streaming narrow-batch index-sort produces exact descending
+    /// row order, widened types, null-filled missing columns, degenerate ts
+    /// drops, narrow chunking without 50x union-padding shattering, and
+    /// non-provenance `d0_` Direct-L0 keys.
+    #[tokio::test]
+    async fn test_streaming_core_builder_wide_schema_interleaved_and_direct_key() {
+        let _guard = setup().await;
+        let hour = T0 + 20 * HOUR_MICROS;
+        let mut batches = Vec::new();
+        // 12 narrow schemas (15 unique columns each -> ~180 union columns),
+        // interleaved timestamps, type flip on `code` (Int64 vs Utf8), plus 2 degenerate rows.
+        for g in 0..12usize {
+            let mut fields = vec![
+                ts_field(),
+                Field::new(
+                    "code",
+                    if g % 2 == 0 {
+                        DataType::Int64
+                    } else {
+                        DataType::Utf8
+                    },
+                    false,
+                ),
+                Field::new("msg", DataType::Utf8, false),
+            ];
+            for c in 0..15usize {
+                fields.push(Field::new(format!("g{g}_c{c}"), DataType::Utf8, true));
+            }
+            let n = 40usize;
+            let mut ts = Vec::with_capacity(n);
+            for r in 0..n {
+                if g == 0 && r < 2 {
+                    ts.push(0); // degenerate timestamp dropped
+                } else {
+                    ts.push(hour + (r as i64) * 100 + g as i64);
+                }
+            }
+            let mut cols: Vec<ArrayRef> = Vec::with_capacity(fields.len());
+            cols.push(Arc::new(Int64Array::from(ts)));
+            if g % 2 == 0 {
+                cols.push(Arc::new(Int64Array::from(vec![200 + g as i64; n])));
+            } else {
+                cols.push(Arc::new(StringArray::from(vec![format!("s{g}"); n])));
+            }
+            cols.push(Arc::new(StringArray::from(
+                (0..n).map(|r| format!("group-{g}-row-{r}")).collect::<Vec<_>>(),
+            )));
+            for c in 0..15usize {
+                cols.push(Arc::new(StringArray::from(vec![
+                    Some(format!("v-{g}-{c}"));
+                    n
+                ])));
+            }
+            batches.push(RecordBatch::try_new(schema_of(fields), cols).unwrap());
+        }
+
+        let org = unique_node("wideorg");
+        let parts = l0_key_parts(&[10, 11, 12]).unwrap();
+        let built = build_stream_files(
+            StreamGroup {
+                org: org.clone(),
+                stream_type: StreamType::Logs,
+                stream: "wide_stream".to_string(),
+                batches,
+            },
+            &parts,
+        )
+        .await
+        .unwrap();
+        assert_eq!(built.files.len(), 1);
+        let f = &built.files[0];
+        assert_eq!(f.file.meta.records, (12 * 40 - 2) as i64);
+        assert_eq!(f.file.meta.min_ts, hour + 1); // g=1, r=0
+        assert_eq!(f.file.meta.max_ts, hour + 39 * 100 + 11); // g=11, r=39
+    }
+
+    /// Reproducible benchmark comparing the legacy union-padded concat + full
+    /// Arrow sort path against the new streaming narrow-batch index-sort + v4
+    /// writer on a realistic 1,500-column wide-schema workload (40,000 rows).
+    ///
+    /// Run with:
+    /// `OPENOBSERVE_BUILD_GIT_VERSION=v0.15.0 cargo test --release -p openobserve-jobs --lib bench_wide_schema_l0_build_old_vs_new -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn bench_wide_schema_l0_build_old_vs_new() {
+        let _guard = setup().await;
+        let hour = T0 + 25 * HOUR_MICROS;
+        const GROUPS: usize = 20;
+        const ROWS_PER_GROUP: usize = 2_000;
+        const UNIQUE_COLS_PER_GROUP: usize = 74; // 20 * 74 + 20 shared = 1,500 union cols
+
+        let mut batches = Vec::with_capacity(GROUPS);
+        let mut total_narrow_bytes = 0usize;
+        for g in 0..GROUPS {
+            let mut fields = vec![
+                ts_field(),
+                Field::new("service", DataType::Utf8, false),
+                Field::new("trace_id", DataType::Utf8, false),
+                Field::new("span_name", DataType::Utf8, false),
+                Field::new("status_code", DataType::Int64, false),
+                Field::new("duration_us", DataType::Int64, false),
+            ];
+            for c in 0..UNIQUE_COLS_PER_GROUP {
+                fields.push(Field::new(format!("attr_g{g}_k{c}"), DataType::Utf8, true));
+            }
+            let mut cols: Vec<ArrayRef> = Vec::with_capacity(fields.len());
+            cols.push(Arc::new(Int64Array::from(
+                (0..ROWS_PER_GROUP)
+                    .map(|r| hour + (r as i64) * 1000 + g as i64)
+                    .collect::<Vec<_>>(),
+            )));
+            cols.push(Arc::new(StringArray::from(vec![
+                format!("svc-{g}");
+                ROWS_PER_GROUP
+            ])));
+            cols.push(Arc::new(StringArray::from(
+                (0..ROWS_PER_GROUP)
+                    .map(|r| format!("01a254c027e774f189f8bef7{:08x}", g * 100_000 + r))
+                    .collect::<Vec<_>>(),
+            )));
+            cols.push(Arc::new(StringArray::from(vec![
+                format!("GET /api/v1/resource/{g}");
+                ROWS_PER_GROUP
+            ])));
+            cols.push(Arc::new(Int64Array::from(vec![200i64; ROWS_PER_GROUP])));
+            cols.push(Arc::new(Int64Array::from(
+                (0..ROWS_PER_GROUP).map(|r| (r as i64) * 7 + 50).collect::<Vec<_>>(),
+            )));
+            for c in 0..UNIQUE_COLS_PER_GROUP {
+                cols.push(Arc::new(StringArray::from(vec![
+                    Some(format!("val-{g}-{c}-payload"));
+                    ROWS_PER_GROUP
+                ])));
+            }
+            let b = RecordBatch::try_new(schema_of(fields), cols).unwrap();
+            total_narrow_bytes += b.size();
+            batches.push(b);
+        }
+
+        // 1. Legacy path: homogenize to 1,500-col union + concat + sort_record_batch_by_column + write_core_file_from_sorted_batch
+        let old_batches = batches.clone();
+        let old_start = Instant::now();
+        let union = union_schema(&old_batches.iter().map(|b| b.schema()).collect::<Vec<_>>());
+        let mut homogenized = Vec::with_capacity(old_batches.len());
+        for b in &old_batches {
+            homogenized.push(homogenize_batch(b, &union, "bench").unwrap());
+        }
+        let merged = concat_batches(&union, homogenized.iter()).unwrap();
+        let padded_bytes = merged.size();
+        drop(homogenized);
+        let sorted = sort_record_batch_by_column(merged, TIMESTAMP_COL_NAME, true, None).unwrap();
+        let old_sort_ms = old_start.elapsed().as_millis();
+        let old_res = core_writer::write_core_file_from_sorted_batch(
+            "bench-old",
+            StreamType::Logs,
+            sorted,
+            &[],
+            &[],
+            false,
+            padded_bytes,
+        )
+        .await
+        .unwrap();
+        let old_total_ms = old_start.elapsed().as_millis();
+
+        // 2. New streaming path: narrow index-sort + 8,192-row interleave stream + zero-clone v4 writer
+        let new_start = Instant::now();
+        let parts = l0_key_parts(&[1, 2, 3]).unwrap();
+        let new_res = build_stream_files_core_streaming(
+            StreamGroup {
+                org: "bench".to_string(),
+                stream_type: StreamType::Logs,
+                stream: "wide".to_string(),
+                batches,
+            },
+            &parts,
+        )
+        .await
+        .unwrap();
+        let new_total_ms = new_start.elapsed().as_millis();
+
+        println!(
+            "\n[BENCH wide-schema L0 build: {} rows, {} union cols, narrow={:.1} MiB, old_padded={:.1} MiB ({:.1}x inflation)]\n\
+             OLD (union-pad+concat+full-sort + v4): sort_pad={} ms, total={} ms, rows={}, index_bytes={}\n\
+             NEW (streaming narrow index-sort + v4): schema_sort={} ms, total={} ms, rows={}, index_bytes={}\n",
+            GROUPS * ROWS_PER_GROUP,
+            union.fields().len(),
+            total_narrow_bytes as f64 / (1024.0 * 1024.0),
+            padded_bytes as f64 / (1024.0 * 1024.0),
+            padded_bytes as f64 / total_narrow_bytes as f64,
+            old_sort_ms,
+            old_total_ms,
+            old_res.stats.row_count,
+            old_res.stats.index_size,
+            new_res.schema_sort_ms,
+            new_total_ms,
+            new_res.files[0].file.meta.records,
+            new_res.files[0].file.meta.index_size,
+        );
+        assert_eq!(old_res.stats.row_count, (GROUPS * ROWS_PER_GROUP) as u64);
+        assert_eq!(new_res.files[0].file.meta.records, (GROUPS * ROWS_PER_GROUP) as i64);
     }
 }

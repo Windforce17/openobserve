@@ -271,9 +271,20 @@ pub async fn vix_search(
     let single_equality = index_condition
         .as_ref()
         .is_some_and(|condition| condition.single_equal_term().is_some());
+    let native_docs_exact = index_condition
+        .as_ref()
+        .is_some_and(|condition| compile_v4_docs_condition(condition, false).is_some());
+    let native_docs_general = idx_optimize_mode.is_none()
+        && index_condition
+            .as_ref()
+            .is_some_and(|condition| compile_v4_docs_condition(condition, true).is_some());
     let condition_all = index_condition
         .as_ref()
         .is_some_and(IndexCondition::is_condition_all);
+    // Keep `native_simple_select`/`native_histogram`/`native_count` strictly bound
+    // to `single_equality` so indexed-file projected-cost bail-out and concurrency
+    // heuristics remain unchanged; generalized v4 docs pushdown applies only via
+    // `data_only_capable` for index-less (`index_size == 0`) files.
     let native_simple_select = single_equality
         && matches!(
             &idx_optimize_mode,
@@ -284,8 +295,8 @@ pub async fn vix_search(
             &idx_optimize_mode,
             Some(IndexOptimizeMode::SimpleHistogram(..))
         );
-    let native_count =
-        single_equality && matches!(&idx_optimize_mode, Some(IndexOptimizeMode::SimpleCount));
+    let native_count = single_equality
+        && matches!(&idx_optimize_mode, Some(IndexOptimizeMode::SimpleCount));
     let all_histogram = condition_all
         && matches!(
             &idx_optimize_mode,
@@ -296,8 +307,12 @@ pub async fn vix_search(
     // the sidecar for exact one-bucket value counts.
     let data_only_all_aggregate = all_histogram
         || (condition_all && matches!(&idx_optimize_mode, Some(IndexOptimizeMode::SimpleCount)));
-    let data_only_capable =
-        native_simple_select || native_histogram || native_count || data_only_all_aggregate;
+    let data_only_capable = native_simple_select
+        || native_histogram
+        || native_count
+        || (native_docs_exact && docs_equality_mode(idx_optimize_mode.as_ref()))
+        || native_docs_general
+        || data_only_all_aggregate;
     let mut eval_files = file_list_map
         .values()
         .filter(|file| is_core_file(&file.key) && (file.meta.index_size > 0 || data_only_capable))
@@ -2279,6 +2294,230 @@ fn docs_equality_mode(rule: Option<&IndexOptimizeMode>) -> bool {
     }
 }
 
+/// The optimize modes native v4 columnar docs evaluation supports (including
+/// general `None` filtered queries returning `NoMatch` or `RowIdsSelection`).
+fn docs_native_mode(rule: Option<&IndexOptimizeMode>) -> bool {
+    rule.is_none() || docs_equality_mode(rule)
+}
+
+fn translate_condition_to_v4_docs(
+    cond: &crate::index::Condition,
+    allow_partial: bool,
+) -> Option<(vortex_index::v4::VixV4DocsExpr, bool)> {
+    use crate::index::{Condition, NumericKind};
+    use vortex_index::v4::{VixV4DocsExpr, VixV4StrPredicate};
+
+    match cond {
+        Condition::NormalizedOr(inner) => translate_condition_to_v4_docs(inner, allow_partial),
+        Condition::Equal(field, value) => Some((
+            VixV4DocsExpr::StrEq {
+                column: field.clone(),
+                value: value.clone(),
+            },
+            false,
+        )),
+        Condition::NotEqual(field, value) => Some((
+            VixV4DocsExpr::StrNotEq {
+                column: field.clone(),
+                value: value.clone(),
+            },
+            false,
+        )),
+        Condition::In(field, values, negated) => Some((
+            VixV4DocsExpr::StrIn {
+                column: field.clone(),
+                values: values.clone(),
+                negated: *negated,
+            },
+            false,
+        )),
+        Condition::Prefix(field, prefix) => Some((
+            VixV4DocsExpr::StrPrefix {
+                column: field.clone(),
+                prefix: prefix.clone(),
+            },
+            false,
+        )),
+        Condition::StrMatch(field, needle, case_sensitive) => Some((
+            VixV4DocsExpr::StrPred(VixV4StrPredicate::substring(
+                field.clone(),
+                needle.clone(),
+                !*case_sensitive,
+            )),
+            false,
+        )),
+        Condition::Regex(field, pattern) => {
+            let re = regex::Regex::new(pattern).ok()?;
+            Some((
+                VixV4DocsExpr::StrPred(VixV4StrPredicate::regex(
+                    field.clone(),
+                    pattern.clone(),
+                    Arc::new(re),
+                    false,
+                )),
+                false,
+            ))
+        }
+        Condition::Like(field, pattern) if allow_partial => {
+            let best = crate::index::pruning::like_literal_segments(pattern)?
+                .into_iter()
+                .max_by_key(String::len)?;
+            Some((
+                VixV4DocsExpr::StrPred(VixV4StrPredicate::substring(field.clone(), best, false)),
+                true,
+            ))
+        }
+        Condition::IsNull(field) => Some((
+            VixV4DocsExpr::IsNull {
+                column: field.clone(),
+            },
+            false,
+        )),
+        Condition::IsNotNull(field) => Some((
+            VixV4DocsExpr::IsNotNull {
+                column: field.clone(),
+            },
+            false,
+        )),
+        Condition::NumericCmp(field, values, negated, kind) => match kind {
+            NumericKind::Int => {
+                let mut i64_values = Vec::with_capacity(values.len());
+                let mut u64_values = Vec::with_capacity(values.len());
+                for s in values {
+                    let parsed_i64 = s.parse::<i64>().ok();
+                    let parsed_u64 = s.parse::<u64>().ok();
+                    if parsed_i64.is_none() && parsed_u64.is_none() {
+                        return None;
+                    }
+                    if let Some(v) = parsed_i64 {
+                        i64_values.push(v);
+                    }
+                    if let Some(v) = parsed_u64 {
+                        u64_values.push(v);
+                    }
+                }
+                Some((
+                    VixV4DocsExpr::IntIn {
+                        column: field.clone(),
+                        i64_values,
+                        u64_values,
+                        negated: *negated,
+                    },
+                    false,
+                ))
+            }
+            NumericKind::Float => {
+                let mut parsed = Vec::with_capacity(values.len());
+                for s in values {
+                    parsed.push(s.parse::<f64>().ok()?);
+                }
+                Some((
+                    VixV4DocsExpr::FloatIn {
+                        column: field.clone(),
+                        values: parsed,
+                        negated: *negated,
+                    },
+                    false,
+                ))
+            }
+            NumericKind::Bool => {
+                let mut parsed = Vec::with_capacity(values.len());
+                for s in values {
+                    if s.eq_ignore_ascii_case("true") {
+                        parsed.push(true);
+                    } else if s.eq_ignore_ascii_case("false") {
+                        parsed.push(false);
+                    } else {
+                        return None;
+                    }
+                }
+                Some((
+                    VixV4DocsExpr::BoolIn {
+                        column: field.clone(),
+                        values: parsed,
+                        negated: *negated,
+                    },
+                    false,
+                ))
+            }
+        },
+        Condition::And(children) => {
+            let mut exprs = Vec::with_capacity(children.len());
+            let mut skipped = false;
+            for child in children {
+                if matches!(child, Condition::All()) {
+                    continue;
+                }
+                match translate_condition_to_v4_docs(child, allow_partial) {
+                    Some((e, s)) => {
+                        exprs.push(e);
+                        skipped |= s;
+                    }
+                    None if allow_partial => skipped = true,
+                    None => return None,
+                }
+            }
+            if exprs.is_empty() {
+                None
+            } else if exprs.len() == 1 {
+                Some((exprs.pop().unwrap(), skipped))
+            } else {
+                Some((VixV4DocsExpr::And(exprs), skipped))
+            }
+        }
+        Condition::Or(children) => {
+            // Every OR branch must be exact (an incomplete OR is not a sound superset).
+            let mut exprs = Vec::with_capacity(children.len());
+            for child in children {
+                let (e, s) = translate_condition_to_v4_docs(child, false)?;
+                if s {
+                    return None;
+                }
+                exprs.push(e);
+            }
+            if exprs.is_empty() {
+                None
+            } else if exprs.len() == 1 {
+                Some((exprs.pop().unwrap(), false))
+            } else {
+                Some((VixV4DocsExpr::Or(exprs), false))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn compile_v4_docs_condition(
+    condition: &IndexCondition,
+    allow_partial: bool,
+) -> Option<(vortex_index::v4::VixV4DocsExpr, bool)> {
+    if condition.conditions.is_empty() || condition.is_condition_all() {
+        return None;
+    }
+    let mut exprs = Vec::with_capacity(condition.conditions.len());
+    let mut skipped = false;
+    for cond in &condition.conditions {
+        if matches!(cond, crate::index::Condition::All()) {
+            continue;
+        }
+        match translate_condition_to_v4_docs(cond, allow_partial) {
+            Some((e, s)) => {
+                exprs.push(e);
+                skipped |= s;
+            }
+            None if allow_partial => skipped = true,
+            None => return None,
+        }
+    }
+    if exprs.is_empty() {
+        None
+    } else if exprs.len() == 1 {
+        Some((exprs.pop().unwrap(), skipped))
+    } else {
+        Some((vortex_index::v4::VixV4DocsExpr::And(exprs), skipped))
+    }
+}
+
 /// A lone string equality the file's term index cannot serve (the field is
 /// bloom-only, partially indexed or kept out of the term index) used to send
 /// the whole file to the scan branch, which reads `_source` for every
@@ -2347,9 +2586,9 @@ async fn search_vix_docs_optimized(
     if operation.is_cancelled() {
         return Err(vortex_index::VixError::Cancelled.into());
     }
-    if !docs_equality_mode(idx_optimize_rule.as_ref()) {
+    if !docs_native_mode(idx_optimize_rule.as_ref()) {
         log::info!(
-            "[trace_id {trace_id}] search->vix: native docs file {} cannot use equality \
+            "[trace_id {trace_id}] search->vix: native docs file {} cannot use native docs \
              evaluation for optimize mode {idx_optimize_rule:?}; back to datafusion",
             file.key,
         );
@@ -2360,9 +2599,12 @@ async fn search_vix_docs_optimized(
         ));
     }
     let cache_mode = idx_optimize_rule.clone();
-    let Some((field, needle)) = condition.single_equal_term() else {
+    let allow_partial = idx_optimize_rule.is_none();
+    let single_eq = condition.single_equal_term();
+    let compiled_v4 = compile_v4_docs_condition(condition, allow_partial);
+    if compiled_v4.is_none() && (single_eq.is_none() || idx_optimize_rule.is_none()) {
         log::info!(
-            "[trace_id {trace_id}] search->vix: native docs file {} has no single exact equality \
+            "[trace_id {trace_id}] search->vix: native docs file {} has no supported native docs \
              for evaluation; back to datafusion",
             file.key,
         );
@@ -2371,7 +2613,7 @@ async fn search_vix_docs_optimized(
             VixSearchResult::Skipped(SkipReason::NativeDocs),
             true,
         ));
-    };
+    }
 
     let permit = source::acquire_evaluation(operation).await?;
     let account = file.account.clone();
@@ -2409,13 +2651,12 @@ async fn search_vix_docs_optimized(
         VixDocsInput::Bytes(bytes)
     };
 
-    let task_field = field.clone();
     let whole_file_bucket = fully_covered_file_histogram_bucket(
         file,
         time_clamp.is_none(),
         idx_optimize_rule.as_ref(),
     )?;
-    let task_mode = idx_optimize_rule.expect("supported optimize mode checked above");
+    let task_mode = idx_optimize_rule;
     operation.set_route(source::FileRoute::NativeDocs);
     let evaluated = run_evaluation(trace_id, operation, permit, move || {
         let docs = input.open()?;
@@ -2423,6 +2664,87 @@ async fn search_vix_docs_optimized(
         let row_group_size = u32::try_from(docs.row_group_size())
             .ok()
             .filter(|size| *size > 0);
+        if let (Some(v4), Some((expr, expr_skipped))) = (docs.as_v4(), compiled_v4.as_ref()) {
+            let (result, has_skipped) = match task_mode {
+                Some(IndexOptimizeMode::SimpleSelect(limit, ascend)) => {
+                    let r = v4
+                        .eval_docs_expr_top_n(expr, time_clamp, limit, ascend)?
+                        .map(|candidates| VixSearchResult::SelectCandidates {
+                            candidates: Arc::new(candidates),
+                            row_group_size,
+                        });
+                    (r, false)
+                }
+                Some(IndexOptimizeMode::SimpleHistogram(
+                    min_value,
+                    bucket_width,
+                    num_buckets,
+                    ts_offset,
+                )) => {
+                    let r = if let Some(bucket) = whole_file_bucket {
+                        v4.eval_docs_expr_count(expr, None)?.map(|count| {
+                            let mut histogram = vec![0u64; num_buckets];
+                            histogram[bucket] = count;
+                            VixSearchResult::Histogram(histogram)
+                        })
+                    } else {
+                        v4.eval_docs_expr_histogram(
+                            expr,
+                            time_clamp,
+                            min_value,
+                            bucket_width,
+                            num_buckets,
+                            ts_offset,
+                        )?
+                        .map(VixSearchResult::Histogram)
+                    };
+                    (r, false)
+                }
+                Some(IndexOptimizeMode::SimpleCount) => {
+                    let r = v4
+                        .eval_docs_expr_count(expr, time_clamp)?
+                        .map(|count| VixSearchResult::Count(count as usize));
+                    (r, false)
+                }
+                None => {
+                    let r = match v4.eval_docs_expr_row_ids(expr, time_clamp)? {
+                        None => None,
+                        Some(ids) if ids.is_empty() => Some(VixSearchResult::NoMatch),
+                        Some(ids) => {
+                            // If partial-superset evaluation matched >70% of the file, let
+                            // DataFusion scan sequentially instead of row-id gather overhead.
+                            if *expr_skipped
+                                && (ids.len() as u64).saturating_mul(10)
+                                    > row_count.saturating_mul(7)
+                            {
+                                None
+                            } else {
+                                let bitmap = if ids.len() as u64 == row_count {
+                                    RowIdBitmap::all_rows(row_count as u32)
+                                } else {
+                                    RowIdBitmap::from_row_ids(row_count as usize, ids)
+                                };
+                                Some(VixSearchResult::RowIdsSelection {
+                                    row_ids: Arc::new(bitmap),
+                                    row_group_size,
+                                })
+                            }
+                        }
+                    };
+                    (r, *expr_skipped)
+                }
+                _ => unreachable!("unsupported optimize mode rejected before task spawn"),
+            };
+            return Ok::<_, anyhow::Error>((result, row_count, false, has_skipped));
+        }
+
+        // Legacy v3 fallback: single exact string equality only.
+        let Some((task_field, needle)) = single_eq else {
+            return Ok((None, row_count, false, true));
+        };
+        let Some(task_mode) = task_mode else {
+            return Ok((None, row_count, false, true));
+        };
         let result = match task_mode {
             IndexOptimizeMode::SimpleSelect(limit, ascend) => docs
                 .eq_string_top_n(&task_field, &needle, time_clamp, limit, ascend)
@@ -2466,11 +2788,11 @@ async fn search_vix_docs_optimized(
                 .column_presence()
                 .iter()
                 .any(|(name, _)| name == &task_field);
-        Ok::<_, anyhow::Error>((result, row_count, column_absent))
+        Ok::<_, anyhow::Error>((result, row_count, column_absent, false))
     })
     .await?;
 
-    let (result, row_count, column_absent) = evaluated;
+    let (result, row_count, column_absent, has_skipped) = evaluated;
     let expected_rows = u64::try_from(file.meta.records).map_err(|_| {
         anyhow::anyhow!(
             "[trace_id {trace_id}] native docs file {key} has negative record count {}",
@@ -2491,13 +2813,15 @@ async fn search_vix_docs_optimized(
             return Ok((key, VixSearchResult::NoMatch, false));
         }
         log::info!(
-            "[trace_id {trace_id}] search->vix: native docs file {key} has a non-string or \
-             unproven-absent column {field:?}; back to datafusion",
+            "[trace_id {trace_id}] search->vix: native docs file {key} could not evaluate \
+             condition natively; back to datafusion",
         );
         return Ok((key, VixSearchResult::Skipped(SkipReason::NativeDocs), true));
     };
 
     let no_match = match &result {
+        VixSearchResult::NoMatch => true,
+        VixSearchResult::RowIdsSelection { row_ids, .. } => row_ids.is_empty(),
         VixSearchResult::SelectCandidates { candidates, .. } => candidates.is_empty(),
         VixSearchResult::Histogram(histogram) => histogram.iter().all(|count| *count == 0),
         VixSearchResult::Count(count) => *count == 0,
@@ -2513,11 +2837,23 @@ async fn search_vix_docs_optimized(
     let cfg = get_config();
     if !cache_key.is_empty()
         && result.get_memory_size() < cfg.limit.inverted_index_result_cache_max_entry_size
-        && let Some(entry) = get_cache_entry(result.clone(), cache_mode.as_ref())
     {
-        vix_result_cache::GLOBAL_CACHE.put(cache_key, entry);
+        if !has_skipped {
+            if let Some(entry) = get_cache_entry(result.clone(), cache_mode.as_ref()) {
+                vix_result_cache::GLOBAL_CACHE.put(cache_key, entry);
+            }
+        } else if let VixSearchResult::RowIdsSelection {
+            row_ids,
+            row_group_size,
+        } = &result
+        {
+            vix_result_cache::GLOBAL_CACHE.put(
+                superset_cache_key(&cache_key),
+                CacheEntry::RowIds(Arc::clone(row_ids), *row_group_size),
+            );
+        }
     }
-    Ok((key, result, false))
+    Ok((key, result, has_skipped))
 }
 
 /// Evaluate one opened `.vix` index against the condition (and optional
@@ -11667,6 +12003,555 @@ mod warm_file_tests {
             warm_file_outcome(&account, missing, 100, 100, 0)
                 .await
                 .is_err()
+        );
+    }
+
+    /// End-to-end integration test verifying that indexless (`index_size == 0`) v4 L0
+    /// files natively evaluate multi-predicate `AND` / `IN` / `str_match` / `NumericCmp`
+    /// queries across SimpleSelect, SimpleCount, SimpleHistogram, and general `None`
+    /// (RowIdsSelection + NoMatch file pruning) without falling back to DataFusion.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_indexless_v4_native_multi_predicate_pushdown_and_pruning() {
+        use arrow::{
+            array::{Int64Array, StringArray},
+            datatypes::{DataType, Field, Schema},
+            record_batch::RecordBatch,
+        };
+        use vortex_index::v4::{VixV4WriteOptions, VixV4Writer};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(config::TIMESTAMP_COL_NAME, DataType::Int64, false),
+            Field::new("service", DataType::Utf8, false),
+            Field::new("level", DataType::Utf8, false),
+            Field::new("body", DataType::Utf8, false),
+            Field::new("status", DataType::Int64, false),
+        ]));
+        let make_v4_file = |schema: Arc<Schema>, key: String, base_ts: i64, has_billing_timeout: bool| async move {
+            const N: usize = 4_096;
+            let ts: Vec<i64> = (0..N).map(|i| base_ts - (i as i64) * 1_000).collect();
+            let svc: Vec<&str> = (0..N)
+                .map(|i| {
+                    if has_billing_timeout && i % 64 == 0 {
+                        "billing"
+                    } else if i % 2 == 0 {
+                        "gateway"
+                    } else {
+                        "auth"
+                    }
+                })
+                .collect();
+            let lvl: Vec<&str> = (0..N)
+                .map(|i| if i % 32 == 0 { "ERROR" } else { "INFO" })
+                .collect();
+            let body: Vec<String> = (0..N)
+                .map(|i| {
+                    if has_billing_timeout && i % 128 == 0 {
+                        format!("upstream Timeout while charging order {i}")
+                    } else {
+                        format!("ok handled request {i}")
+                    }
+                })
+                .collect();
+            let status: Vec<i64> = (0..N)
+                .map(|i| if i % 128 == 0 { 503 } else { 200 })
+                .collect();
+            let src: Vec<String> = (0..N).map(|i| format!("{{\"i\":{i}}}")).collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(ts.clone())),
+                    Arc::new(StringArray::from(svc)),
+                    Arc::new(StringArray::from(lvl)),
+                    Arc::new(StringArray::from(body)),
+                    Arc::new(Int64Array::from(status)),
+                ],
+            )
+            .unwrap();
+            let mut w = VixV4Writer::new(&schema, VixV4WriteOptions::default(), false).unwrap();
+            w.push_batch(batch, src, None).unwrap();
+            let fin = w.finish().unwrap();
+            let bytes = bytes::Bytes::from(fin.output.to_bytes().unwrap());
+            let size = bytes.len() as i64;
+            infra::storage::put("", &key, bytes).await.unwrap();
+            FileKey::new(
+                0,
+                String::new(),
+                key,
+                config::meta::stream::FileMeta {
+                    min_ts: *ts.last().unwrap(),
+                    max_ts: *ts.first().unwrap(),
+                    records: N as i64,
+                    original_size: size * 4,
+                    compressed_size: size,
+                    index_size: 0,
+                    ..Default::default()
+                },
+                false,
+            )
+        };
+
+        let t_base = 1_710_000_000_000_000i64;
+        let f_hit = make_v4_file(
+            Arc::clone(&schema),
+            "files/org/logs/v4-docs-expr/2026/01/01/00/hit.vix".to_string(),
+            t_base,
+            true,
+        )
+        .await;
+        let f_miss = make_v4_file(
+            Arc::clone(&schema),
+            "files/org/logs/v4-docs-expr/2026/01/01/00/miss.vix".to_string(),
+            t_base - 10_000_000,
+            false,
+        )
+        .await;
+
+        let cond = IndexCondition {
+            conditions: vec![
+                Condition::Equal("service".into(), "billing".into()),
+                Condition::In("level".into(), vec!["ERROR".into(), "FATAL".into()], false),
+                Condition::StrMatch("body".into(), "timeout".into(), false),
+                Condition::NumericCmp(
+                    "status".into(),
+                    vec!["503".into()],
+                    false,
+                    crate::index::NumericKind::Int,
+                ),
+            ],
+        };
+        let mk_params = |id: &str| {
+            Arc::new(crate::types::QueryParams {
+                trace_id: id.to_string(),
+                org_id: "org".to_string(),
+                stream: datafusion::common::TableReference::from("t"),
+                stream_type: StreamType::Logs,
+                stream_name: "t".to_string(),
+                time_range: (t_base - 20_000_000, t_base + 1_000),
+                work_group: None,
+                use_inverted_index: true,
+                full_text_fields: None,
+            })
+        };
+
+        // 1. SimpleCount: exact 32 matches (4096 / 128), zero fallback!
+        let mut files = vec![f_hit.clone(), f_miss.clone()];
+        let (_, add_filter_back, result) = vix_search(
+            mk_params("v4-docs-count"),
+            &mut files,
+            Some(cond.clone()),
+            Some(IndexOptimizeMode::SimpleCount),
+        )
+        .await
+        .unwrap();
+        assert!(!add_filter_back);
+        assert!(files.is_empty(), "all files answered natively by SimpleCount");
+        match result {
+            MultiResult::Count(c) => assert_eq!(c, 32),
+            other => panic!("expected Count(32), got {other:?}"),
+        }
+
+        // 2. SimpleSelect(limit=5, DESC): prunes f_miss and returns exact top 5 doc ids in f_hit!
+        let mut files = vec![f_hit.clone(), f_miss.clone()];
+        let (_, add_filter_back, _) = vix_search(
+            mk_params("v4-docs-select"),
+            &mut files,
+            Some(cond.clone()),
+            Some(IndexOptimizeMode::SimpleSelect(5, false)),
+        )
+        .await
+        .unwrap();
+        assert!(!add_filter_back);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].key, f_hit.key);
+        assert!(files[0].selection_exact);
+        assert_eq!(
+            match files[0].selection.as_ref().unwrap() {
+                FileSelection::Rows(bm) => bm.matched(),
+                other => panic!("expected Rows selection, got {other:?}"),
+            },
+            5
+        );
+
+        // 3. General filtered query (`None` mode): prunes f_miss completely and narrows f_hit to 32 exact rows!
+        let mut files = vec![f_hit.clone(), f_miss.clone()];
+        let (_, add_filter_back, _) = vix_search(
+            mk_params("v4-docs-general"),
+            &mut files,
+            Some(cond),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!add_filter_back);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].key, f_hit.key);
+        assert!(files[0].selection_exact);
+        assert_eq!(
+            match files[0].selection.as_ref().unwrap() {
+                FileSelection::Rows(bm) => bm.matched(),
+                other => panic!("expected Rows selection, got {other:?}"),
+            },
+            32
+        );
+    }
+
+    /// Reproducible `--release` benchmark comparing legacy DataFusion fallback scan vs
+    /// our new native `VixV4DocsExpr` pushdown across 20 unindexed v4 L0 `.vix` files
+    /// (800,000 rows, 60 columns + realistic 500B `_source` JSON = ~500 MiB raw).
+    ///
+    /// Run with:
+    /// `OPENOBSERVE_BUILD_GIT_VERSION=v0.15.0 cargo test --release -p search --lib bench_unindexed_v4_l0_native_vs_datafusion -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn bench_unindexed_v4_l0_native_vs_datafusion() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use arrow::{
+            array::{Int64Array, StringArray},
+            datatypes::{DataType, Field, Schema},
+            record_batch::RecordBatch,
+        };
+        use datafusion::{
+            datasource::listing::{
+                ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+            },
+            physical_plan::collect,
+            prelude::{SessionConfig, SessionContext},
+        };
+        use object_store::{ObjectStoreExt, memory::InMemory, path::Path};
+        use vortex_index::v4::{VixV4DocsExpr, VixV4StrPredicate, VixV4WriteOptions, VixV4Writer};
+
+        use crate::datafusion::vix_format::VixCoreFormat;
+
+        const NUM_FILES: usize = 20;
+        const ROWS_PER_FILE: usize = 40_000; // 800,000 rows total
+        const EXTRA_COLS: usize = 55;
+
+        let mut fields = vec![
+            Field::new(config::TIMESTAMP_COL_NAME, DataType::Int64, false),
+            Field::new("service", DataType::Utf8, false),
+            Field::new("level", DataType::Utf8, false),
+            Field::new("body", DataType::Utf8, false),
+            Field::new("status", DataType::Int64, false),
+        ];
+        for c in 0..EXTRA_COLS {
+            fields.push(Field::new(format!("attr_{c}"), DataType::Utf8, true));
+        }
+        let schema = Arc::new(Schema::new(fields));
+
+        let t_now = 1_720_000_000_000_000i64;
+        let store = Arc::new(InMemory::new());
+        let mut file_bytes_list: Vec<(String, bytes::Bytes, FileKey)> =
+            Vec::with_capacity(NUM_FILES);
+        let mut total_compressed = 0usize;
+
+        for f_idx in 0..NUM_FILES {
+            let f_base = t_now - (f_idx as i64) * 45_000_000; // 45s per L0 -> 15m window
+            let ts: Vec<i64> = (0..ROWS_PER_FILE)
+                .map(|r| f_base - (r as i64) * 1_000)
+                .collect();
+            let svc: Vec<&str> = (0..ROWS_PER_FILE)
+                .map(|r| {
+                    if (f_idx == 1 || f_idx == 12) && r % 400 == 0 {
+                        "payments"
+                    } else if r % 16 == 0 {
+                        "billing"
+                    } else if r % 8 == 0 {
+                        "auth"
+                    } else {
+                        "gateway"
+                    }
+                })
+                .collect();
+            let lvl: Vec<&str> = (0..ROWS_PER_FILE)
+                .map(|r| {
+                    if r % 64 == 0 {
+                        "ERROR"
+                    } else if r % 256 == 0 {
+                        "FATAL"
+                    } else {
+                        "INFO"
+                    }
+                })
+                .collect();
+            let body: Vec<String> = (0..ROWS_PER_FILE)
+                .map(|r| {
+                    if (f_idx == 1 || f_idx == 12) && r % 400 == 0 {
+                        format!("fatal transaction deadlock detected on shard-{} req={r}", f_idx)
+                    } else if r % 256 == 0 {
+                        format!("upstream connection Timeout after 3000ms req={r} pad={}", "a".repeat(60))
+                    } else if r % 512 == 0 {
+                        format!("auth backend connection Refused req={r} pad={}", "b".repeat(60))
+                    } else {
+                        format!("handled http request ok latency=12ms req={r} pad={}", "c".repeat(60))
+                    }
+                })
+                .collect();
+            let status: Vec<i64> = (0..ROWS_PER_FILE)
+                .map(|r| {
+                    if r % 512 == 0 {
+                        503
+                    } else if r % 64 == 0 {
+                        500
+                    } else {
+                        200
+                    }
+                })
+                .collect();
+            let src: Vec<String> = (0..ROWS_PER_FILE)
+                .map(|r| {
+                    format!(
+                        "{{\"ts\":{},\"service\":\"{}\",\"level\":\"{}\",\"status\":{},\"req\":{},\"payload\":\"{}\"}}",
+                        ts[r],
+                        svc[r],
+                        lvl[r],
+                        status[r],
+                        r,
+                        "p".repeat(380)
+                    )
+                })
+                .collect();
+
+            let mut cols: Vec<arrow::array::ArrayRef> = Vec::with_capacity(5 + EXTRA_COLS);
+            cols.push(Arc::new(Int64Array::from(ts.clone())));
+            cols.push(Arc::new(StringArray::from(svc)));
+            cols.push(Arc::new(StringArray::from(lvl)));
+            cols.push(Arc::new(StringArray::from(body)));
+            cols.push(Arc::new(Int64Array::from(status)));
+            for c in 0..EXTRA_COLS {
+                cols.push(Arc::new(StringArray::from(vec![
+                    Some(format!("v-{f_idx}-{c}"));
+                    ROWS_PER_FILE
+                ])));
+            }
+            let batch = RecordBatch::try_new(Arc::clone(&schema), cols).unwrap();
+            let mut w = VixV4Writer::new(&schema, VixV4WriteOptions::default(), false).unwrap();
+            w.push_batch(batch, src, None).unwrap();
+            let fin = w.finish().unwrap();
+            let bytes = bytes::Bytes::from(fin.output.to_bytes().unwrap());
+            total_compressed += bytes.len();
+            let path = format!("bench_l0/f{f_idx:02}.vix");
+            store.put(&Path::from(path.as_str()), bytes.clone().into()).await.unwrap();
+            let fk = FileKey::new(
+                0,
+                String::new(),
+                path.clone(),
+                config::meta::stream::FileMeta {
+                    min_ts: *ts.last().unwrap(),
+                    max_ts: *ts.first().unwrap(),
+                    records: ROWS_PER_FILE as i64,
+                    original_size: (bytes.len() * 6) as i64,
+                    compressed_size: bytes.len() as i64,
+                    index_size: 0,
+                    ..Default::default()
+                },
+                false,
+            );
+            file_bytes_list.push((path, bytes, fk));
+        }
+
+        // Set up DataFusion ListingTable over the 20 unindexed v4 L0 `.vix` files
+        let mut df_fields: Vec<Field> = schema.fields().iter().map(|f| (**f).clone()).collect();
+        df_fields.push(Field::new(vortex_index::SOURCE_COL_NAME, DataType::Utf8, true));
+        let df_schema = Arc::new(Schema::new(df_fields));
+        let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
+        let dyn_store: Arc<dyn object_store::ObjectStore> = store.clone();
+        ctx.runtime_env()
+            .register_object_store(&url::Url::parse("memory://bench").unwrap(), dyn_store);
+        let table_url = ListingTableUrl::parse("memory://bench/bench_l0/").unwrap();
+        let listing_opts = ListingOptions::new(Arc::new(VixCoreFormat::default()))
+            .with_file_extension(".vix");
+        let table = ListingTable::try_new(
+            ListingTableConfig::new(table_url)
+                .with_listing_options(listing_opts)
+                .with_schema(Arc::clone(&df_schema)),
+        )
+        .unwrap();
+        ctx.register_table("logs", Arc::new(table)).unwrap();
+
+        struct ByteCounterSource {
+            data: bytes::Bytes,
+            bytes_read: Arc<AtomicU64>,
+        }
+        impl vortex_index::VixRangeSource for ByteCounterSource {
+            fn len(&self) -> u64 {
+                self.data.len() as u64
+            }
+            fn fetch(
+                &self,
+                range: std::ops::Range<u64>,
+            ) -> futures::future::BoxFuture<'static, anyhow::Result<bytes::Bytes>> {
+                let s = range.start as usize;
+                let e = range.end as usize;
+                self.bytes_read
+                    .fetch_add((e - s) as u64, Ordering::Relaxed);
+                let slice = self.data.slice(s..e);
+                Box::pin(async move { Ok(slice) })
+            }
+        }
+
+        // Pre-open VixDocsV4 handles (realistic cached MetaV4 handles across queries)
+        let counter = Arc::new(AtomicU64::new(0));
+        let readers: Vec<vortex_index::v4::VixDocsV4> = file_bytes_list
+            .iter()
+            .map(|(_, b, _)| {
+                vortex_index::v4::VixDocsV4::open_ranged(Arc::new(ByteCounterSource {
+                    data: b.clone(),
+                    bytes_read: Arc::clone(&counter),
+                }))
+                .unwrap()
+            })
+            .collect();
+
+        println!(
+            "\n[BENCH unindexed v4 L0: {} files, {} rows, 60 cols + 500B _source, total compressed={:.1} MiB]",
+            NUM_FILES,
+            NUM_FILES * ROWS_PER_FILE,
+            total_compressed as f64 / (1024.0 * 1024.0)
+        );
+
+        // Q1: Selective Multi-Condition Top-100 Explore
+        // Old: DataFusion full scan over all 20 unindexed L0 files
+        let t0 = std::time::Instant::now();
+        let df_plan = ctx
+            .sql("SELECT _timestamp, service, level, body, _source FROM logs WHERE service = 'billing' AND level = 'ERROR' AND body LIKE '%Timeout%' ORDER BY _timestamp DESC LIMIT 100")
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let df_batches = collect(df_plan, ctx.task_ctx()).await.unwrap();
+        let q1_old_ms = t0.elapsed().as_millis();
+        let q1_old_rows: usize = df_batches.iter().map(|b| b.num_rows()).sum();
+
+        // New: Native VixV4DocsExpr Top-N across files newest-first with global pruner early stop!
+        let q1_expr = VixV4DocsExpr::And(vec![
+            VixV4DocsExpr::StrEq { column: "service".into(), value: "billing".into() },
+            VixV4DocsExpr::StrEq { column: "level".into(), value: "ERROR".into() },
+            VixV4DocsExpr::StrPred(VixV4StrPredicate::substring("body", "Timeout", false)),
+        ]);
+        let b_start = counter.load(Ordering::Relaxed);
+        let t1 = std::time::Instant::now();
+        let mut q1_candidates: Vec<(i64, usize, u32)> = Vec::new();
+        let mut files_touched = 0usize;
+        for (fi, rdr) in readers.iter().enumerate() {
+            // Global SimpleSelect pruner: stop once we have 100 rows newer than file[fi].max_ts!
+            if q1_candidates.len() >= 100 && q1_candidates[99].0 >= file_bytes_list[fi].2.meta.max_ts {
+                break;
+            }
+            files_touched += 1;
+            if let Some(hits) = rdr.eval_docs_expr_top_n(&q1_expr, None, 100, false).unwrap() {
+                for (ts, doc_id) in hits {
+                    q1_candidates.push((ts, fi, doc_id));
+                }
+                q1_candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                q1_candidates.truncate(100);
+            }
+        }
+        let q1_new_ms = t1.elapsed().as_millis();
+        let q1_new_bytes = counter.load(Ordering::Relaxed) - b_start;
+        assert_eq!(q1_candidates.len(), q1_old_rows);
+        println!(
+            "Q1 Top-100 (service='billing' AND level='ERROR' AND str_match 'Timeout'):\n  OLD DataFusion fallback: {} ms (rows={}, scanned all 20 files)\n  NEW VixV4DocsExpr TopN:  {} ms (rows={}, touched {}/20 files, read {:.2} MiB = {:.1}% of corpus)",
+            q1_old_ms,
+            q1_old_rows,
+            q1_new_ms,
+            q1_candidates.len(),
+            files_touched,
+            q1_new_bytes as f64 / (1024.0 * 1024.0),
+            q1_new_bytes as f64 * 100.0 / total_compressed as f64
+        );
+
+        // Q2: Multi-Condition Count
+        let t0 = std::time::Instant::now();
+        let df_plan = ctx
+            .sql("SELECT COUNT(*) FROM logs WHERE service = 'billing' AND level IN ('ERROR', 'FATAL') AND body LIKE '%Timeout%'")
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let df_batches = collect(df_plan, ctx.task_ctx()).await.unwrap();
+        let q2_old_ms = t0.elapsed().as_millis();
+        let q2_old_cnt = df_batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0) as u64;
+
+        let q2_expr = VixV4DocsExpr::And(vec![
+            VixV4DocsExpr::StrEq { column: "service".into(), value: "billing".into() },
+            VixV4DocsExpr::StrIn {
+                column: "level".into(),
+                values: vec!["ERROR".into(), "FATAL".into()],
+                negated: false,
+            },
+            VixV4DocsExpr::StrPred(VixV4StrPredicate::substring("body", "Timeout", false)),
+        ]);
+        let b_start = counter.load(Ordering::Relaxed);
+        let t1 = std::time::Instant::now();
+        let mut q2_new_cnt = 0u64;
+        for rdr in &readers {
+            q2_new_cnt += rdr.eval_docs_expr_count(&q2_expr, None).unwrap().unwrap();
+        }
+        let q2_new_ms = t1.elapsed().as_millis();
+        let q2_new_bytes = counter.load(Ordering::Relaxed) - b_start;
+        assert_eq!(q2_new_cnt, q2_old_cnt);
+        println!(
+            "Q2 COUNT(*) (service='billing' AND level IN ('ERROR','FATAL') AND str_match 'Timeout'):\n  OLD DataFusion fallback: {} ms (count={})\n  NEW VixV4DocsExpr Count: {} ms (count={}, read {:.2} MiB = {:.1}% of corpus)",
+            q2_old_ms,
+            q2_old_cnt,
+            q2_new_ms,
+            q2_new_cnt,
+            q2_new_bytes as f64 / (1024.0 * 1024.0),
+            q2_new_bytes as f64 * 100.0 / total_compressed as f64
+        );
+
+        // Q3: Rare Needle File Pruning + RowIdsSelection (needle in only 2 of 20 files!)
+        let t0 = std::time::Instant::now();
+        let df_plan = ctx
+            .sql("SELECT COUNT(*) FROM logs WHERE service = 'payments' AND body LIKE '%deadlock%'")
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let df_batches = collect(df_plan, ctx.task_ctx()).await.unwrap();
+        let q3_old_ms = t0.elapsed().as_millis();
+        let q3_old_cnt = df_batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0) as u64;
+
+        let q3_expr = VixV4DocsExpr::And(vec![
+            VixV4DocsExpr::StrEq { column: "service".into(), value: "payments".into() },
+            VixV4DocsExpr::StrPred(VixV4StrPredicate::substring("body", "deadlock", false)),
+        ]);
+        let b_start = counter.load(Ordering::Relaxed);
+        let t1 = std::time::Instant::now();
+        let mut q3_surviving_files = 0usize;
+        let mut q3_total_ids = 0usize;
+        for rdr in &readers {
+            let ids = rdr.eval_docs_expr_row_ids(&q3_expr, None).unwrap().unwrap();
+            if !ids.is_empty() {
+                q3_surviving_files += 1;
+                q3_total_ids += ids.len();
+            }
+        }
+        let q3_new_ms = t1.elapsed().as_millis();
+        let q3_new_bytes = counter.load(Ordering::Relaxed) - b_start;
+        assert_eq!(q3_total_ids as u64, q3_old_cnt);
+        assert_eq!(q3_surviving_files, 2);
+        println!(
+            "Q3 Rare Needle Pruning (service='payments' AND str_match 'deadlock', in 2/20 files):\n  OLD DataFusion fallback:  {} ms (rows={})\n  NEW VixV4DocsExpr RowIds: {} ms (rows={}, pruned 18/20 files, read {:.2} MiB = {:.2}% of corpus)",
+            q3_old_ms,
+            q3_old_cnt,
+            q3_new_ms,
+            q3_total_ids,
+            q3_new_bytes as f64 / (1024.0 * 1024.0),
+            q3_new_bytes as f64 * 100.0 / total_compressed as f64
         );
     }
 }

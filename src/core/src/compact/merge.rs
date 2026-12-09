@@ -125,13 +125,15 @@ async fn send_merge_batch(
 /// for lease loss and shutdown.
 async fn acquire_vix_rebuild_memory(
     cancel: &MergeCancellation,
+    input_original_bytes: usize,
     context: &str,
 ) -> Result<crate::service::vix::core_writer::VixRebuildPermit, anyhow::Error> {
     cancel.check(context)?;
     let cancellation = cancel.vix_token();
     let mut task = tokio::task::spawn_blocking(move || {
-        crate::service::vix::core_writer::acquire_vix_rebuild_permit_with_cancellation(
+        crate::service::vix::core_writer::acquire_vix_rebuild_permit_for_size_with_cancellation(
             &cancellation,
+            input_original_bytes,
         )
     });
     let result = tokio::select! {
@@ -932,6 +934,7 @@ pub async fn merge_by_stream(
                             prefix: prefix.clone(),
                             files: vec![candidate],
                             format_upgrade: false,
+                            settled: true,
                             cancel: job_cancel.clone(),
                         });
                     }
@@ -952,6 +955,7 @@ pub async fn merge_by_stream(
                             prefix: prefix.clone(),
                             files: vec![candidate],
                             format_upgrade: true,
+                            settled: true,
                             cancel: job_cancel.clone(),
                         });
                     }
@@ -1543,6 +1547,7 @@ fn plan_partition(
             prefix: prefix.to_string(),
             files: std::mem::take(&mut flat_files),
             format_upgrade: false,
+            settled: age.settled,
             cancel: MergeCancellation::default(),
         });
     }
@@ -1608,6 +1613,71 @@ fn plan_partition(
 /// bounded by log₈ of their count and their bytes are negligible.
 const MIN_PARTIAL_FAN_IN: usize = 8;
 
+/// Upper original-byte bound for widening tiny index-off `.vix` batches past
+/// `max_file_count` so widened batches stay fast and in the small-rebuild lane.
+const TINY_BATCH_MAX_ORIGINAL_BYTES: i64 = 256 * 1024 * 1024;
+
+/// Compute the effective file-count cap for the current batch + next candidate.
+/// Shared by `group_files_into_batches` and `merge_files` so every planned
+/// batch remains 100% consumable in a single pass (M29 invariant).
+#[inline]
+fn effective_batch_file_cap(
+    cfg: &config::config::Config,
+    base_cap: usize,
+    batch_files: &[FileKey],
+    batch_original_bytes: i64,
+    candidate: &FileKey,
+) -> usize {
+    let tiny_cap = cfg.compact.tiny_max_file_count as usize;
+    let tiny_max_bytes = (cfg.compact.tiny_file_max_mb as i64).saturating_mul(1024 * 1024);
+    if base_cap == 0 || tiny_max_bytes <= 0 || tiny_cap <= base_cap {
+        return base_cap;
+    }
+    let next_original = batch_original_bytes.saturating_add(candidate.meta.original_size);
+    if next_original > TINY_BATCH_MAX_ORIGINAL_BYTES {
+        return base_cap;
+    }
+    let is_tiny_index_off_vix = |f: &FileKey| {
+        f.key.ends_with(config::FILE_EXT_VIX)
+            && f.meta.index_size == 0
+            && f.meta.original_size <= tiny_max_bytes
+    };
+    if is_tiny_index_off_vix(candidate) && batch_files.iter().all(is_tiny_index_off_vix) {
+        let cap = if cfg.compact.max_group_files > 0 {
+            tiny_cap.min(cfg.compact.max_group_files)
+        } else {
+            tiny_cap
+        };
+        cap.max(base_cap)
+    } else {
+        base_cap
+    }
+}
+
+/// M31b shape-D decision: keep an unsettled non-final merge of index-off `.vix`
+/// files index-off so intermediate hops do cheap docs-only compaction and build
+/// the inverted index once when the file crosses half-target or settles.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn should_defer_index_on_core_merge(
+    settled: bool,
+    force_rebuild: bool,
+    input_count: usize,
+    all_inputs_index_off: bool,
+    original_size: i64,
+    compressed_size: i64,
+    limits: MergeSizeLimits,
+    defer_max_bytes: i64,
+) -> bool {
+    defer_max_bytes > 0
+        && !settled
+        && !force_rebuild
+        && input_count >= 2
+        && all_inputs_index_off
+        && original_size <= defer_max_bytes
+        && !limits.is_final(original_size, compressed_size)
+}
+
 /// Cut `files` (already sorted by the job strategy) into merge batches
 /// bounded by the active byte budgets and
 /// `compact.max_group_files`, appending them to `batch_groups`. A full group
@@ -1645,10 +1715,12 @@ fn group_files_into_batches(
     let mut new_file_size: i64 = 0;
     let mut new_compressed_size: i64 = 0;
     for file in files.iter() {
+        let effective_max_len =
+            effective_batch_file_cap(&cfg, max_group_len, &new_file_list, new_file_size, file);
         if limits.exceeds_plan(
             new_file_size.saturating_add(file.meta.original_size),
             new_compressed_size.saturating_add(file.meta.compressed_size),
-        ) || (max_group_len > 0 && new_file_list.len() >= max_group_len)
+        ) || (effective_max_len > 0 && new_file_list.len() >= effective_max_len)
         {
             if new_file_list.len() <= 1 {
                 if *job_strategy == MergeStrategy::FileSize {
@@ -1686,6 +1758,7 @@ fn group_files_into_batches(
                 prefix: prefix.to_string(),
                 files: new_file_list.clone(),
                 format_upgrade: false,
+                settled,
                 cancel: MergeCancellation::default(),
             });
             new_file_size = 0;
@@ -1705,6 +1778,7 @@ fn group_files_into_batches(
                 prefix: prefix.to_string(),
                 files: std::mem::take(&mut new_file_list),
                 format_upgrade: false,
+                settled,
                 cancel: MergeCancellation::default(),
             });
             new_file_size = 0;
@@ -1726,6 +1800,7 @@ fn group_files_into_batches(
             prefix: prefix.to_string(),
             files: new_file_list.clone(),
             format_upgrade: false,
+            settled,
             cancel: MergeCancellation::default(),
         });
     }
@@ -1858,6 +1933,7 @@ pub async fn merge_files(
     prefix: &str,
     files_with_size: &[FileKey],
     format_upgrade: bool,
+    settled: bool,
     cancel: &MergeCancellation,
     diagnostics: Option<crate::service::vix::core_writer::MergeStartContext>,
 ) -> Result<(Vec<FileKey>, Vec<FileKey>), anyhow::Error> {
@@ -1910,7 +1986,10 @@ pub async fn merge_files(
     let mut new_file_list = Vec::new();
     let cfg = get_config();
     let limits = cfg.compact.merge_size_limits();
+    let base_width_cap = usize::try_from(cfg.compact.max_file_count).unwrap_or(0);
     for file in files_with_size.iter() {
+        let effective_width_cap =
+            effective_batch_file_cap(&cfg, base_width_cap, &new_file_list, new_file_size, file);
         if (limits.exceeds_execution(
             new_file_size.saturating_add(file.meta.original_size),
             new_compressed_file_size.saturating_add(file.meta.compressed_size),
@@ -1918,8 +1997,7 @@ pub async fn merge_files(
             // #51: bound the merge WIDTH too — bytes alone let sliver-debt
             // hours stack 1,600+ files into one k-way merge (memory tracks
             // width; heap CPU superlinear). The remainder merges next pass.
-            || (cfg.compact.max_file_count > 0
-                && new_file_list.len() >= cfg.compact.max_file_count as usize))
+            || (effective_width_cap > 0 && new_file_list.len() >= effective_width_cap))
             && !is_match_downsampling_rule
             && !is_single_core_op
         {
@@ -1981,6 +2059,7 @@ pub async fn merge_files(
             new_file_meta,
             settings,
             is_single_core_heal,
+            settled,
             cancel,
             start,
         )
@@ -2382,6 +2461,7 @@ async fn merge_core_group(
     mut new_file_meta: FileMeta,
     settings: MergeStreamSettings,
     force_rebuild: bool,
+    settled: bool,
     cancel: &MergeCancellation,
     start: std::time::Instant,
 ) -> Result<(Vec<FileKey>, Vec<FileKey>), anyhow::Error> {
@@ -2414,16 +2494,29 @@ async fn merge_core_group(
     }
 
     let all_inputs_indexed = new_file_list.iter().all(|file| file.meta.index_size > 0);
+    let all_inputs_index_off = new_file_list.iter().all(|file| file.meta.index_size == 0);
     let input_compressed_size = new_file_list.iter().fold(0_i64, |total, file| {
         total.saturating_add(file.meta.compressed_size)
     });
+    let limits = cfg.compact.merge_size_limits();
     let exceeds_global_rebuild_limit = indexed_group_exceeds_global_rebuild_limit(
         stream_type,
         all_inputs_indexed,
         new_file_meta.original_size,
         input_compressed_size,
-        cfg.compact.merge_size_limits(),
+        limits,
     );
+    let defer_index = should_defer_index_on_core_merge(
+        settled,
+        force_rebuild,
+        new_file_list.len(),
+        all_inputs_index_off,
+        new_file_meta.original_size,
+        input_compressed_size,
+        limits,
+        (cfg.compact.defer_index_max_mb as i64).saturating_mul(1024 * 1024),
+    );
+    let input_original_bytes = new_file_meta.original_size.max(0) as usize;
 
     // A single-file healing batch rewrites only an immutable, uniquely
     // generation-addressed `.vxi` sidecar. The data object remains untouched
@@ -2509,7 +2602,12 @@ async fn merge_core_group(
     let first_attempt: Result<CoreMergeAttempt, anyhow::Error> = if force_rebuild {
         // Known rebuilds acquire memory before their blocking controller
         // starts.
-        let permit = acquire_vix_rebuild_memory(cancel, "forced rebuild memory admission").await?;
+        let permit = acquire_vix_rebuild_memory(
+            cancel,
+            input_original_bytes,
+            "forced rebuild memory admission",
+        )
+        .await?;
         cancel.check("core merge controller phase")?;
         run_merge_phase(cancel, move || {
             crate::service::vix::core_writer::merge_core_files_rebuild_admitted_with_cancellation(
@@ -2527,6 +2625,8 @@ async fn merge_core_group(
     } else {
         let mode = if require_indexed_merge {
             CoreMergeMode::IndexedOnly
+        } else if defer_index {
+            CoreMergeMode::IndexOff
         } else {
             CoreMergeMode::Automatic
         };
@@ -2586,7 +2686,18 @@ async fn merge_core_group(
             // Automatic merges that discover a rebuild acquire memory before
             // starting the fallback controller.
             let rebuild_permit = if prepared.requires_memory_admission() {
-                Some(acquire_vix_rebuild_memory(cancel, "fallback rebuild memory admission").await?)
+                // Index-off merges write docs only (no postings RAM), so admit
+                // them through the RSS-gated small lane instead of queuing
+                // behind multi-GB inverted-index rebuilds.
+                let admission_bytes = if defer_index { 0 } else { input_original_bytes };
+                Some(
+                    acquire_vix_rebuild_memory(
+                        cancel,
+                        admission_bytes,
+                        "fallback rebuild memory admission",
+                    )
+                    .await?,
+                )
             } else {
                 None
             };
@@ -2863,7 +2974,12 @@ async fn sidecar_only_heal(
         });
     let input = (file.key.clone(), source, index_source);
     let rebuild_permit =
-        acquire_vix_rebuild_memory(cancel, "sidecar rebuild memory admission").await?;
+        acquire_vix_rebuild_memory(
+            cancel,
+            file.meta.original_size.max(0) as usize,
+            "sidecar rebuild memory admission",
+        )
+        .await?;
     let vix_cancellation = cancel.vix_token();
     let mut heal_task = tokio::task::spawn_blocking(move || {
         rebuild_core_file_sidecar_admitted_with_cancellation(
@@ -3697,6 +3813,7 @@ mod tests {
                 })
                 .collect(),
             format_upgrade: false,
+            settled: false,
             cancel: MergeCancellation::default(),
         }
     }
@@ -4124,6 +4241,7 @@ mod tests {
             prefix: "files/org/logs/stream/2026/01/01/00/".to_string(),
             files: Vec::new(),
             format_upgrade: false,
+            settled: false,
             cancel,
         };
         let (result_tx, _result_rx) = mpsc::channel::<MergeBatchOutcome>(1);
@@ -4366,10 +4484,12 @@ mod tests {
         let cfg = get_config();
         let width = cfg.compact.max_file_count as usize; // default 128
         assert!(width > 0, "default max_file_count must be a real width cap");
-        // 2 * width + 44 tiny files: bytes never bind (default 2GB budget)
+        // 2 * width + 44 non-tiny (5 MiB) files: bytes never bind (default 2GB budget)
+        // and standard max_file_count width cap applies.
         let n = 2 * width + 44;
+        let file_size = ((cfg.compact.tiny_file_max_mb as i64) + 1) * 1024 * 1024;
         let files: Vec<FileKey> = (0..n)
-            .map(|i| create_file_key(&format!("f{i:04}.vix"), 1000 + i as i64, 2000, 1024))
+            .map(|i| create_file_key(&format!("f{i:04}.vix"), 1000 + i as i64, 2000, file_size))
             .collect();
 
         // settled hour: everything seals, cut at the width
@@ -5974,5 +6094,110 @@ mod compressed_target_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_m31b_should_defer_index_policy_matrix() {
+        let limits = MergeSizeLimits::new(8 * 1024 * 1024 * 1024, 0); // 8 GiB target, 4 GiB half
+        let defer_cap = 512 * 1024 * 1024; // 512 MiB ceiling
+        let small_hop = 256 * 1024 * 1024;
+        let mid_file = 1024 * 1024 * 1024; // 1 GiB: below 4 GiB half-target, above 512 MiB cap
+        let sub_half = 512 * 1024 * 1024;
+        let above_half = 5 * 1024 * 1024 * 1024;
+
+        // Unsettled multi-file all-index-off at or below 512 MiB -> defer index.
+        assert!(should_defer_index_on_core_merge(
+            false, false, 8, true, small_hop, small_hop / 5, limits, defer_cap
+        ));
+        assert!(should_defer_index_on_core_merge(
+            false, false, 8, true, sub_half, sub_half / 5, limits, defer_cap
+        ));
+        // Above 512 MiB cap (even if below 4 GiB half-target) -> index now so recent queries stay fast.
+        assert!(!should_defer_index_on_core_merge(
+            false, false, 8, true, mid_file, mid_file / 5, limits, defer_cap
+        ));
+        // Disabled via config -> never defer.
+        assert!(!should_defer_index_on_core_merge(
+            false, false, 8, true, small_hop, small_hop / 5, limits, 0
+        ));
+        // Settled hour -> must build final index.
+        assert!(!should_defer_index_on_core_merge(
+            true, false, 8, true, small_hop, small_hop / 5, limits, defer_cap
+        ));
+        // Single-file heal -> must build index.
+        assert!(!should_defer_index_on_core_merge(
+            false, true, 1, true, small_hop, small_hop / 5, limits, defer_cap
+        ));
+        // Indexed inputs -> never strip existing index.
+        assert!(!should_defer_index_on_core_merge(
+            false, false, 8, false, small_hop, small_hop / 5, limits, defer_cap
+        ));
+        // Crossing half-target (final output) -> build index once right now.
+        assert!(!should_defer_index_on_core_merge(
+            false, false, 8, true, above_half, above_half / 5, limits, defer_cap
+        ));
+    }
+
+    #[test]
+    fn test_m31c_tiny_index_off_files_widen_merge_width() {
+        let cfg = get_config();
+        let base_width = cfg.compact.max_file_count as usize; // 128
+        let tiny_width = cfg.compact.tiny_max_file_count as usize; // 512
+        assert!(tiny_width > base_width);
+        let make_key = |key: &str, min_ts: i64, max_ts: i64, original_size: i64, index_size: i64| {
+            FileKey::new(
+                0,
+                "test_account".to_string(),
+                key.to_string(),
+                FileMeta {
+                    min_ts,
+                    max_ts,
+                    records: 100,
+                    original_size,
+                    compressed_size: original_size / 2,
+                    index_size,
+                    ..Default::default()
+                },
+                false,
+            )
+        };
+
+        // 300 tiny (100 KiB) index-off .vix files collapse into ONE batch instead of 3.
+        let tiny_files: Vec<FileKey> = (0..300)
+            .map(|i| make_key(&format!("t{i:04}.vix"), 1000 + i as i64, 2000, 100 * 1024, 0))
+            .collect();
+        let mut batches = Vec::new();
+        group_files_into_batches(
+            &mut batches,
+            &tiny_files,
+            "org",
+            StreamType::Logs,
+            "small_stream",
+            "files/org/logs/small_stream/2026/08/24/00",
+            MergeSizeLimits::new(cfg.compact.max_file_size as i64, 0),
+            true,
+            &MergeStrategy::FileTime,
+        );
+        assert_eq!(batches.len(), 1, "300 tiny index-off files must merge in 1 hop");
+        assert_eq!(batches[0].files.len(), 300);
+
+        // Indexed tiny files MUST stay capped at standard max_file_count (128).
+        let indexed_tiny: Vec<FileKey> = (0..300)
+            .map(|i| make_key(&format!("ix{i:04}.vix"), 1000 + i as i64, 2000, 100 * 1024, 4096))
+            .collect();
+        let mut indexed_batches = Vec::new();
+        group_files_into_batches(
+            &mut indexed_batches,
+            &indexed_tiny,
+            "org",
+            StreamType::Logs,
+            "indexed_stream",
+            "files/org/logs/indexed_stream/2026/08/24/00",
+            MergeSizeLimits::new(cfg.compact.max_file_size as i64, 0),
+            true,
+            &MergeStrategy::FileTime,
+        );
+        assert_eq!(indexed_batches.len(), 3);
+        assert_eq!(indexed_batches[0].files.len(), base_width);
     }
 }

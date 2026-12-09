@@ -98,6 +98,12 @@ fn effective_data_format_version() -> usize {
     get_config().common.vix_data_format_version
 }
 
+/// Whether newly built core `.vix` files use Format Version 4.
+#[inline]
+pub fn is_v4_data_format_enabled() -> bool {
+    effective_data_format_version() == 4
+}
+
 #[inline]
 fn effective_index_format_version() -> usize {
     #[cfg(test)]
@@ -600,23 +606,47 @@ fn core_writer_options_from_config(
 /// kills=0. Waiters re-check on a 500ms tick since RSS moves without gate
 /// events. Headroom 0 = the exact M12 count-only behavior.
 struct RebuildGate {
-    in_flight: parking_lot::Mutex<usize>,
+    state: parking_lot::Mutex<RebuildGateState>,
     cv: parking_lot::Condvar,
     max: usize,
+    small_max: usize,
+    small_max_bytes: usize,
     /// Bytes charged per extra rebuild against the envelope; 0 = count-only.
     headroom_bytes: usize,
     /// 90% of the cgroup/node memory limit; admission ceiling for extras.
     envelope_bytes: usize,
 }
 
-struct RebuildPermit<'a>(&'a RebuildGate);
+#[derive(Default)]
+struct RebuildGateState {
+    in_flight: usize,
+    small_in_flight: usize,
+}
+
+struct RebuildPermit<'a> {
+    gate: &'a RebuildGate,
+    small_lane: bool,
+}
 
 impl RebuildGate {
+    #[cfg(test)]
     fn new(max: usize, headroom_bytes: usize, envelope_bytes: usize) -> Self {
+        Self::with_small_lane(max, headroom_bytes, envelope_bytes, 4, 256 * 1024 * 1024)
+    }
+
+    fn with_small_lane(
+        max: usize,
+        headroom_bytes: usize,
+        envelope_bytes: usize,
+        small_max: usize,
+        small_max_bytes: usize,
+    ) -> Self {
         Self {
-            in_flight: parking_lot::Mutex::new(0),
+            state: parking_lot::Mutex::new(RebuildGateState::default()),
             cv: parking_lot::Condvar::new(),
             max,
+            small_max: small_max.max(1),
+            small_max_bytes,
             headroom_bytes,
             envelope_bytes,
         }
@@ -634,6 +664,19 @@ impl RebuildGate {
             return true;
         }
         let projected = self.headroom_bytes.saturating_mul(running);
+        rss.saturating_add(projected) <= self.envelope_bytes
+    }
+
+    fn small_headroom_admits(&self, input_bytes: usize, small_running: usize, rss: usize) -> bool {
+        if self.headroom_bytes == 0 || rss == 0 || self.envelope_bytes == 0 {
+            return true;
+        }
+        // Conservative 4x expansion margin per small rebuild, capped by heavy headroom.
+        let per_small = input_bytes
+            .saturating_mul(4)
+            .max(64 * 1024 * 1024)
+            .min(self.headroom_bytes);
+        let projected = per_small.saturating_mul(small_running.saturating_add(1));
         rss.saturating_add(projected) <= self.envelope_bytes
     }
 
@@ -660,27 +703,72 @@ impl RebuildGate {
         &self,
         cancellation: Option<&VixMergeCancellation>,
     ) -> Result<RebuildPermit<'_>, anyhow::Error> {
+        self.acquire_for_size_with_cancellation(cancellation, usize::MAX)
+    }
+
+    fn acquire_for_size_with_cancellation(
+        &self,
+        cancellation: Option<&VixMergeCancellation>,
+        input_original_bytes: usize,
+    ) -> Result<RebuildPermit<'_>, anyhow::Error> {
+        if self.small_max_bytes > 0 && input_original_bytes <= self.small_max_bytes {
+            let started = std::time::Instant::now();
+            let mut state = self.state.lock();
+            loop {
+                if let Some(cancellation) = cancellation {
+                    cancellation.check("small rebuild admission")?;
+                }
+                if state.small_in_flight == 0
+                    || (state.small_in_flight < self.small_max
+                        && self.small_headroom_admits(
+                            input_original_bytes,
+                            state.small_in_flight,
+                            Self::sampled_rss(),
+                        ))
+                {
+                    break;
+                }
+                self.cv
+                    .wait_for(&mut state, std::time::Duration::from_millis(500));
+            }
+            state.small_in_flight += 1;
+            let busy = state.small_in_flight;
+            drop(state);
+            let waited = started.elapsed();
+            if waited > std::time::Duration::from_millis(50) {
+                log::info!(
+                    "vix merge: small rebuild ({} MiB) admitted after {waited:?} wait ({busy}/{} small slots busy)",
+                    input_original_bytes / (1024 * 1024),
+                    self.small_max
+                );
+            }
+            return Ok(RebuildPermit {
+                gate: self,
+                small_lane: true,
+            });
+        }
         let started = std::time::Instant::now();
-        let mut in_flight = self.in_flight.lock();
+        let mut state = self.state.lock();
         loop {
             if let Some(cancellation) = cancellation {
                 cancellation.check("rebuild admission")?;
             }
-            if *in_flight == 0 {
-                break; // guaranteed slot: progress regardless of memory
-            }
-            if *in_flight < self.max && self.headroom_admits(*in_flight, Self::sampled_rss()) {
+            if state.in_flight == 0
+                || (state.in_flight < self.max
+                    && self.headroom_admits(state.in_flight, Self::sampled_rss()))
+            {
                 break;
             }
-            // Timed wait: a permit drop notifies immediately, but memory
-            // headroom can also open with NO gate event (RSS falls as a
-            // build wave drains) — the tick re-evaluates admission then.
+            // Timed wait so a rising-then-falling RSS (no permit dropped, just
+            // memory freed by a query or flush) is still re-checked within 1s,
+            // and cancellation is observed promptly without adding a global
+            // registry.
             self.cv
-                .wait_for(&mut in_flight, std::time::Duration::from_millis(500));
+                .wait_for(&mut state, std::time::Duration::from_secs(1));
         }
-        *in_flight += 1;
-        let busy = *in_flight;
-        drop(in_flight);
+        state.in_flight += 1;
+        let busy = state.in_flight;
+        drop(state);
         let waited = started.elapsed();
         if waited > std::time::Duration::from_millis(50) {
             log::info!(
@@ -693,19 +781,26 @@ impl RebuildGate {
                 self.max
             );
         }
-        Ok(RebuildPermit(self))
+        Ok(RebuildPermit {
+            gate: self,
+            small_lane: false,
+        })
     }
 }
 
 impl Drop for RebuildPermit<'_> {
     fn drop(&mut self) {
-        let mut in_flight = self.0.in_flight.lock();
-        *in_flight = in_flight.saturating_sub(1);
-        drop(in_flight);
+        let mut state = self.gate.state.lock();
+        if self.small_lane {
+            state.small_in_flight = state.small_in_flight.saturating_sub(1);
+        } else {
+            state.in_flight = state.in_flight.saturating_sub(1);
+        }
+        drop(state);
         // notify_all, not one: with the memory check, the waiter woken by a
         // permit drop is not necessarily admissible while another is — every
         // waiter re-evaluates its own admission (worker counts are ≤ ~10).
-        self.0.cv.notify_all();
+        self.gate.cv.notify_all();
     }
 }
 
@@ -718,12 +813,18 @@ static REBUILD_GATE: std::sync::LazyLock<RebuildGate> = std::sync::LazyLock::new
         // file_merge_thread_num is already auto-resolved (>0) at config load
         std::cmp::max(1, cfg.limit.file_merge_thread_num / 2)
     };
-    RebuildGate::new(
+    let small_max_bytes = cfg
+        .common
+        .vix_rebuild_small_max_mb
+        .saturating_mul(1024 * 1024);
+    RebuildGate::with_small_lane(
         max.max(1),
         cfg.common
             .vix_rebuild_headroom_mb
             .saturating_mul(1024 * 1024),
         cfg.limit.mem_total / 100 * 90,
+        4,
+        small_max_bytes,
     )
 });
 /// An owned process-wide rebuild-memory admission permit. The compactor
@@ -743,6 +844,17 @@ pub fn acquire_vix_rebuild_permit_with_cancellation(
 ) -> Result<VixRebuildPermit, anyhow::Error> {
     REBUILD_GATE
         .acquire_with_cancellation(Some(cancellation))
+        .map(|permit| VixRebuildPermit { _permit: permit })
+}
+
+/// Size-aware rebuild admission: small rebuilds (`<= ZO_VIX_REBUILD_SMALL_MAX_MB`)
+/// run in their own RSS-gated fast lane instead of queuing behind multi-GB rebuilds.
+pub fn acquire_vix_rebuild_permit_for_size_with_cancellation(
+    cancellation: &VixMergeCancellation,
+    input_original_bytes: usize,
+) -> Result<VixRebuildPermit, anyhow::Error> {
+    REBUILD_GATE
+        .acquire_for_size_with_cancellation(Some(cancellation), input_original_bytes)
         .map(|permit| VixRebuildPermit { _permit: permit })
 }
 
@@ -879,12 +991,19 @@ fn build_encode_threads() -> usize {
     if configured != 0 {
         return configured;
     }
-    if !cfg.common.local_mode
-        && cluster::LOCAL_NODE.is_ingester()
-        && !cluster::LOCAL_NODE.is_querier()
-        && !cluster::LOCAL_NODE.is_compactor()
-    {
-        std::thread::available_parallelism().map_or(1, |n| n.get())
+    if !cfg.common.local_mode && !cluster::LOCAL_NODE.is_querier() {
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        if cluster::LOCAL_NODE.is_ingester() && !cluster::LOCAL_NODE.is_compactor() {
+            cpus
+        } else if cluster::LOCAL_NODE.is_compactor() {
+            // Dedicated compactors execute ~75% of L0 segment builds; using
+            // 1 thread starved each build to 40-65 s wall time and stretched
+            // the unbuilt WAL tail. Cap at 2-4 threads so builds finish 3-4x
+            // faster without starving concurrent compaction merge workers.
+            (cpus / 3).clamp(2, 4).min(cpus)
+        } else {
+            1
+        }
     } else {
         1
     }
@@ -1210,13 +1329,10 @@ fn spawn_core_file_builder(
                         max_ts = max_ts.max(t);
                     }
                     row_count += projected.num_rows() as u64;
-                    let src_vec: Vec<String> = (0..source.len())
-                        .map(|i| source.value(i).to_string())
-                        .collect();
-                    v4_writer.push_batch(projected.clone(), src_vec, None)?;
                     if let Some(iw) = idx_writer.as_mut() {
                         iw.push_batch_with_source_index_only(&projected, &source, None)?;
                     }
+                    v4_writer.push_batch_with_source_array(projected, &source, None)?;
                     docs_batches += 1;
                 }
             }
@@ -1376,6 +1492,45 @@ pub async fn write_core_file_from_sorted_batch(
         BatchCaps::default(),
     )
     .await
+}
+
+/// Streaming L0 build fast path: consumes already-sorted `_timestamp DESC`
+/// slices produced on the fly (e.g. from narrow schema groups via an index-sort
+/// without ever materializing a gigabyte-wide union-padded batch in RAM).
+#[allow(clippy::too_many_arguments)]
+pub async fn write_core_file_from_sorted_stream(
+    stream_type: StreamType,
+    plan_schema: SchemaRef,
+    rx: tokio::sync::mpsc::Receiver<RecordBatch>,
+    fts_fields: &[String],
+    bloom_fields: &[String],
+    store_original: bool,
+    input_original_bytes: usize,
+    expected_rows: u64,
+) -> Result<CoreFileResult, anyhow::Error> {
+    let caps = BatchCaps::default();
+    let mut opts = single_file_build_opts(
+        stream_type,
+        fts_fields,
+        bloom_fields,
+        &caps,
+        input_original_bytes,
+    );
+    let store_original =
+        store_original || plan_schema.field_with_name(ORIGINAL_DATA_COL_NAME).is_ok();
+    if get_config().common.vix_l0_aligned_chunks {
+        opts.docs_passthrough = true;
+        opts.docs_aligned_chunks = true;
+    }
+    let builder = spawn_core_file_builder(
+        rx,
+        plan_schema,
+        opts,
+        store_original,
+        caps,
+        Some(expected_rows),
+    );
+    builder.await?
 }
 
 /// [`write_core_file_from_sorted_batch`] with explicit batch caps (tests
@@ -1982,6 +2137,9 @@ pub enum CoreMergeMode {
     /// Refuse every rebuild fallback. Used by batches above the safe rebuild
     /// size ceiling.
     IndexedOnly,
+    /// M31b shape-D non-final hop: merge docs only without building an interim
+    /// inverted index sidecar (index will be built once on the final/settled hop).
+    IndexOff,
 }
 
 /// The first CPU phase either finishes the merge or returns owned state for a
@@ -2165,6 +2323,13 @@ pub fn preflight_core_merge(
     let (caps, require_indexed_merge) = match mode {
         CoreMergeMode::Automatic => (BatchCaps::default(), false),
         CoreMergeMode::IndexedOnly => (BatchCaps::default(), true),
+        CoreMergeMode::IndexOff => (
+            BatchCaps {
+                index_enabled_override: Some(false),
+                ..BatchCaps::default()
+            },
+            false,
+        ),
     };
     let preflight = preflight_core_merge_inner(
         stream_type,
@@ -5736,18 +5901,6 @@ fn merge_core_files_v4(
         max_ts = 0;
     }
 
-    let extract_source_strings = |arr: &ArrayRef| -> Result<Vec<String>, anyhow::Error> {
-        if let Some(a) = arr.as_any().downcast_ref::<StringArray>() {
-            Ok((0..a.len()).map(|i| a.value(i).to_string()).collect())
-        } else if let Some(a) = arr.as_any().downcast_ref::<StringViewArray>() {
-            Ok((0..a.len()).map(|i| a.value(i).to_string()).collect())
-        } else if let Some(a) = arr.as_any().downcast_ref::<LargeStringArray>() {
-            Ok((0..a.len()).map(|i| a.value(i).to_string()).collect())
-        } else {
-            anyhow::bail!("v4 merge: unexpected _source array type {:?}", arr.data_type())
-        }
-    };
-
     if let Some(cancel) = &plan.cancellation {
         cancel.log_start(
             if plan.opts.index_enabled {
@@ -5849,8 +6002,7 @@ fn merge_core_files_v4(
                         return Ok(());
                     }
                     let src_idx = batch.schema().index_of(SOURCE_COL_NAME)?;
-                    let src_strs = extract_source_strings(batch.column(src_idx))?;
-                    let src_arr = StringArray::from(src_strs);
+                    let src_arr = as_string_array(batch.column(src_idx))?;
                     let widened = widen_batch_to_schema(&batch, &plan.writer_schema)?;
                     iw.push_batch_with_source_index_only(&widened, &src_arr, None)?;
                     docs_batches += 1;
@@ -5902,10 +6054,7 @@ fn merge_core_files_v4(
                     }
                 }
                 let batch = RecordBatch::try_new(Arc::clone(&plan.writer_schema), arrays)?;
-                let src_strs: Vec<String> = (0..source.len())
-                    .map(|i| source.value(i).to_string())
-                    .collect();
-                v4_writer.push_batch(batch, src_strs, None)?;
+                v4_writer.push_batch_with_source_array(batch, source, None)?;
                 docs_batches += 1;
                 Ok(())
             };
@@ -5932,13 +6081,12 @@ fn merge_core_files_v4(
                     return Ok(());
                 }
                 let src_idx = batch.schema().index_of(SOURCE_COL_NAME)?;
-                let src_strs = extract_source_strings(batch.column(src_idx))?;
+                let src_arr = as_string_array(batch.column(src_idx))?;
                 let widened = widen_batch_to_schema(&batch, &plan.writer_schema)?;
                 if let Some(iw) = rebuilt.as_mut() {
-                    let src_arr = StringArray::from(src_strs.clone());
                     iw.push_batch_with_source_index_only(&widened, &src_arr, None)?;
                 }
-                v4_writer.push_batch(widened, src_strs, None)?;
+                v4_writer.push_batch_with_source_array(widened, &src_arr, None)?;
                 docs_batches += 1;
                 Ok(())
             })?;
@@ -6159,7 +6307,19 @@ fn rebuild_over_sources_admitted(
                 }
                 opened_docs.push(d);
             }
-            if all_v4 && v4_inputs_dtype_compatible(&opened_docs) && expected_rows > 0 {
+            const V4_PASSTHROUGH_MIN_AVG_ROWS: u64 = 4_096;
+            const V4_PASSTHROUGH_MAX_TOTAL_STRIPES: usize = 128;
+            let avg_rows = (expected_rows as u64) / (inputs.len().max(1) as u64);
+            let total_stripes: usize = opened_docs
+                .iter()
+                .filter_map(|d| d.as_v4().map(|v4| v4.meta().stripes.len()))
+                .sum();
+            if all_v4
+                && avg_rows >= V4_PASSTHROUGH_MIN_AVG_ROWS
+                && total_stripes <= V4_PASSTHROUGH_MAX_TOTAL_STRIPES
+                && v4_inputs_dtype_compatible(&opened_docs)
+                && expected_rows > 0
+            {
                 if let Some(cancel) = &plan.cancellation {
                     cancel.log_start(
                         if plan.opts.index_enabled {
@@ -18548,5 +18708,163 @@ mod tests {
             classify_upgrade("up_mv1.vix", &up_mv1_pair),
             CoreFileStatus::Current
         ));
+    }
+
+    #[test]
+    fn rebuild_gate_small_lane_admits_immediately_while_heavy_slot_busy() {
+        let gate = std::sync::Arc::new(RebuildGate::with_small_lane(
+            1,
+            0,
+            0,
+            4,
+            256 * 1024 * 1024,
+        ));
+        // Hold the sole heavy slot (1/1).
+        let heavy_permit = gate
+            .acquire_for_size_with_cancellation(None, 512 * 1024 * 1024)
+            .expect("heavy slot admits");
+        assert!(!heavy_permit.small_lane);
+
+        // Up to 4 small rebuilds (<= 256 MiB) admit immediately without blocking.
+        let mut small_permits = Vec::new();
+        for _ in 0..4 {
+            let p = gate
+                .acquire_for_size_with_cancellation(None, 64 * 1024 * 1024)
+                .expect("small rebuild must not queue behind heavy slot");
+            assert!(p.small_lane);
+            small_permits.push(p);
+        }
+
+        // Simultaneously block BOTH a 5th small waiter AND a 2nd heavy waiter on the
+        // shared Condvar (regression guard: single mutex prevents parking_lot panic).
+        let cancel = VixMergeCancellation::default();
+        let cancel_bg = cancel.clone();
+        let gate_heavy = std::sync::Arc::clone(&gate);
+        let heavy_handle = std::thread::spawn(move || {
+            gate_heavy
+                .acquire_for_size_with_cancellation(Some(&cancel_bg), 512 * 1024 * 1024)
+                .map(|_| ())
+        });
+        let gate_small = std::sync::Arc::clone(&gate);
+        let small_handle = std::thread::spawn(move || {
+            gate_small
+                .acquire_for_size_with_cancellation(None, 64 * 1024 * 1024)
+                .map(|_| ())
+        });
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert!(!heavy_handle.is_finished(), "second heavy rebuild must wait for 1/1 heavy slot");
+        assert!(!small_handle.is_finished(), "fifth small rebuild must wait for 4/4 small slots");
+        drop(small_permits);
+        small_handle
+            .join()
+            .expect("small waiter completes")
+            .expect("small waiter admitted after permit drop");
+        cancel.cancel();
+        drop(heavy_permit);
+        let _ = heavy_handle.join().expect("heavy waiter thread completes cleanly");
+    }
+
+    #[tokio::test]
+    async fn m31b_core_merge_index_off_merges_v4_docs_without_building_sidecar() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
+            Field::new("svc", DataType::Utf8, false),
+            Field::new("msg", DataType::Utf8, false),
+        ]));
+        let make_batch = |ts_start: i64, tag: &str| -> RecordBatch {
+            let n = 128usize;
+            let ts: Vec<i64> = (0..n).map(|i| ts_start - i as i64).collect();
+            let svc: Vec<String> = (0..n).map(|i| format!("{tag}-svc-{}", i % 4)).collect();
+            let msg: Vec<String> = (0..n).map(|i| format!("{tag} event {i}")).collect();
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(ts)),
+                    Arc::new(StringArray::from(svc)),
+                    Arc::new(StringArray::from(msg)),
+                ],
+            )
+            .unwrap()
+        };
+        let caps_index_off = BatchCaps {
+            index_enabled_override: Some(false),
+            ..BatchCaps::default()
+        };
+        let base_ts = 1_700_000_000_000_000i64;
+        let f1 = write_core_file_from_sorted_batch_with_caps(
+            "m31b-1",
+            StreamType::Logs,
+            make_batch(base_ts + 2_000, "a"),
+            &[],
+            &[],
+            false,
+            16_384,
+            caps_index_off,
+        )
+        .await
+        .unwrap();
+        let f2 = write_core_file_from_sorted_batch_with_caps(
+            "m31b-2",
+            StreamType::Logs,
+            make_batch(base_ts + 500, "b"),
+            &[],
+            &[],
+            false,
+            16_384,
+            caps_index_off,
+        )
+        .await
+        .unwrap();
+        assert!(f1.index.is_none() && f2.index.is_none());
+
+        let b1 = bytes::Bytes::from(
+            f1.output
+                .as_ref()
+                .map(|o| o.to_bytes().unwrap())
+                .unwrap_or(f1.data),
+        );
+        let b2 = bytes::Bytes::from(
+            f2.output
+                .as_ref()
+                .map(|o| o.to_bytes().unwrap())
+                .unwrap_or(f2.data),
+        );
+        let inputs: Vec<MergeInput> = vec![
+            (
+                "a.vix".to_string(),
+                vortex_index::BytesRangeSource::new("a.vix", b1),
+                None,
+            ),
+            (
+                "b.vix".to_string(),
+                vortex_index::BytesRangeSource::new("b.vix", b2),
+                None,
+            ),
+        ];
+        let cancel = VixMergeCancellation::default();
+        let preflight = preflight_core_merge(
+            StreamType::Logs,
+            inputs,
+            Arc::clone(&schema),
+            Vec::new(),
+            Vec::new(),
+            cancel,
+            CoreMergeMode::IndexOff,
+        )
+        .unwrap();
+        let merged = match execute_core_merge(preflight).unwrap() {
+            CoreMergeAttempt::Complete(r) => r,
+            CoreMergeAttempt::NeedsRebuild(prepared) => {
+                execute_prepared_core_rebuild(prepared, None).unwrap()
+            }
+        };
+        assert!(
+            merged.index.is_none(),
+            "CoreMergeMode::IndexOff must not build an interim .vxi sidecar"
+        );
+        assert_eq!(merged.stats.index_size, 0);
+        assert_eq!(merged.stats.row_count, 256);
+        assert_eq!(merged.stats.max_ts, base_ts + 2_000);
+        assert_eq!(merged.stats.min_ts, base_ts + 500 - 127);
     }
 }

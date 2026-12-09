@@ -21,6 +21,7 @@
 
 pub mod agg;
 pub mod codec;
+pub mod docs_expr;
 pub mod meta;
 pub mod reader;
 pub mod writer;
@@ -33,6 +34,7 @@ pub use agg::{
     V4GroupKeyKind, V4GroupKeySpec, V4KeyVal, V4ScalarKind,
 };
 pub use codec::{DictPageView, PageCodec, StringPageMatch};
+pub use docs_expr::VixV4DocsExpr;
 pub use meta::{
     ColDirEntry, META_VERSION_V1, META_VERSION_V2, MetaV4, PageMeta, SourceBlockMeta, StatScalar,
     StripeMeta, ZonePage,

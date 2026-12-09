@@ -344,15 +344,94 @@ fn segment_cache_type(metas: &[SegmentMeta]) -> file_data::CacheType {
     )
 }
 
-async fn cache_segment(
-    cache_type: file_data::CacheType,
+/// Dedicated remote ObjectStore client for segment-WAL reads so small 1–10 MiB
+/// tail fetches are never starved behind cold VIX/DataFusion scans saturating
+/// the shared `MULTI_ACCOUNTS` `LimitStore(1000)`. Mirrors `segments_sweep.rs`.
+static SEGMENT_FETCH_STORE: LazyLock<infra::storage::accounts::StorageClientFactory> =
+    LazyLock::new(infra::storage::accounts::StorageClientFactory::new);
+
+/// Bounds concurrent fire-and-forget disk-cache writes spawned after foreground
+/// remote segment fetches return bytes to the caller.
+static SEGMENT_BG_DISK_CACHE_PERMITS: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(32)));
+
+fn segment_fetch_attempt_timeout() -> Option<Duration> {
+    let secs = get_config().common.segment_fetch_timeout_secs;
+    (secs > 0).then(|| Duration::from_secs(secs))
+}
+
+fn segment_fetch_hedge_delay() -> Option<Duration> {
+    let ms = get_config().common.segment_fetch_hedge_delay_ms;
+    (ms > 0).then(|| Duration::from_millis(ms))
+}
+
+async fn download_segment_remote_once(
     object_key: &str,
+    expected_size: usize,
+) -> std::result::Result<bytes::Bytes, anyhow::Error> {
+    let timeout = segment_fetch_attempt_timeout();
+    if !is_local_disk_storage() && get_config().common.segment_fetch_isolated_store {
+        let client = SEGMENT_FETCH_STORE.get_client_by_name(SEGMENT_STORAGE_ACCOUNT);
+        let (_, bytes) = file_data::download_from_storage_exact_with_store(
+            client.as_ref().as_ref(),
+            object_key,
+            expected_size,
+            timeout,
+        )
+        .await?;
+        Ok(bytes)
+    } else {
+        let fut = file_data::download_from_storage_exact(
+            SEGMENT_STORAGE_ACCOUNT,
+            object_key,
+            expected_size,
+        );
+        let (_, bytes) = match timeout {
+            Some(t) => tokio::time::timeout(t, fut).await.map_err(|_| {
+                anyhow::anyhow!(
+                    "segment object {object_key} download timed out after {} ms",
+                    t.as_millis()
+                )
+            })??,
+            None => fut.await?,
+        };
+        Ok(bytes)
+    }
+}
+
+/// Populate the query cache without blocking foreground query decode on EBS
+/// disk-cache writes/renames (measured >200 ms under load). Memory cache writes
+/// stay inline (~1 µs); disk writes run under a bounded background semaphore.
+async fn schedule_segment_cache_fill(
+    cache_type: file_data::CacheType,
+    object_key: String,
     bytes: bytes::Bytes,
-) -> std::result::Result<(), anyhow::Error> {
+) {
     match cache_type {
-        file_data::CacheType::Memory => file_data::memory::set(object_key, bytes).await,
-        file_data::CacheType::Disk => file_data::disk::set(object_key, bytes).await,
-        file_data::CacheType::None => Ok(()),
+        file_data::CacheType::Memory => {
+            if let Err(e) = file_data::memory::set(&object_key, bytes).await {
+                log::warn!(
+                    "[SEGMENT:SCAN] fetched segment object {object_key} but could not populate memory cache: {e:#}"
+                );
+            }
+        }
+        file_data::CacheType::Disk => {
+            let Ok(permit) = Arc::clone(&SEGMENT_BG_DISK_CACHE_PERMITS).try_acquire_owned() else {
+                log::debug!(
+                    "[SEGMENT:SCAN] background disk-cache queue saturated; skipping cache write for {object_key}"
+                );
+                return;
+            };
+            tokio::spawn(async move {
+                let _permit = permit;
+                if let Err(e) = file_data::disk::set(&object_key, bytes).await {
+                    log::warn!(
+                        "[SEGMENT:SCAN] background disk-cache write failed for {object_key}: {e:#}"
+                    );
+                }
+            });
+        }
+        file_data::CacheType::None => {}
     }
 }
 
@@ -619,6 +698,14 @@ async fn fetch_segment(
     meta: &SegmentMeta,
     cache_type: file_data::CacheType,
 ) -> Result<FetchedSegment> {
+    fetch_segment_inner(meta, cache_type, true).await
+}
+
+async fn fetch_segment_inner(
+    meta: &SegmentMeta,
+    cache_type: file_data::CacheType,
+    foreground_hedge: bool,
+) -> Result<FetchedSegment> {
     let expected_size = usize::try_from(meta.size)
         .ok()
         .filter(|size| *size > 0)
@@ -641,6 +728,82 @@ async fn fetch_segment(
     }
     let cache_lookup = cache_started.elapsed();
 
+    let singleflight_fut =
+        fetch_segment_singleflight(meta, expected_size, cache_type, cache_lookup, fetch_started);
+    if !foreground_hedge {
+        return singleflight_fut.await;
+    }
+    let Some(hedge_delay) = segment_fetch_hedge_delay() else {
+        return singleflight_fut.await;
+    };
+
+    race_with_hedge(singleflight_fut, hedge_delay, || async {
+        log::debug!(
+            "[SEGMENT:SCAN] segment {} (id {}) fetch still pending after {} ms; launching hedged GET",
+            meta.object_key,
+            meta.id,
+            hedge_delay.as_millis()
+        );
+        let hedge_started = Instant::now();
+        let bytes = download_segment_remote_once(&meta.object_key, expected_size).await?;
+        let remote_fetch = hedge_started.elapsed();
+        schedule_segment_cache_fill(cache_type, meta.object_key.clone(), bytes.clone()).await;
+        Ok(FetchedSegment {
+            bytes,
+            source: SegmentFetchSource::Remote,
+            cache_lookup,
+            fetch_wait: fetch_started.elapsed(),
+            remote_fetch,
+        })
+    })
+    .await
+}
+
+/// Foreground hedge combinator: races `primary` against `make_hedge()` launched
+/// after `hedge_delay`. If the hedged attempt errors, continues awaiting
+/// `primary` so a transient hedge failure never masks a healthy primary.
+async fn race_with_hedge<Primary, HedgeMake, HedgeFut>(
+    primary: Primary,
+    hedge_delay: Duration,
+    make_hedge: HedgeMake,
+) -> Result<FetchedSegment>
+where
+    Primary: std::future::Future<Output = Result<FetchedSegment>>,
+    HedgeMake: FnOnce() -> HedgeFut,
+    HedgeFut: std::future::Future<Output = std::result::Result<FetchedSegment, anyhow::Error>>,
+{
+    tokio::pin!(primary);
+    tokio::select! {
+        biased;
+        res = &mut primary => res,
+        _ = tokio::time::sleep(hedge_delay) => {
+            let hedge_fut = make_hedge();
+            tokio::pin!(hedge_fut);
+            tokio::select! {
+                res = &mut primary => res,
+                hedge_res = &mut hedge_fut => {
+                    match hedge_res {
+                        Ok(fetched) => Ok(fetched),
+                        Err(hedge_err) => {
+                            log::warn!(
+                                "[SEGMENT:SCAN] hedged GET failed ({hedge_err:#}); awaiting primary fetch"
+                            );
+                            primary.await
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn fetch_segment_singleflight(
+    meta: &SegmentMeta,
+    expected_size: usize,
+    cache_type: file_data::CacheType,
+    cache_lookup: Duration,
+    fetch_started: Instant,
+) -> Result<FetchedSegment> {
     let cell = match INFLIGHT_SEGMENT_FETCHES.entry(meta.object_key.clone()) {
         Entry::Occupied(entry) => Arc::clone(entry.get()),
         Entry::Vacant(entry) => {
@@ -675,23 +838,16 @@ async fn fetch_segment(
             }
 
             let remote_started = Instant::now();
-            let (_, bytes) = file_data::download_from_storage_exact(
-                SEGMENT_STORAGE_ACCOUNT,
-                &object_key,
-                expected_size,
-            )
-            .await
-            .map_err(|e| {
-                Arc::<str>::from(format!(
-                    "fetch segment object {object_key} from storage failed: {e:#}"
-                ))
-            })?;
+            let bytes = download_segment_remote_once(&object_key, expected_size)
+                .await
+                .map_err(|e| {
+                    Arc::<str>::from(format!(
+                        "fetch segment object {object_key} from storage failed: {e:#}"
+                    ))
+                })?;
             let remote_fetch = remote_started.elapsed();
-            if let Err(e) = cache_segment(cache_type, &object_key, bytes.clone()).await {
-                log::warn!(
-                    "[SEGMENT:SCAN] fetched segment object {object_key} but could not populate the {cache_type:?} query cache: {e:#}"
-                );
-            }
+            // Wake all coalesced readers immediately; disk writes run asynchronously.
+            schedule_segment_cache_fill(cache_type, object_key.clone(), bytes.clone()).await;
             Ok(Arc::new(SharedSegmentFetch {
                 bytes,
                 source: SegmentFetchSource::Remote,
@@ -751,7 +907,10 @@ pub(super) async fn prefetch_segment(meta: &SegmentMeta) -> Result<bool> {
     if cache_type == file_data::CacheType::None {
         return Ok(false);
     }
-    let fetched = fetch_segment(meta, cache_type).await?;
+    // `fetch_segment_inner` schedules cache population once (inline for memory,
+    // bounded background write for disk) inside singleflight without waking
+    // waiters late or double-writing the same disk key.
+    let fetched = fetch_segment_inner(meta, cache_type, false).await?;
     Ok(fetched.source == SegmentFetchSource::Remote)
 }
 
@@ -5427,5 +5586,83 @@ mod tests {
         .unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("bad magic"), "unexpected error: {msg}");
+    }
+
+    #[tokio::test]
+    async fn foreground_hedge_escapes_stalled_coalesced_prefetch_and_survives_hedge_error() {
+        // Case 1: stalled primary (simulating obs-querier-15 25s prefetch hang on OnceCell)
+        // is bypassed by the foreground hedge after hedge_delay.
+        let stalled_cell: Arc<SharedSegmentFetchCell> = Arc::new(tokio::sync::OnceCell::new());
+        let bg_cell = Arc::clone(&stalled_cell);
+        let bg_task = tokio::spawn(async move {
+            let _ = bg_cell
+                .get_or_init(|| async {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    Ok(Arc::new(SharedSegmentFetch {
+                        bytes: bytes::Bytes::from_static(b"late"),
+                        source: SegmentFetchSource::Remote,
+                        cache_lookup: Duration::ZERO,
+                        remote_fetch: Duration::from_secs(10),
+                        cache_lookup_metric_claimed: AtomicBool::new(false),
+                        remote_metric_claimed: AtomicBool::new(false),
+                    }))
+                })
+                .await;
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let started = Instant::now();
+        let wait_cell = Arc::clone(&stalled_cell);
+        let primary = async move {
+            let res = wait_cell
+                .get_or_init(|| async { unreachable!("coalesced waiter should block on bg_task") })
+                .await
+                .clone()
+                .map_err(|e| Error::Message(e.to_string()))?;
+            Ok(FetchedSegment {
+                bytes: res.bytes.clone(),
+                source: SegmentFetchSource::Coalesced,
+                cache_lookup: Duration::ZERO,
+                fetch_wait: started.elapsed(),
+                remote_fetch: Duration::ZERO,
+            })
+        };
+        let winner = race_with_hedge(primary, Duration::from_millis(40), || async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            Ok(FetchedSegment {
+                bytes: bytes::Bytes::from_static(b"hedged-fast"),
+                source: SegmentFetchSource::Remote,
+                cache_lookup: Duration::ZERO,
+                fetch_wait: Duration::from_millis(45),
+                remote_fetch: Duration::from_millis(5),
+            })
+        })
+        .await
+        .expect("hedged fetch must resolve fast");
+        assert_eq!(winner.bytes, bytes::Bytes::from_static(b"hedged-fast"));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "hedged fetch took {:?}, expected <500ms instead of 10s stall",
+            started.elapsed()
+        );
+        bg_task.abort();
+
+        // Case 2: if the hedge fails transiently, we fall back to the healthy primary.
+        let primary_ok = async {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            Ok(FetchedSegment {
+                bytes: bytes::Bytes::from_static(b"primary-ok"),
+                source: SegmentFetchSource::Remote,
+                cache_lookup: Duration::ZERO,
+                fetch_wait: Duration::from_millis(60),
+                remote_fetch: Duration::from_millis(60),
+            })
+        };
+        let recovered = race_with_hedge(primary_ok, Duration::from_millis(15), || async {
+            Err(anyhow::anyhow!("transient hedge 503"))
+        })
+        .await
+        .expect("healthy primary must recover after failed hedge");
+        assert_eq!(recovered.bytes, bytes::Bytes::from_static(b"primary-ok"));
     }
 }

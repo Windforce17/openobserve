@@ -1728,6 +1728,24 @@ pub struct Common {
     )]
     pub segment_format_version: u16,
     #[env_config(
+        name = "ZO_SEGMENT_FETCH_TIMEOUT_SECS",
+        default = 10,
+        help = "Segment WAL: per-attempt object-store GET timeout (seconds) for querier segment fetches and prefetch. Bounds hung-socket stalls instead of waiting out ZO_S3_REQUEST_TIMEOUT (3600s). 0 disables the per-attempt timeout."
+    )]
+    pub segment_fetch_timeout_secs: u64,
+    #[env_config(
+        name = "ZO_SEGMENT_FETCH_HEDGE_DELAY_MS",
+        default = 1500,
+        help = "Segment WAL: foreground query hedge delay (milliseconds). When a remote or coalesced segment fetch has not returned within this delay, the query races a fresh hedged GET and takes whichever completes first. 0 disables hedging."
+    )]
+    pub segment_fetch_hedge_delay_ms: u64,
+    #[env_config(
+        name = "ZO_SEGMENT_FETCH_ISOLATED_STORE",
+        default = true,
+        help = "Segment WAL: use a dedicated ObjectStore client factory for remote querier segment reads so small tail-segment GETs cannot be starved by cold VIX/DataFusion scans saturating the shared LimitStore."
+    )]
+    pub segment_fetch_isolated_store: bool,
+    #[env_config(
         name = "ZO_WAL_WRITE_QUEUE_ENABLED",
         default = false,
         help = "Route WAL writes through a per-writer queue. The ingest request still waits for its own write to complete -- the consumer reports the write's outcome back before the request is acked -- so this smooths bursts across requests without weakening ack truth: an enqueue is never acked as a durable write, and a consumer failure surfaces as the request's error instead of a log line."
@@ -2443,6 +2461,12 @@ pub struct Common {
                 admits regardless, so progress is guaranteed."
     )]
     pub vix_rebuild_headroom_mb: usize,
+    #[env_config(
+        name = "ZO_VIX_REBUILD_SMALL_MAX_MB",
+        default = 256,
+        help = "Small-rebuild fast lane for RebuildGate (MiB of summed input original_size). Rebuilds at or below this threshold use a separate small-rebuild lane (up to 4 concurrent, still RSS-gated) instead of queuing behind multi-GB rebuilds on the 1-slot heavy gate. 0 disables the fast lane."
+    )]
+    pub vix_rebuild_small_max_mb: usize,
     #[env_config(
         name = "ZO_VIX_BUILD_THREAD_NUM",
         default = 0,
@@ -3932,6 +3956,24 @@ pub struct Compact {
                 into multiple passes instead."
     )]
     pub max_file_count: i64,
+    #[env_config(
+        name = "ZO_COMPACT_DEFER_INDEX_MAX_MB",
+        default = 512,
+        help = "M31b shape-D ceiling (MiB): when merging index-off inputs in an unsettled hour whose combined original_size stays below both half-target and this ceiling, skip building an interim inverted index so tiny/small intermediate hops stay cheap while larger files (>= 512 MiB) still get indexed promptly for recent queries. 0 disables deferred indexing."
+    )]
+    pub defer_index_max_mb: usize,
+    #[env_config(
+        name = "ZO_COMPACT_TINY_FILE_MAX_MB",
+        default = 4,
+        help = "M31c size-classed merge width cap: inputs whose original_size is at or below this MiB ceiling qualify as tiny slivers and may widen batch file count up to ZO_COMPACT_TINY_MAX_FILE_COUNT. 0 disables tiny-file width widening."
+    )]
+    pub tiny_file_max_mb: usize,
+    #[env_config(
+        name = "ZO_COMPACT_TINY_MAX_FILE_COUNT",
+        default = 512,
+        help = "M31c max input files per merge batch when every file in the batch is <= ZO_COMPACT_TINY_FILE_MAX_MB."
+    )]
+    pub tiny_max_file_count: usize,
     #[env_config(
         name = "ZO_COMPACT_JOB_RUN_TIMEOUT",
         default = 600, // 10 minutes

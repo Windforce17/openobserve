@@ -168,6 +168,87 @@ struct ColumnTracker {
     pages: Vec<PageMeta>,
 }
 
+/// Contiguous staged UTF-8 strings for one stripe (`_source` / `_original`),
+/// replacing `Vec<String>` to avoid hundreds of thousands of per-row heap
+/// allocations during L0 builds and compaction merges.
+#[derive(Default)]
+struct StagedStrings {
+    data: Vec<u8>,
+    /// Row start/end byte offsets into `data`; length is `rows + 1` when non-empty.
+    offsets: Vec<usize>,
+}
+
+impl StagedStrings {
+    fn len(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.data.len()
+    }
+
+    fn push_str(&mut self, s: &str) {
+        if self.offsets.is_empty() {
+            self.offsets.push(0);
+        }
+        self.data.extend_from_slice(s.as_bytes());
+        self.offsets.push(self.data.len());
+    }
+
+    fn push_string_array_range(&mut self, arr: &StringArray, start: usize, len: usize) -> usize {
+        if len == 0 {
+            return 0;
+        }
+        if self.offsets.is_empty() {
+            self.offsets.push(0);
+        }
+        let before = self.data.len();
+        self.offsets.reserve(len);
+        let arrow_offsets = arr.value_offsets();
+        let byte_start = arrow_offsets[start] as usize;
+        let byte_end = arrow_offsets[start + len] as usize;
+        if arr.null_count() == 0 {
+            self.data
+                .extend_from_slice(&arr.value_data()[byte_start..byte_end]);
+            for i in 1..=len {
+                let rel = (arrow_offsets[start + i] as usize) - byte_start;
+                self.offsets.push(before + rel);
+            }
+        } else {
+            self.data.reserve(byte_end.saturating_sub(byte_start));
+            for i in start..(start + len) {
+                if !arr.is_null(i) {
+                    self.data.extend_from_slice(arr.value(i).as_bytes());
+                }
+                self.offsets.push(self.data.len());
+            }
+        }
+        self.data.len() - before
+    }
+
+    fn push_empty_rows(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        if self.offsets.is_empty() {
+            self.offsets.push(0);
+        }
+        let cur = self.data.len();
+        self.offsets.resize(self.offsets.len() + count, cur);
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> &[u8] {
+        let lo = self.offsets[idx];
+        let hi = self.offsets[idx + 1];
+        &self.data[lo..hi]
+    }
+}
+
 /// Streaming writer producing a `.vix` Format Version 4 Puffin container.
 pub struct VixV4Writer {
     opts: VixV4WriteOptions,
@@ -175,8 +256,8 @@ pub struct VixV4Writer {
     columns: Vec<ColumnTracker>,
     /// Buffered batches for the current stripe (not yet flushed).
     staged_batches: Vec<RecordBatch>,
-    staged_sources: Vec<String>,
-    staged_originals: Vec<String>,
+    staged_sources: StagedStrings,
+    staged_originals: StagedStrings,
     staged_rows: usize,
     staged_source_bytes: usize,
     /// Running file totals across flushed stripes.
@@ -236,8 +317,8 @@ impl VixV4Writer {
             has_original,
             columns,
             staged_batches: Vec::new(),
-            staged_sources: Vec::new(),
-            staged_originals: Vec::new(),
+            staged_sources: StagedStrings::default(),
+            staged_originals: StagedStrings::default(),
             staged_rows: 0,
             staged_source_bytes: 0,
             total_rows: 0,
@@ -291,13 +372,17 @@ impl VixV4Writer {
                 let room = stripe_row_cap.saturating_sub(self.staged_rows).max(1);
                 let take = (n - offset).min(room);
                 let sub_batch = batch.slice(offset, take);
-                let sub_src: Vec<String> = src_iter.by_ref().take(take).collect();
-                let sub_bytes: usize = sub_src.iter().map(|s| s.len()).sum();
-                self.staged_batches.push(sub_batch);
-                self.staged_sources.extend(sub_src);
-                if let Some(ref mut oi) = orig_iter {
-                    self.staged_originals.extend(oi.by_ref().take(take));
+                let mut sub_bytes = 0usize;
+                for s in src_iter.by_ref().take(take) {
+                    sub_bytes += s.len();
+                    self.staged_sources.push_str(&s);
                 }
+                if let Some(ref mut oi) = orig_iter {
+                    for o in oi.by_ref().take(take) {
+                        self.staged_originals.push_str(&o);
+                    }
+                }
+                self.staged_batches.push(sub_batch);
                 self.staged_rows += take;
                 self.staged_source_bytes += sub_bytes;
                 offset += take;
@@ -309,18 +394,91 @@ impl VixV4Writer {
             }
             return Ok(());
         }
-        let src_bytes: usize = sources.iter().map(|s| s.len()).sum();
-        self.staged_batches.push(batch);
-        self.staged_sources.extend(sources);
-        if let Some(orig) = orig_vec {
-            self.staged_originals.extend(orig);
+        let mut src_bytes = 0usize;
+        for s in &sources {
+            src_bytes += s.len();
+            self.staged_sources.push_str(s);
         }
+        if let Some(orig) = orig_vec {
+            for o in &orig {
+                self.staged_originals.push_str(o);
+            }
+        }
+        self.staged_batches.push(batch);
         self.staged_rows += n;
         self.staged_source_bytes += src_bytes;
         if (stripe_row_cap > 0 && self.staged_rows >= stripe_row_cap)
             || self.staged_source_bytes >= self.opts.stripe_max_raw_bytes
         {
             self.flush_stripe()?;
+        }
+        Ok(())
+    }
+
+    /// Zero-per-row-allocation fast path accepting Arrow `StringArray` directly
+    /// for `_source` (and optional `_original`), avoiding intermediate
+    /// `Vec<String>` allocations on L0 builds and compaction merges.
+    pub fn push_batch_with_source_array(
+        &mut self,
+        batch: RecordBatch,
+        sources: &StringArray,
+        originals: Option<&StringArray>,
+    ) -> Result<()> {
+        let n = batch.num_rows();
+        if n == 0 {
+            return Ok(());
+        }
+        if sources.len() != n {
+            return Err(VixError::Writer(format!(
+                "v4 push_batch_with_source_array sources len {} != batch rows {n}",
+                sources.len()
+            )));
+        }
+        if let Some(orig) = originals
+            && orig.len() != n
+        {
+            return Err(VixError::Writer(format!(
+                "v4 push_batch_with_source_array originals len {} != batch rows {n}",
+                orig.len()
+            )));
+        }
+        let stripe_row_cap = self.opts.page_rows.saturating_mul(self.opts.stripe_pages);
+        let mut offset = 0usize;
+        while offset < n {
+            let take = if stripe_row_cap > 0 && self.staged_rows + (n - offset) > stripe_row_cap {
+                stripe_row_cap
+                    .saturating_sub(self.staged_rows)
+                    .max(1)
+                    .min(n - offset)
+            } else {
+                n - offset
+            };
+            let sub_batch = if offset == 0 && take == n {
+                batch.clone()
+            } else {
+                batch.slice(offset, take)
+            };
+            let sub_bytes = self
+                .staged_sources
+                .push_string_array_range(sources, offset, take);
+            if self.has_original {
+                match originals {
+                    Some(orig) => {
+                        self.staged_originals
+                            .push_string_array_range(orig, offset, take);
+                    }
+                    None => self.staged_originals.push_empty_rows(take),
+                }
+            }
+            self.staged_batches.push(sub_batch);
+            self.staged_rows += take;
+            self.staged_source_bytes += sub_bytes;
+            offset += take;
+            if (stripe_row_cap > 0 && self.staged_rows >= stripe_row_cap)
+                || self.staged_source_bytes >= self.opts.stripe_max_raw_bytes
+            {
+                self.flush_stripe()?;
+            }
         }
         Ok(())
     }
@@ -750,14 +908,14 @@ impl VixV4Writer {
 }
 
 fn encode_source_stream(
-    rows: &[String],
+    rows: &StagedStrings,
     sink: &mut BlobSink,
     blocks_meta: &mut Vec<SourceBlockMeta>,
     stripe_id: u16,
     opts: &VixV4WriteOptions,
     threads: usize,
 ) -> Result<(u64, u64, u64, u32)> {
-    let total_raw_bytes: usize = rows.iter().map(String::len).sum();
+    let total_raw_bytes = rows.total_bytes();
     let block_rows = if opts.adaptive_source_block_rows && !rows.is_empty() {
         let avg_row = (total_raw_bytes / rows.len()).max(1);
         (TARGET_SOURCE_BLOCK_RAW_BYTES / avg_row)
@@ -771,11 +929,10 @@ fn encode_source_stream(
         && total_raw_bytes >= opts.source_dict_bytes.saturating_mul(8)
     {
         let step = (rows.len() / 400).max(1);
-        let samples: Vec<&[u8]> = rows
-            .iter()
+        let samples: Vec<&[u8]> = (0..rows.len())
             .step_by(step)
             .take(400)
-            .map(|s| s.as_bytes())
+            .map(|i| rows.get(i))
             .collect();
         let sample_bytes: usize = samples.iter().map(|s| s.len()).sum();
         if sample_bytes >= 32 * 1024 {
@@ -831,9 +988,8 @@ fn encode_source_stream(
                     let r_start = b * block_rows;
                     let r_end = (r_start + block_rows).min(rows.len());
                     let r_cnt = (r_end - r_start) as u16;
-                    let slice: Vec<&[u8]> = rows[r_start..r_end]
-                        .iter()
-                        .map(|r| r.as_bytes())
+                    let slice: Vec<&[u8]> = (r_start..r_end)
+                        .map(|i| rows.get(i))
                         .collect();
                     let packed = pack_source_micro_block(&slice);
                     let raw_len = packed.len() as u32;

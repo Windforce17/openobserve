@@ -29,6 +29,10 @@
 
 use std::{
     collections::HashSet,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -37,11 +41,11 @@ use config::{
     get_config,
     meta::cluster::{Role, RoleGroup},
 };
-use futures::StreamExt;
 use infra::{
     cluster,
     wal_segments::{self, SegmentMeta},
 };
+use tokio::sync::Semaphore;
 
 /// Rows read per poll. A full page is followed by the next one at once.
 const PAGE_ROWS: usize = 1000;
@@ -72,14 +76,31 @@ pub fn spawn() {
 
 #[derive(Default)]
 struct Summary {
-    polls: u64,
-    poll_errors: u64,
-    listed: u64,
-    owned: u64,
-    downloaded: u64,
-    downloaded_bytes: u64,
-    already_cached: u64,
-    failed: u64,
+    polls: AtomicU64,
+    poll_errors: AtomicU64,
+    listed: AtomicU64,
+    owned: AtomicU64,
+    downloaded: AtomicU64,
+    downloaded_bytes: AtomicU64,
+    already_cached: AtomicU64,
+    failed: AtomicU64,
+    dropped_backpressure: AtomicU64,
+}
+
+impl Summary {
+    fn swap_snapshot(&self) -> (u64, u64, u64, u64, u64, u64, u64, u64, u64) {
+        (
+            self.polls.swap(0, Ordering::Relaxed),
+            self.poll_errors.swap(0, Ordering::Relaxed),
+            self.listed.swap(0, Ordering::Relaxed),
+            self.owned.swap(0, Ordering::Relaxed),
+            self.downloaded.swap(0, Ordering::Relaxed),
+            self.downloaded_bytes.swap(0, Ordering::Relaxed),
+            self.already_cached.swap(0, Ordering::Relaxed),
+            self.failed.swap(0, Ordering::Relaxed),
+            self.dropped_backpressure.swap(0, Ordering::Relaxed),
+        )
+    }
 }
 
 async fn run() {
@@ -95,12 +116,16 @@ async fn run() {
     let mut newest_id = 0i64;
     // Ids already handled within the re-read margin.
     let mut handled: HashSet<i64> = HashSet::new();
-    let mut summary = Summary::default();
+    let summary = Arc::new(Summary::default());
     let mut summary_started = Instant::now();
+    // Non-blocking worker pool: spawning each prefetch under a bounded
+    // semaphore guarantees that one slow/stalled S3 GET never freezes the poll
+    // loop or delays prefetching newer segments.
+    let permits = Arc::new(Semaphore::new(concurrency));
     while !is_offline() {
         let poll_started = Instant::now();
         let after_id = newest_id.saturating_sub(REREAD_IDS).max(0);
-        summary.polls += 1;
+        summary.polls.fetch_add(1, Ordering::Relaxed);
         let mut page_full = false;
         match wal_segments::list_unbuilt_after(after_id, PAGE_ROWS).await {
             Ok(metas) => {
@@ -111,37 +136,48 @@ async fn run() {
                     if !handled.insert(meta.id) {
                         continue;
                     }
-                    summary.listed += 1;
+                    summary.listed.fetch_add(1, Ordering::Relaxed);
                     if is_assigned_to_local_node(meta.id).await {
                         mine.push(meta);
                     }
                 }
                 let floor = newest_id.saturating_sub(REREAD_IDS);
                 handled.retain(|id| *id > floor);
-                summary.owned += mine.len() as u64;
-                download(mine, concurrency, &mut summary).await;
+                summary.owned.fetch_add(mine.len() as u64, Ordering::Relaxed);
+                dispatch_downloads(mine, &permits, &summary);
             }
             Err(e) => {
-                summary.poll_errors += 1;
+                summary.poll_errors.fetch_add(1, Ordering::Relaxed);
                 log::warn!(
                     "[SEGMENT:PREFETCH] listing unbuilt segments after id {after_id} failed: {e}"
                 );
             }
         }
         if summary_started.elapsed() >= SUMMARY_INTERVAL {
+            let (
+                polls,
+                poll_errors,
+                listed,
+                owned,
+                downloaded,
+                downloaded_bytes,
+                already_cached,
+                failed,
+                dropped,
+            ) = summary.swap_snapshot();
             log::info!(
-                "[SEGMENT:PREFETCH] last {} s: polls {} ({} failed), new segments {}, assigned here {}, downloaded {} ({} bytes), already cached {}, download failures {}",
+                "[SEGMENT:PREFETCH] last {} s: polls {} ({} failed), new segments {}, assigned here {}, downloaded {} ({} bytes), already cached {}, download failures {}, skipped_busy {}",
                 summary_started.elapsed().as_secs(),
-                summary.polls,
-                summary.poll_errors,
-                summary.listed,
-                summary.owned,
-                summary.downloaded,
-                summary.downloaded_bytes,
-                summary.already_cached,
-                summary.failed,
+                polls,
+                poll_errors,
+                listed,
+                owned,
+                downloaded,
+                downloaded_bytes,
+                already_cached,
+                failed,
+                dropped,
             );
-            summary = Summary::default();
             summary_started = Instant::now();
         }
         if !page_full {
@@ -150,29 +186,44 @@ async fn run() {
     }
 }
 
-async fn download(metas: Vec<SegmentMeta>, concurrency: usize, summary: &mut Summary) {
-    let mut results = futures::stream::iter(metas.into_iter().map(|meta| async move {
-        let result = super::segments_scan::prefetch_segment(&meta).await;
-        (meta, result)
-    }))
-    .buffer_unordered(concurrency);
-    while let Some((meta, result)) = results.next().await {
-        match result {
-            Ok(true) => {
-                summary.downloaded += 1;
-                summary.downloaded_bytes += u64::try_from(meta.size).unwrap_or(0);
+fn dispatch_downloads(
+    metas: Vec<SegmentMeta>,
+    permits: &Arc<Semaphore>,
+    summary: &Arc<Summary>,
+) {
+    // Prefer newest segments first when slots are tight; older ones are closer
+    // to being built and retired.
+    for meta in metas.into_iter().rev() {
+        let Ok(permit) = Arc::clone(permits).try_acquire_owned() else {
+            // Prefetch is purely opportunistic; if all slots are busy with
+            // slower downloads, skip instead of blocking the poll loop.
+            summary.dropped_backpressure.fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        let summary = Arc::clone(summary);
+        tokio::spawn(async move {
+            let _permit = permit;
+            match super::segments_scan::prefetch_segment(&meta).await {
+                Ok(true) => {
+                    summary.downloaded.fetch_add(1, Ordering::Relaxed);
+                    summary
+                        .downloaded_bytes
+                        .fetch_add(u64::try_from(meta.size).unwrap_or(0), Ordering::Relaxed);
+                }
+                Ok(false) => {
+                    summary.already_cached.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(e) => {
+                    // The query path fetches it on demand; nothing to retry here.
+                    summary.failed.fetch_add(1, Ordering::Relaxed);
+                    log::warn!(
+                        "[SEGMENT:PREFETCH] segment {} (id {}) not prefetched: {e}",
+                        meta.object_key,
+                        meta.id
+                    );
+                }
             }
-            Ok(false) => summary.already_cached += 1,
-            Err(e) => {
-                // The query path fetches it on demand; nothing to retry here.
-                summary.failed += 1;
-                log::warn!(
-                    "[SEGMENT:PREFETCH] segment {} (id {}) not prefetched: {e}",
-                    meta.object_key,
-                    meta.id
-                );
-            }
-        }
+        });
     }
 }
 

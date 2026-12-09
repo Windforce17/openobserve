@@ -1046,6 +1046,45 @@ pub async fn download_from_storage_exact(
     Ok((data_len, bytes::Bytes::from(buf)))
 }
 
+/// Exact-size buffered download using an explicit object-store client and an
+/// optional per-attempt wall timeout. Used by `segments_scan` to isolate small
+/// tail-segment GETs from the shared `LimitStore` and bound hung-socket stalls.
+pub async fn download_from_storage_exact_with_store(
+    store: &dyn object_store::ObjectStore,
+    file: &str,
+    expected_size: usize,
+    attempt_timeout: Option<std::time::Duration>,
+) -> Result<(usize, bytes::Bytes), anyhow::Error> {
+    use object_store::ObjectStoreExt;
+    let path = object_store::path::Path::from(file);
+    let run = async {
+        let mut sink = DownloadSink::buffer();
+        let data_len = download_with_retries_policy(
+            || store.get(&path),
+            file,
+            Some(expected_size),
+            &mut sink,
+            ExpectedSizePolicy::Exact,
+        )
+        .await?;
+        let DownloadSink::Buffer(buf) = sink else {
+            unreachable!("buffer sink stays a buffer");
+        };
+        Ok::<_, anyhow::Error>((data_len, bytes::Bytes::from(buf)))
+    };
+    match attempt_timeout {
+        Some(timeout) if !timeout.is_zero() => tokio::time::timeout(timeout, run)
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "segment object {file} download timed out after {} ms",
+                    timeout.as_millis()
+                )
+            })?,
+        _ => run.await,
+    }
+}
+
 /// Streamed download — the DISK cache fill path (H3): the body streams
 /// into `tmp_path` in bounded chunks and the object never transits RAM
 /// whole. Same retry / size-verification / file_list-reconciliation

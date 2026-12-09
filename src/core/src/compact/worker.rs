@@ -38,6 +38,9 @@ pub struct MergeBatch {
     /// format-upgrade lane (`ZO_COMPACT_UPGRADE_V4_SINCE` /
     /// `ZO_COMPACT_UPGRADE_V4_STREAMS`) rather than capability/index healing.
     pub format_upgrade: bool,
+    /// `true` when the hour is settled (past the late-straggler window) or the
+    /// batch is a singleton heal/upgrade that must publish a final index.
+    pub settled: bool,
     /// Shared by every batch produced for one claimed compaction job. Lease
     /// loss or shutdown marks it so queued work can stop before doing more
     /// I/O/CPU and active phases can cooperatively exit at their next
@@ -1163,6 +1166,7 @@ impl MergeWorker {
                                 &msg.prefix,
                                 &msg.files,
                                 msg.format_upgrade,
+                                msg.settled,
                                 &msg.cancel,
                                 infra::diagnostics::merge_start_enabled().then(|| {
                                     crate::service::vix::core_writer::MergeStartContext {

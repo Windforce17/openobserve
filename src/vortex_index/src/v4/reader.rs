@@ -382,7 +382,7 @@ impl V4Storage {
         matches!(self, Self::Ranged { .. })
     }
 
-    fn fetch_range(&self, range: Range<u64>) -> Result<Bytes> {
+    pub(super) fn fetch_range(&self, range: Range<u64>) -> Result<Bytes> {
         if range.is_empty() {
             return Ok(Bytes::new());
         }
