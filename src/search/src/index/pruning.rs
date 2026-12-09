@@ -238,7 +238,7 @@ fn is_numeric_prefix(prefix: &str) -> bool {
 /// strings. FTS emits no tokens for them; raw terms use numeric tags. A string
 /// docs schema alone is therefore insufficient. Refuse predicates that could
 /// match their text, including float specials, instead of trusting that schema.
-fn may_match_scalar_text(value: &str, prefix: bool) -> bool {
+pub(crate) fn may_match_scalar_text(value: &str, prefix: bool) -> bool {
     if prefix {
         if value.is_empty() || is_numeric_prefix(value) {
             return true;
@@ -269,7 +269,7 @@ fn may_match_scalar_text(value: &str, prefix: bool) -> bool {
 
 /// Whether a literal substring segment could occur inside a formatted number
 /// or boolean string (used to fail open on numeric-drifted files for LIKE supersets).
-fn may_match_scalar_substring(segment: &str) -> bool {
+pub(crate) fn may_match_scalar_substring(segment: &str) -> bool {
     if segment.is_empty() {
         return true;
     }
@@ -290,6 +290,79 @@ fn may_match_scalar_substring(segment: &str) -> bool {
 /// OR / LIKE paths. Checking per conjunct lets safe siblings in a top-level AND
 /// continue pruning files and rows while only unsafe conjuncts skip and fall
 /// back to DataFusion re-filtering.
+/// Per-arm safety check for positive `Condition::Or` evaluation.
+///
+/// Unlike whole-conjunct checks, an `Absent` arm on a `columns_complete` file
+/// never opens the docs footer and never fails on oversize/scalar checks.
+/// Present `Tokens` arms only require complete index coverage (no oversize
+/// skips / partial field). Present `Term` arms enforce oversize skips and
+/// scalar-text guards (for `Prefix`/`Like`/`StrMatch`; `Equal`/`In` scalar
+/// literals are handled via tagged numeric superset probes in `index.rs`).
+pub(crate) fn arm_candidates_safe(
+    arm: &super::Condition,
+    field_cap: super::FieldCap,
+    reader: &vortex_index::VixReader,
+    docs: &vortex_index::DocsPointReader<'_>,
+) -> anyhow::Result<bool> {
+    use super::{Condition, FieldCap};
+
+    vortex_index::check_read_cancelled()?;
+    match field_cap {
+        FieldCap::Absent => Ok(reader.columns_complete()),
+        FieldCap::Partial | FieldCap::Unservable => Ok(false),
+        FieldCap::Tokens => {
+            let fields = arm.term_index_fields();
+            if fields.len() != 1 {
+                return Ok(false);
+            }
+            let field = fields.iter().next().unwrap();
+            if reader.field_oversize_skips(field) != 0 || reader.partial_fields().contains(field) {
+                return Ok(false);
+            }
+            match arm {
+                Condition::Prefix(..) | Condition::Like(..) | Condition::NormalizedOr(..) => {
+                    conjunct_candidates_safe(arm, reader, docs)
+                }
+                _ => Ok(true),
+            }
+        }
+        FieldCap::Term => {
+            let fields = arm.term_index_fields();
+            if fields.len() != 1 {
+                return Ok(false);
+            }
+            let field = fields.iter().next().unwrap();
+            if reader.field_oversize_skips(field) != 0 || reader.partial_fields().contains(field) {
+                return Ok(false);
+            }
+            match arm {
+                Condition::NormalizedOr(inner) => match inner.as_ref() {
+                    Condition::In(_, values, false) => Ok(!values.is_empty()),
+                    _ => Ok(false),
+                },
+                Condition::Equal(..) => Ok(true),
+                Condition::In(_, values, false) => Ok(!values.is_empty()),
+                Condition::NumericCmp(_, values, false, _) => Ok(!values.is_empty()),
+                Condition::StrMatch(_, needle, _) => {
+                    if may_match_scalar_substring(needle) {
+                        return Ok(false);
+                    }
+                    let schema = docs
+                        .schema()
+                        .with_context(|| format!("cannot prove stored string type for {field:?}"))?;
+                    Ok(schema
+                        .field_with_name(field)
+                        .is_ok_and(|f| string_type(f.data_type())))
+                }
+                Condition::Prefix(..) | Condition::Like(..) => {
+                    conjunct_candidates_safe(arm, reader, docs)
+                }
+                _ => Ok(false),
+            }
+        }
+    }
+}
+
 pub(crate) fn conjunct_candidates_safe(
     condition: &super::Condition,
     reader: &vortex_index::VixReader,

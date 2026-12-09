@@ -2604,6 +2604,44 @@ pub static BLOOM_FOOTER_CACHE_LOOKUPS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| 
     )
     .expect("Metric created")
 });
+/// `.bf` body sections and block rows resident in the pruner's in-memory body cache
+/// (`ZO_BLOOM_BODY_CACHE_MAX_SIZE`), bytes and entries.
+pub static BLOOM_BODY_CACHE_BYTES: Lazy<IntGaugeVec> = Lazy::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "bloom_body_cache_bytes",
+            "Accounted bytes of .bf body sections/rows in the bloom body cache",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &[],
+    )
+    .expect("Metric created")
+});
+pub static BLOOM_BODY_CACHE_ENTRIES: Lazy<IntGaugeVec> = Lazy::new(|| {
+    IntGaugeVec::new(
+        Opts::new(
+            "bloom_body_cache_entries",
+            "Entries in the bloom body cache",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &[],
+    )
+    .expect("Metric created")
+});
+pub static BLOOM_BODY_CACHE_LOOKUPS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    IntCounterVec::new(
+        Opts::new(
+            "bloom_body_cache_lookups_total",
+            "Bloom body cache lookups by outcome",
+        )
+        .namespace(NAMESPACE)
+        .const_labels(create_const_labels()),
+        &["outcome"],
+    )
+    .expect("Metric created")
+});
 /// Files a VIX index search (an index-optimized aggregate or a plain row-id
 /// search) could not answer from the index and handed to the DataFusion scan
 /// branch instead, by reason.
@@ -3740,6 +3778,15 @@ fn register_metrics(registry: &Registry) {
     registry
         .register(Box::new(BLOOM_FOOTER_CACHE_LOOKUPS_TOTAL.clone()))
         .expect("Metric registered");
+    registry
+        .register(Box::new(BLOOM_BODY_CACHE_BYTES.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(BLOOM_BODY_CACHE_ENTRIES.clone()))
+        .expect("Metric registered");
+    registry
+        .register(Box::new(BLOOM_BODY_CACHE_LOOKUPS_TOTAL.clone()))
+        .expect("Metric registered");
 
     // metrics for generic bytes cache
     registry
@@ -4259,6 +4306,9 @@ mod tests {
         let _ = BLOOM_FOOTER_CACHE_BYTES.clone();
         let _ = BLOOM_FOOTER_CACHE_ENTRIES.clone();
         let _ = BLOOM_FOOTER_CACHE_LOOKUPS_TOTAL.clone();
+        let _ = BLOOM_BODY_CACHE_BYTES.clone();
+        let _ = BLOOM_BODY_CACHE_ENTRIES.clone();
+        let _ = BLOOM_BODY_CACHE_LOOKUPS_TOTAL.clone();
         let _ = VIX_FILE_BLOOM_PROBE_FILES_TOTAL.clone();
         let _ = VIX_FILE_BLOOM_PROBE_READS_TOTAL.clone();
         let _ = VIX_FILE_BLOOM_RESIDENT_BYTES.clone();

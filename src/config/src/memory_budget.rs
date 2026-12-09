@@ -105,6 +105,11 @@ impl CeilingSummary {
                 bytes: bytes(cfg.limit.bloom_footer_cache_max_size),
             },
             Ceiling {
+                name: "bloom_body_cache",
+                env: "ZO_BLOOM_BODY_CACHE_MAX_SIZE",
+                bytes: bytes(cfg.limit.bloom_body_cache_max_size),
+            },
+            Ceiling {
                 name: "file_bloom_cache",
                 env: "ZO_VIX_FILE_BLOOM_CACHE_MAX_SIZE",
                 bytes: bytes(cfg.limit.vix_file_bloom_cache_max_size),
@@ -412,6 +417,12 @@ mod tests {
         let held = CeilingSummary::from_config(&held, None);
         assert_eq!(ceiling(&held, "file_bloom_cache"), 256 * MIB as u64);
         assert_eq!(held.total, summary.total + 256 * MIB as u64);
+        assert_eq!(ceiling(&summary, "bloom_body_cache"), 0);
+        let mut body = fitting_config();
+        body.limit.bloom_body_cache_max_size = 256 * MIB;
+        let body = CeilingSummary::from_config(&body, None);
+        assert_eq!(ceiling(&body, "bloom_body_cache"), 256 * MIB as u64);
+        assert_eq!(body.total, summary.total + 256 * MIB as u64);
 
         cfg.common.inverted_index_result_cache_enabled = false;
         cfg.memory_cache.enabled = true;

@@ -317,7 +317,7 @@ impl LedgerMetrics {
     /// These old gauges overlap and are never summed into the owner ledger.
     pub fn publish_legacy(&self) {
         use crate::metrics as old;
-        let sources: [(&str, &dyn Collector); 7] = [
+        let sources: [(&str, &dyn Collector); 8] = [
             (
                 "df_shared_reserved",
                 &*old::DATAFUSION_SHARED_RESERVED_BYTES,
@@ -327,6 +327,7 @@ impl LedgerMetrics {
             ("vix_result_cache", &*old::VIX_RESULT_CACHE_MEMORY_USAGE),
             ("file_data_cache", &*old::QUERY_MEMORY_CACHE_USED_BYTES),
             ("bloom_footer", &*old::BLOOM_FOOTER_CACHE_BYTES),
+            ("bloom_body", &*old::BLOOM_BODY_CACHE_BYTES),
             ("file_bloom", &*old::VIX_FILE_BLOOM_RESIDENT_BYTES),
         ];
         for (source, collector) in sources {

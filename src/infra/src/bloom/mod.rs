@@ -112,6 +112,7 @@
 //! where tantivy's sparse-index range pruning can't reject and it must
 //! touch every file.
 
+pub mod body_cache;
 pub mod capability_cache;
 pub mod footer_cache;
 pub mod path;
@@ -119,6 +120,7 @@ pub mod reader;
 pub mod sbbf;
 pub mod writer;
 
+pub use body_cache::{BLOOM_BODY_CACHE, BloomBodyCache, BloomBodyKey};
 pub use capability_cache::{BLOOM_CAPABILITY_CACHE, BloomCapabilityCache};
 pub use footer_cache::{BLOOM_FOOTER_CACHE, BloomFooterCache};
 pub use reader::{BloomFieldCapability, BloomReader, FieldInspect, ReadError, SectionLayout};

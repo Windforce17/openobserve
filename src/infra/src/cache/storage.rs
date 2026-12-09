@@ -291,6 +291,31 @@ pub async fn get_ranges(
     DEFAULT.get_ranges(account, location, ranges).await
 }
 
+/// Batched range read with an optional caller-known `object_size` (e.g. from a
+/// parsed `.bf` footer) so a cold `BlockCache` entry fetches all missing blocks
+/// in one parallel wave without a serial first-block size probe.
+pub async fn get_ranges_sized(
+    account: &str,
+    location: &Path,
+    ranges: &[Range<u64>],
+    known_object_size: Option<u64>,
+) -> Result<Vec<bytes::Bytes>> {
+    if ranges.is_empty() {
+        return Ok(Vec::new());
+    }
+    let path = location.to_string();
+    if let Ok(v) = file_data::get_ranges_opts(account, &path, ranges, false).await {
+        return Ok(v);
+    }
+    let blocks = file_data::block::global().map(|blocks| blocks.as_ref());
+    if let Some(v) =
+        block_get_ranges_sized(account, &path, ranges, known_object_size, blocks).await?
+    {
+        return Ok(v);
+    }
+    storage::get_ranges(account, &path, ranges).await
+}
+
 /// The tier that actually supplied a completed range, not a preflight cache
 /// membership guess (which can race eviction).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -451,6 +476,16 @@ async fn block_get_ranges(
     ranges: &[Range<u64>],
     blocks: Option<&file_data::block::BlockCache>,
 ) -> Result<Option<Vec<Bytes>>> {
+    block_get_ranges_sized(account, file, ranges, None, blocks).await
+}
+
+async fn block_get_ranges_sized(
+    account: &str,
+    file: &str,
+    ranges: &[Range<u64>],
+    known_object_size: Option<u64>,
+    blocks: Option<&file_data::block::BlockCache>,
+) -> Result<Option<Vec<Bytes>>> {
     let total = ranges.iter().map(|r| r.end.saturating_sub(r.start)).sum();
     let Some(blocks) = block_tier(blocks, file, total) else {
         return Ok(None);
@@ -458,7 +493,7 @@ async fn block_get_ranges(
     let fetch = block_fetcher(account.to_string(), file.to_string());
     Ok(Some(
         blocks
-            .read_through_many(file, ranges, None, &fetch)
+            .read_through_many_sized(file, ranges, known_object_size, None, &fetch)
             .await?
             .bytes,
     ))

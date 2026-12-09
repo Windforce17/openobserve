@@ -24,7 +24,7 @@ use super::simplify;
 use crate::{
     datafusion::vix_format::VixCoreFormat,
     index::{Condition, IndexCondition},
-    vix::{RawVixResult, evaluate_vix_index, evaluate_vix_index_with_empty_topn},
+    vix::{RawVixResult, evaluate_vix_index, evaluate_vix_index_with_flags},
 };
 
 fn eq(field: &str, value: &str) -> Condition {
@@ -98,7 +98,7 @@ fn eval(
     mode: Option<IndexOptimizeMode>,
 ) -> anyhow::Result<RawVixResult> {
     let simplified = simplify(reader, original, enabled);
-    evaluate_vix_index_with_empty_topn(
+    evaluate_vix_index_with_flags(
         "absent-or-test",
         reader,
         simplified.as_ref().unwrap_or(original),
@@ -109,6 +109,7 @@ fn eval(
         None,
         None,
         true,
+        enabled,
     )
 }
 
@@ -428,7 +429,7 @@ fn absent_or_runtime_switch() {
                 "vix::absent_or::tests::absent_or_runtime_switch",
                 "--nocapture",
             ])
-            .env(CHILD, value.unwrap_or("false"))
+            .env(CHILD, value.unwrap_or("true"))
             .env_remove(KEY);
         if let Some(value) = value {
             command.env(KEY, value);
@@ -563,4 +564,459 @@ fn absent_or_old_metadata_oversize_and_tokens_fail_open() {
     assert!(!reader.has_term_capability("a"));
     assert!(reader.fts_fields().contains("a"));
     assert!(simplify(&reader, &original, true).is_none());
+}
+
+#[tokio::test]
+async fn mixed_or_with_str_match_body_and_numeric_ids_prunes_and_matches_correctly() {
+    use arrow::datatypes::SchemaRef;
+
+    let build_file = |rows: Vec<(i64, &str, Option<&str>, &str)>, int_user_id: Option<Vec<i64>>| {
+        let ts = Arc::new(Int64Array::from(
+            rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+        )) as ArrayRef;
+        let svc = Arc::new(StringArray::from(
+            rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+        )) as ArrayRef;
+        let body = Arc::new(StringArray::from(
+            rows.iter().map(|r| r.3).collect::<Vec<_>>(),
+        )) as ArrayRef;
+        let (schema, arrays): (SchemaRef, Vec<ArrayRef>) = if let Some(ints) = int_user_id {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("_timestamp", DataType::Int64, false),
+                Field::new("service_name", DataType::Utf8, true),
+                Field::new("subscription.metadata.user_id", DataType::Int64, true),
+                Field::new("body", DataType::Utf8, true),
+            ]));
+            (schema, vec![ts, svc, Arc::new(Int64Array::from(ints)), body])
+        } else if rows.iter().any(|r| r.2.is_some()) {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("_timestamp", DataType::Int64, false),
+                Field::new("service_name", DataType::Utf8, true),
+                Field::new("subscription.metadata.user_id", DataType::Utf8, true),
+                Field::new("body", DataType::Utf8, true),
+            ]));
+            let uids = Arc::new(StringArray::from(
+                rows.iter().map(|r| r.2).collect::<Vec<_>>(),
+            )) as ArrayRef;
+            (schema, vec![ts, svc, uids, body])
+        } else {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("_timestamp", DataType::Int64, false),
+                Field::new("service_name", DataType::Utf8, true),
+                Field::new("body", DataType::Utf8, true),
+            ]));
+            (schema, vec![ts, svc, body])
+        };
+        let batch = RecordBatch::try_new(Arc::clone(&schema), arrays).unwrap();
+        let sources: Vec<String> = rows
+            .iter()
+            .map(|r| {
+                format!(
+                    r#"{{"_timestamp":{},"service_name":"{}","body":"{}"}}"#,
+                    r.0, r.1, r.3
+                )
+            })
+            .collect();
+        let source_arr = StringArray::from(sources);
+        let mut writer = VixWriter::new(
+            &schema,
+            VixWriterOptions {
+                fts_field_names: vec!["body".to_string()],
+                columns_complete: true,
+                ..Default::default()
+            },
+            false,
+        );
+        writer
+            .push_batch_with_source(&batch, &source_arr, None)
+            .unwrap();
+        let (data, index) = writer.finish().unwrap();
+        VixReader::open_with_index(Bytes::from(data), index.map(Bytes::from)).unwrap()
+    };
+
+    // Exact prod Top-4 SQL shape:
+    // service_name AND (numeric user_id OR email OR customer_id OR str_match(body, numeric_id))
+    let prod_like_cond = IndexCondition {
+        conditions: vec![
+            eq("service_name", "billing-service"),
+            Condition::Or(vec![
+                eq("subscription.metadata.user_id", "100000000000000001"),
+                eq("invoice.customer_email", "user@example.invalid"),
+                eq("subscription.customer.id", "cus_test_000001"),
+                Condition::StrMatch("body".into(), "100000000000000001".into(), true),
+            ]),
+        ],
+    };
+
+    // Case 1: All 3 metadata fields are Absent, body does NOT contain needle -> pruned to 0 rows!
+    let miss_reader = build_file(
+        vec![
+            (1, "billing-service", None, "regular billing log"),
+            (2, "billing-service", None, "another unrelated event"),
+        ],
+        None,
+    );
+    let RawVixResult::Bitmap {
+        bitmap,
+        has_skipped,
+        ..
+    } = evaluate_vix_index_with_flags(
+        "billing-miss",
+        &miss_reader,
+        &prod_like_cond,
+        None,
+        (0, 10),
+        true,
+        None,
+        None,
+        Some(&["body".to_string()]),
+        true,
+        true,
+    )
+    .unwrap()
+    else {
+        panic!("expected Bitmap");
+    };
+    assert_eq!(bitmap.count_set_bits(), 0, "miss file must be eliminated");
+    assert!(has_skipped, "str_match on Tokens field stays a superset");
+
+    // Case 2: All 3 metadata fields Absent, body contains needle as substring -> matches row 1!
+    let body_hit_reader = build_file(
+        vec![
+            (1, "billing-service", None, "unrelated"),
+            (2, "billing-service", None, "uid_100000000000000001_done"),
+            (3, "other-svc", None, "uid_100000000000000001_done"),
+        ],
+        None,
+    );
+    let RawVixResult::Bitmap {
+        bitmap,
+        has_skipped,
+        ..
+    } = evaluate_vix_index_with_flags(
+        "billing-body-hit",
+        &body_hit_reader,
+        &prod_like_cond,
+        None,
+        (0, 10),
+        true,
+        None,
+        None,
+        Some(&["body".to_string()]),
+        true,
+        true,
+    )
+    .unwrap()
+    else {
+        panic!("expected Bitmap");
+    };
+    assert!(has_skipped);
+    assert_eq!(bitmap.count_set_bits(), 1);
+    assert!(bitmap.value(1));
+
+    // Case 3: subscription.metadata.user_id IS present as Utf8 string -> matches row 0!
+    let str_uid_reader = build_file(
+        vec![
+            (1, "billing-service", Some("100000000000000001"), "webhook ok"),
+            (2, "billing-service", Some("999"), "webhook ok"),
+        ],
+        None,
+    );
+    let RawVixResult::Bitmap { bitmap, .. } = evaluate_vix_index_with_flags(
+        "billing-str-uid",
+        &str_uid_reader,
+        &prod_like_cond,
+        None,
+        (0, 10),
+        true,
+        None,
+        None,
+        Some(&["body".to_string()]),
+        true,
+        true,
+    )
+    .unwrap()
+    else {
+        panic!("expected Bitmap");
+    };
+    assert_eq!(bitmap.count_set_bits(), 1);
+    assert!(bitmap.value(0));
+
+    // Case 4: subscription.metadata.user_id IS present as Int64 (schema drift!) ->
+    // tagged numeric superset probe MUST still match row 0, never drop it!
+    let int_uid_reader = build_file(
+        vec![
+            (1, "billing-service", None, "webhook ok"),
+            (2, "billing-service", None, "webhook ok"),
+        ],
+        Some(vec![100000000000000001, 12345]),
+    );
+    let RawVixResult::Bitmap {
+        bitmap,
+        has_skipped,
+        ..
+    } = evaluate_vix_index_with_flags(
+        "billing-int-uid-drift",
+        &int_uid_reader,
+        &prod_like_cond,
+        None,
+        (0, 10),
+        true,
+        None,
+        None,
+        Some(&["body".to_string()]),
+        true,
+        true,
+    )
+    .unwrap()
+    else {
+        panic!("expected Bitmap");
+    };
+    assert!(has_skipped);
+    assert_eq!(bitmap.count_set_bits(), 1);
+    assert!(bitmap.value(0));
+
+    // Case 5: Mixed Term + Tokens OR with NO absent fields works even when absent-OR pruning is off!
+    let term_plus_tokens = IndexCondition {
+        conditions: vec![Condition::Or(vec![
+            eq("service_name", "billing-service"),
+            Condition::StrMatch("body".into(), "magic_token_99".into(), true),
+        ])],
+    };
+    let mix_reader = build_file(
+        vec![
+            (1, "other-svc", None, "nothing here"),
+            (2, "other-svc", None, "prefix_magic_token_99_suffix"),
+            (3, "billing-service", None, "plain"),
+        ],
+        None,
+    );
+    let RawVixResult::Bitmap {
+        bitmap,
+        has_skipped,
+        ..
+    } = evaluate_vix_index_with_flags(
+        "term-plus-tokens",
+        &mix_reader,
+        &term_plus_tokens,
+        None,
+        (0, 10),
+        true,
+        None,
+        None,
+        Some(&["body".to_string()]),
+        true,
+        false,
+    )
+    .unwrap()
+    else {
+        panic!("expected Bitmap");
+    };
+    assert!(has_skipped);
+    assert_eq!(bitmap.count_set_bits(), 2);
+    assert!(!bitmap.value(0));
+    assert!(bitmap.value(1));
+    assert!(bitmap.value(2));
+}
+
+#[test]
+fn per_arm_or_fails_open_on_oversize_skips_and_non_finite_scalar_literals() {
+    let (data, index) = fixture(true, false, false);
+    let no_echo = Bytes::from(
+        vortex_index::test_support::strip_property_for_tests(&index, "data_footer_v1").unwrap(),
+    );
+    let oversize = Bytes::from(
+        vortex_index::test_support::repack_properties(&data, |properties| {
+            properties.retain(|(key, _)| key != "oversize_skips");
+            properties.push(("oversize_skips".into(), "{\"a\":1}".into()));
+            Ok(())
+        })
+        .unwrap(),
+    );
+    let oversize_reader = VixReader::open_with_index(oversize, Some(no_echo)).unwrap();
+    assert_eq!(oversize_reader.field_oversize_skips("a"), 1);
+
+    // All-Term OR with oversize skips on one arm must fail open.
+    let all_term_or = condition(vec![eq("a", "x"), eq("b", "x")]);
+    let err = evaluate_vix_index_with_flags(
+        "oversize-all-term-or",
+        &oversize_reader,
+        &all_term_or,
+        None,
+        (0, 10),
+        true,
+        None,
+        None,
+        None,
+        true,
+        true,
+    )
+    .unwrap_err();
+    assert!(err.is::<crate::index::AllConditionsSkipped>(), "{err:#}");
+
+    // Mixed Absent + oversize-skipped Term OR must also fail open.
+    let absent_plus_oversize = condition(vec![eq("a", "x"), eq("ghost", "x")]);
+    let err = evaluate_vix_index_with_flags(
+        "oversize-absent-or",
+        &oversize_reader,
+        &absent_plus_oversize,
+        None,
+        (0, 10),
+        true,
+        None,
+        None,
+        None,
+        true,
+        true,
+    )
+    .unwrap_err();
+    assert!(err.is::<crate::index::AllConditionsSkipped>(), "{err:#}");
+
+    // Non-finite scalar literal ("NaN", "inf") on a Term arm paired with an Absent arm must fail open.
+    let clean_reader = VixReader::open_with_index(data, Some(index)).unwrap();
+    for lit in ["NaN", "inf", "-inf", "Infinity"] {
+        let cond = condition(vec![eq("a", lit), eq("ghost", "x")]);
+        let err = evaluate_vix_index_with_flags(
+            "non-finite-or",
+            &clean_reader,
+            &cond,
+            None,
+            (0, 10),
+            true,
+            None,
+            None,
+            None,
+            true,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err.is::<crate::index::AllConditionsSkipped>(),
+            "{lit}: {err:#}"
+        );
+    }
+}
+
+#[test]
+fn per_arm_or_guards_tokens_like_scalar_drift_supports_numeric_cmp_and_deep_chain() {
+    // Build a file with an FTS `body` column and an Int64 `uid` column.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("_timestamp", DataType::Int64, false),
+        Field::new("uid", DataType::Int64, true),
+        Field::new("body", DataType::Utf8, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![42, 99])) as ArrayRef,
+            Arc::new(StringArray::from(vec!["hello world", "magic_token_99"])) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    let sources = StringArray::from(vec![
+        r#"{"_timestamp":1,"uid":42,"body":"hello world"}"#,
+        r#"{"_timestamp":2,"uid":99,"body":"magic_token_99"}"#,
+    ]);
+    let mut writer = VixWriter::new(
+        &schema,
+        VixWriterOptions {
+            fts_field_names: vec!["body".to_string()],
+            columns_complete: true,
+            ..Default::default()
+        },
+        false,
+    );
+    writer.push_batch_with_source(&batch, &sources, None).unwrap();
+    let (data, index) = writer.finish().unwrap();
+    let reader = VixReader::open_with_index(Bytes::from(data), index.map(Bytes::from)).unwrap();
+
+    // 1. `LIKE '%123%'` on a Tokens field inside OR must fail open just like standalone LIKE.
+    let scalar_like_or = condition(vec![
+        eq("ghost", "x"),
+        Condition::Like("body".into(), "%123%".into()),
+    ]);
+    let err = evaluate_vix_index_with_flags(
+        "tokens-like-scalar",
+        &reader,
+        &scalar_like_or,
+        None,
+        (0, 10),
+        true,
+        None,
+        None,
+        Some(&["body".to_string()]),
+        true,
+        true,
+    )
+    .unwrap_err();
+    assert!(err.is::<crate::index::AllConditionsSkipped>(), "{err:#}");
+
+    // 2. Positive NumericCmp inside OR matches present Int64 arm and drops absent arm.
+    let num_or = condition(vec![
+        Condition::NumericCmp(
+            "uid".into(),
+            vec!["42".into()],
+            false,
+            crate::index::NumericKind::Int,
+        ),
+        Condition::NumericCmp(
+            "ghost_uid".into(),
+            vec!["999".into()],
+            false,
+            crate::index::NumericKind::Int,
+        ),
+        Condition::StrMatch("body".into(), "magic_token_99".into(), true),
+    ]);
+    let RawVixResult::Bitmap {
+        bitmap,
+        has_skipped,
+        ..
+    } = evaluate_vix_index_with_flags(
+        "numeric-cmp-or",
+        &reader,
+        &num_or,
+        None,
+        (0, 10),
+        true,
+        None,
+        None,
+        Some(&["body".to_string()]),
+        true,
+        true,
+    )
+    .unwrap()
+    else {
+        panic!("expected Bitmap");
+    };
+    assert!(has_skipped);
+    assert_eq!(bitmap.count_set_bits(), 2);
+    assert!(bitmap.value(0));
+    assert!(bitmap.value(1));
+
+    // 3. Wide OR exceeding MAX_PER_ARM_OR_ARMS (1024) fails open to AllConditionsSkipped.
+    let wide_arms: Vec<Condition> = (0..1025)
+        .map(|i| eq(&format!("ghost_{i}"), "x"))
+        .chain(std::iter::once(Condition::StrMatch(
+            "body".into(),
+            "magic_token_99".into(),
+            true,
+        )))
+        .collect();
+    let wide_cond = condition(wide_arms);
+    let err = evaluate_vix_index_with_flags(
+        "wide-or-over-cap",
+        &reader,
+        &wide_cond,
+        None,
+        (0, 10),
+        true,
+        None,
+        None,
+        None,
+        true,
+        true,
+    )
+    .unwrap_err();
+    assert!(err.is::<crate::index::AllConditionsSkipped>(), "{err:#}");
 }

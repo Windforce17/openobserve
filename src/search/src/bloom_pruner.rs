@@ -50,7 +50,8 @@ use config::{
 };
 use futures::stream::{self, StreamExt};
 use infra::bloom::{
-    BLOOM_CAPABILITY_CACHE, BLOOM_FOOTER_CACHE, BloomCapabilityCache, BloomReader,
+    BLOOM_BODY_CACHE, BLOOM_CAPABILITY_CACHE, BLOOM_FOOTER_CACHE, BloomBodyCache,
+    BloomCapabilityCache, BloomReader,
     path::bloom_path,
     sbbf::{BLOCK_BYTES, check_block_with_mask, mask_from_hash},
 };
@@ -115,12 +116,16 @@ enum FetchError {
 
 /// Outer concurrency cap on `.bf` buckets processed in parallel.
 ///
-/// Mirrors the index search path (`storage.rs`): use the same
-/// `query_thread_num` knob (defaults to `cpu_num * 4` in cluster mode,
-/// `cpu_num` in local). No hardcoded constant — large multi-day
-/// trace_id lookups need to fan out far beyond 32 buckets.
+/// Decoupled from `query_thread_num` (which stays CPU-proportional) so
+/// multi-day queries touching 1,000+ `.bf` hour groups can overlap remote
+/// object-store latency just like VIX evaluation (`ZO_BLOOM_FETCH_CONCURRENCY`).
 fn bloom_prefetch_concurrency() -> usize {
-    config::get_config().limit.query_thread_num.max(1)
+    let cfg = config::get_config();
+    if cfg.limit.bloom_fetch_concurrency > 0 {
+        cfg.limit.bloom_fetch_concurrency
+    } else {
+        cfg.limit.query_thread_num.max(1)
+    }
 }
 
 /// Prune `files` against the bloom-decidable parts of `index_condition`,
@@ -313,7 +318,8 @@ pub async fn prune(
     let mut per_file_match: HashMap<usize, Vec<Vec<bool>>> = HashMap::new();
     // (file_idx, pred_idx) pairs a v2 footer decided by presence (B2)
     let mut absent_pairs: HashSet<(usize, usize)> = HashSet::new();
-    for (_, result) in &results {
+    let mut failed_groups: HashSet<Group> = HashSet::new();
+    for (group, result) in &results {
         match result {
             GroupResult::NoInfo => {}
             GroupResult::Ok { outcomes, absent } => {
@@ -329,6 +335,7 @@ pub async fn prune(
                 absent_pairs.extend(absent.iter().copied());
             }
             GroupResult::Err(path, e) => {
+                failed_groups.insert(group.clone());
                 log::warn!(
                     "[trace_id {trace_id}] search->bloom: group `{path}` failed: {e}; keeping its files"
                 );
@@ -369,8 +376,17 @@ pub async fn prune(
         let matches = match per_file_match.get(&idx) {
             Some(m) => m,
             None => {
-                // Bucket failed entirely → keep.
-                kept_bucket_failed += 1;
+                // Distinguish a genuine group fetch/parse error from a group
+                // that simply had no section or presence info for the queried
+                // predicates (e.g. `GroupResult::NoInfo` or empty `Ok`).
+                let is_failed = date_for[idx]
+                    .as_ref()
+                    .is_some_and(|d| failed_groups.contains(&(d.clone(), f.meta.bloom_ver)));
+                if is_failed {
+                    kept_bucket_failed += 1;
+                } else {
+                    kept_no_info += 1;
+                }
                 kept.push(f);
                 continue;
             }
@@ -498,19 +514,6 @@ async fn run_group_with_reader(
     // Step 2: one block-ROW per (predicate, value) — shared across all files
     // in this group. This is the transposed-layout win: O(predicate×value)
     // reads per group instead of O(files).
-    struct RowPlan {
-        pred_idx: usize,
-        /// `Some(vi)` = value probe; `None` = a #48 guard probe (does this
-        /// file's composite cover `pred_idx`'s field at all?).
-        value_idx: Option<usize>,
-        range: std::ops::Range<u64>,
-        /// SBBF bit-mask for this value, computed once and reused for every
-        /// file's block in the row (the mask depends only on the hash, which
-        /// is identical across all files in the group).
-        mask: [u32; 8],
-        /// Whether this fallback row probes the COMPOSITE section.
-        composite_row: bool,
-    }
     let composite_section = vortex_index::bloom::COMPOSITE_BLOOM_FIELD;
     let mut rows: Vec<RowPlan> = Vec::new();
     let mut guard_buf = Vec::new();
@@ -621,23 +624,29 @@ async fn run_group_with_reader(
         };
     }
 
-    // Step 3: fetch the rows. One contiguous range each (M×32 bytes), batched
-    // into a single `get_ranges` call. For the canonical single-value query
-    // this is exactly ONE remote read for the whole group.
-    let ranges: Vec<std::ops::Range<u64>> = rows.iter().map(|r| r.range.clone()).collect();
-    let fetched = match infra::cache::storage::get_ranges(account, &path.into(), &ranges).await {
+    // Step 3: resolve the rows through the in-memory `.bf` body cache,
+    // coalescing multi-value lookups in small/dense sections into one
+    // contiguous section read and passing the known `.bf` file size to
+    // `BlockCache` to avoid the cold 2-RTT serial size probe.
+    let known_size = (reader.file_size() > 0).then_some(reader.file_size());
+    let fetched = match resolve_rows_with_cache(
+        account,
+        path,
+        reader,
+        predicates,
+        &rows,
+        &BLOOM_BODY_CACHE,
+        bloom_effective_block_size(),
+        |ranges| async move {
+            infra::cache::storage::get_ranges_sized(account, &path.into(), &ranges, known_size)
+                .await
+        },
+    )
+    .await
+    {
         Ok(v) => v,
-        Err(e) => return GroupResult::Err(path.to_string(), FetchError::Store(e)),
+        Err(e) => return GroupResult::Err(path.to_string(), e),
     };
-    if fetched.len() != rows.len() {
-        return GroupResult::Err(
-            path.to_string(),
-            FetchError::RowMismatch {
-                expected: rows.len(),
-                got: fetched.len(),
-            },
-        );
-    }
 
     // Step 4: for each file, slice its column out of each fetched row and run
     // the 8-bit check. A file whose column is absent from a row's section
@@ -715,6 +724,280 @@ async fn run_group_with_reader(
     }
 
     GroupResult::Ok { outcomes, absent }
+}
+
+/// One block-row lookup inside a `.bf` group.
+struct RowPlan {
+    pred_idx: usize,
+    /// `Some(vi)` = value probe; `None` = a #48 guard probe (does this
+    /// file's composite cover `pred_idx`'s field at all?).
+    value_idx: Option<usize>,
+    range: std::ops::Range<u64>,
+    /// SBBF bit-mask for this value, computed once and reused for every
+    /// file's block in the row (the mask depends only on the hash, which
+    /// is identical across all files in the group).
+    mask: [u32; 8],
+    /// Whether this fallback row probes the COMPOSITE section.
+    composite_row: bool,
+}
+
+enum PlannedFetch {
+    WholeSection {
+        sec_range: std::ops::Range<u64>,
+        row_indices: Vec<usize>,
+    },
+    SingleRow {
+        range: std::ops::Range<u64>,
+        row_indices: Vec<usize>,
+    },
+}
+
+/// Upper bound on a `.bf` field section eligible for adaptive whole-section
+/// coalescing. Larger sections still use per-row ranged reads.
+const BLOOM_WHOLE_SECTION_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Small-section threshold: when a query probes at least 4 distinct rows in a
+/// section of at most this size, a single contiguous read beats 4+ S3 range
+/// GETs even if aligned block math is slightly below 50%.
+const BLOOM_WHOLE_SECTION_SMALL_MAX_BYTES: u64 = 256 * 1024;
+
+/// Effective cache-block granularity used to estimate whether coalescing into
+/// one contiguous whole-section read saves I/O over fetching disjoint rows.
+fn bloom_effective_block_size() -> u64 {
+    let cfg = config::get_config();
+    if cfg.disk_cache.block_enabled && cfg.disk_cache.block_size > 0 {
+        cfg.disk_cache.block_size as u64
+    } else {
+        16 * 1024
+    }
+}
+
+/// Resolve `rows` in order via `body_cache`, adaptively coalescing dense or
+/// multi-row misses within a `.bf` field section into a single contiguous
+/// section read to eliminate `BlockCache` 16/64 KiB write amplification.
+#[allow(clippy::too_many_arguments)]
+async fn resolve_rows_with_cache<F, Fut>(
+    account: &str,
+    path: &str,
+    reader: &BloomReader,
+    predicates: &[Predicate],
+    rows: &[RowPlan],
+    body_cache: &BloomBodyCache,
+    block_size: u64,
+    fetch_ranges: F,
+) -> Result<Vec<bytes::Bytes>, FetchError>
+where
+    F: FnOnce(Vec<std::ops::Range<u64>>) -> Fut,
+    Fut: std::future::Future<Output = object_store::Result<Vec<bytes::Bytes>>>,
+{
+    let composite_section = vortex_index::bloom::COMPOSITE_BLOOM_FIELD;
+    let bs = block_size.max(1);
+    let mut resolved: Vec<Option<bytes::Bytes>> = vec![None; rows.len()];
+
+    // Group row indices by section name while keeping deterministic order.
+    let mut by_section: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut section_order: Vec<&str> = Vec::new();
+    for (ri, r) in rows.iter().enumerate() {
+        let sec = if r.composite_row {
+            composite_section
+        } else {
+            predicates[r.pred_idx].field.as_str()
+        };
+        if !by_section.contains_key(sec) {
+            section_order.push(sec);
+        }
+        by_section.entry(sec).or_default().push(ri);
+    }
+
+    let mut planned: Vec<PlannedFetch> = Vec::new();
+    let mut fetch_vec: Vec<std::ops::Range<u64>> = Vec::new();
+
+    for sec in section_order {
+        let row_indices = &by_section[sec];
+        let sec_range = reader.section_range(sec);
+
+        // 1. Deduplicate ranges within this section first so colliding hashes
+        //    look up and fetch once, then do ONE batched lock acquisition on
+        //    `body_cache` for the whole section plus all unique rows.
+        let mut by_range: HashMap<(u64, u64), Vec<usize>> = HashMap::new();
+        let mut all_unique_ranges: Vec<std::ops::Range<u64>> = Vec::new();
+        for &ri in row_indices {
+            let r = &rows[ri].range;
+            let key = (r.start, r.end);
+            if !by_range.contains_key(&key) {
+                all_unique_ranges.push(r.clone());
+            }
+            by_range.entry(key).or_default().push(ri);
+        }
+
+        let (sec_hit, row_hits) = body_cache.get_section_or_rows(
+            account,
+            path,
+            sec_range.clone(),
+            &all_unique_ranges,
+        );
+
+        // 2. Whole-section cache hit serves every row in-bounds at zero I/O.
+        if let (Some(sr), Some(sec_bytes)) = (&sec_range, sec_hit) {
+            let mut all_ok = true;
+            for &ri in row_indices {
+                let r = &rows[ri].range;
+                if r.start >= sr.start && r.end <= sr.end {
+                    let s = (r.start - sr.start) as usize;
+                    let e = (r.end - sr.start) as usize;
+                    resolved[ri] = Some(sec_bytes.slice(s..e));
+                } else {
+                    all_ok = false;
+                }
+            }
+            if all_ok {
+                continue;
+            }
+        }
+
+        // 3. Apply per-row cache hits and collect the remaining missed ranges.
+        let mut missed: Vec<usize> = Vec::new();
+        let mut unique_ranges: Vec<std::ops::Range<u64>> = Vec::new();
+        for (r, hit) in all_unique_ranges.into_iter().zip(row_hits) {
+            let Some(ris) = by_range.get(&(r.start, r.end)) else {
+                continue;
+            };
+            let remaining: Vec<usize> = ris
+                .iter()
+                .copied()
+                .filter(|&ri| resolved[ri].is_none())
+                .collect();
+            if remaining.is_empty() {
+                continue;
+            }
+            if let Some(row_bytes) = hit {
+                for ri in remaining {
+                    resolved[ri] = Some(row_bytes.clone());
+                }
+            } else {
+                missed.extend(remaining);
+                unique_ranges.push(r);
+            }
+        }
+        if missed.is_empty() {
+            continue;
+        }
+
+        // 4. Adaptive whole-section coalescing: when the aligned cache-block
+        //    footprint of disjoint row reads approaches the whole section size
+        //    (or 4+ rows hit a <= 256 KiB section), read the section in 1 GET.
+        //    For a single-value miss, only promote to whole-section when one
+        //    aligned block already covers the entire section and the body cache
+        //    can retain it (zero extra remote bytes, warms future values).
+        let coalesce_whole = sec_range.as_ref().is_some_and(|sr| {
+            let sec_len = sr.end.saturating_sub(sr.start);
+            if sec_len == 0 || sec_len > BLOOM_WHOLE_SECTION_MAX_BYTES {
+                return false;
+            }
+            if !missed
+                .iter()
+                .all(|&ri| rows[ri].range.start >= sr.start && rows[ri].range.end <= sr.end)
+            {
+                return false;
+            }
+            let mut unique_blocks: HashSet<u64> = HashSet::new();
+            for r in &unique_ranges {
+                if r.start < r.end {
+                    let b0 = r.start / bs;
+                    let b1 = r.end.div_ceil(bs);
+                    for b in b0..b1 {
+                        unique_blocks.insert(b);
+                    }
+                }
+            }
+            let est_block_bytes = (unique_blocks.len() as u64).saturating_mul(bs);
+            if unique_ranges.len() == 1 {
+                body_cache.enabled()
+                    && sec_len <= body_cache.max_entry_bytes() as u64
+                    && est_block_bytes >= sec_len
+            } else {
+                est_block_bytes.saturating_mul(2) >= sec_len
+                    || (unique_ranges.len() >= 4 && sec_len <= BLOOM_WHOLE_SECTION_SMALL_MAX_BYTES)
+            }
+        });
+
+        if coalesce_whole {
+            let sr = sec_range.unwrap();
+            fetch_vec.push(sr.clone());
+            planned.push(PlannedFetch::WholeSection {
+                sec_range: sr,
+                row_indices: missed,
+            });
+        } else {
+            unique_ranges.sort_by_key(|r| (r.start, r.end));
+            for r in unique_ranges {
+                let ris = by_range.remove(&(r.start, r.end)).unwrap_or_default();
+                fetch_vec.push(r.clone());
+                planned.push(PlannedFetch::SingleRow {
+                    range: r,
+                    row_indices: ris,
+                });
+            }
+        }
+    }
+
+    if !planned.is_empty() {
+        let fetched = fetch_ranges(fetch_vec).await.map_err(FetchError::Store)?;
+        if fetched.len() != planned.len() {
+            return Err(FetchError::RowMismatch {
+                expected: planned.len(),
+                got: fetched.len(),
+            });
+        }
+        for (item, bytes) in planned.into_iter().zip(fetched) {
+            match item {
+                PlannedFetch::WholeSection {
+                    sec_range,
+                    row_indices,
+                } => {
+                    let expected = (sec_range.end - sec_range.start) as usize;
+                    if bytes.len() != expected {
+                        return Err(FetchError::RowMismatch {
+                            expected,
+                            got: bytes.len(),
+                        });
+                    }
+                    body_cache.put(account, path, sec_range.start, sec_range.end, bytes.clone());
+                    for ri in row_indices {
+                        let r = &rows[ri].range;
+                        let s = (r.start - sec_range.start) as usize;
+                        let e = (r.end - sec_range.start) as usize;
+                        resolved[ri] = Some(bytes.slice(s..e));
+                    }
+                }
+                PlannedFetch::SingleRow { range, row_indices } => {
+                    let expected = (range.end - range.start) as usize;
+                    if bytes.len() != expected {
+                        return Err(FetchError::RowMismatch {
+                            expected,
+                            got: bytes.len(),
+                        });
+                    }
+                    body_cache.put(account, path, range.start, range.end, bytes.clone());
+                    for ri in row_indices {
+                        resolved[ri] = Some(bytes.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(rows.len());
+    for (ri, slot) in resolved.into_iter().enumerate() {
+        let Some(b) = slot else {
+            return Err(FetchError::RowMismatch {
+                expected: rows.len(),
+                got: ri,
+            });
+        };
+        out.push(b);
+    }
+    Ok(out)
 }
 
 /// Footer retrieval: parsed-footer cache → suffix-range GET + parse on miss.
@@ -3062,5 +3345,187 @@ mod tests {
             assert!(matches!(result, GroupResult::Err(..)));
             assert!(cache.get("", "bad.bf", "service_name").is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn resolve_rows_coalesces_multi_value_in_to_whole_section_and_caches_warm() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Build a `.bf` with 4 files and 256 blocks for `session_id` -> section size = 4 * 256 * 32 = 32 KiB.
+        let mut b = BloomBuilder::new();
+        for fid in 1u64..=4 {
+            let idx = b.begin_with_blocks(fid, "session_id", 256);
+            b.insert(idx, format!("sid_{fid}").as_bytes());
+        }
+        let blob = bytes::Bytes::from(BloomWriter::serialize(b.finish()).unwrap());
+        let reader = BloomReader::parse(&blob).unwrap();
+        assert_eq!(reader.file_size(), blob.len() as u64);
+        let sec_range = reader.section_range("session_id").unwrap();
+        assert_eq!(sec_range.end - sec_range.start, 4 * 256 * 32);
+
+        let values: Vec<String> = (0..50).map(|i| format!("sid_{i}")).collect();
+        let predicates = vec![Predicate {
+            field: "session_id".into(),
+            values: values.clone(),
+            composite_fallback: false,
+            legacy_admitted: true,
+        }];
+        let rows: Vec<RowPlan> = values
+            .iter()
+            .enumerate()
+            .map(|(vi, v)| {
+                let (range, hash) = reader.row_range("session_id", v.as_bytes()).unwrap();
+                RowPlan {
+                    pred_idx: 0,
+                    value_idx: Some(vi),
+                    range,
+                    mask: mask_from_hash(hash),
+                    composite_row: false,
+                }
+            })
+            .collect();
+
+        let body_cache = BloomBodyCache::new(4 * 1024 * 1024);
+        let fetch_calls = AtomicUsize::new(0);
+        let fetched_range_count = AtomicUsize::new(0);
+
+        // 1. Cold run: 50 values coalesce into ONE contiguous whole-section fetch.
+        let cold = resolve_rows_with_cache(
+            "default",
+            "files/default/bloom/default_logs/2026/12/08/10/100.bf",
+            &reader,
+            &predicates,
+            &rows,
+            &body_cache,
+            16 * 1024,
+            |ranges| {
+                fetch_calls.fetch_add(1, Ordering::Relaxed);
+                fetched_range_count.fetch_add(ranges.len(), Ordering::Relaxed);
+                let blob = blob.clone();
+                async move {
+                    assert_eq!(ranges.len(), 1, "expected 1 coalesced whole-section fetch");
+                    assert_eq!(ranges[0], sec_range);
+                    Ok(ranges
+                        .into_iter()
+                        .map(|r| blob.slice(r.start as usize..r.end as usize))
+                        .collect())
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(cold.len(), 50);
+        assert_eq!(fetch_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(fetched_range_count.load(Ordering::Relaxed), 1);
+        for (r, got) in rows.iter().zip(&cold) {
+            assert_eq!(*got, blob.slice(r.range.start as usize..r.range.end as usize));
+        }
+
+        // 2. Warm run with COMPLETELY NEW values in the same section: 0 storage fetches!
+        let new_values: Vec<String> = (100..150).map(|i| format!("sid_{i}")).collect();
+        let new_rows: Vec<RowPlan> = new_values
+            .iter()
+            .enumerate()
+            .map(|(vi, v)| {
+                let (range, hash) = reader.row_range("session_id", v.as_bytes()).unwrap();
+                RowPlan {
+                    pred_idx: 0,
+                    value_idx: Some(vi),
+                    range,
+                    mask: mask_from_hash(hash),
+                    composite_row: false,
+                }
+            })
+            .collect();
+        let warm = resolve_rows_with_cache(
+            "default",
+            "files/default/bloom/default_logs/2026/12/08/10/100.bf",
+            &reader,
+            &predicates,
+            &new_rows,
+            &body_cache,
+            16 * 1024,
+            |_ranges| async { panic!("warm whole-section hit must not call fetch_ranges") },
+        )
+        .await
+        .unwrap();
+        assert_eq!(warm.len(), 50);
+        for (r, got) in new_rows.iter().zip(&warm) {
+            assert_eq!(*got, blob.slice(r.range.start as usize..r.range.end as usize));
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_rows_keeps_single_row_for_sparse_probe_on_large_section_and_caches_row() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 8 files * 4096 blocks * 32 B = 1 MiB section: 1 sparse value (16 KiB block << 512 KiB)
+        // must fetch ONLY the 1 single row (256 B), NOT the whole 1 MiB section.
+        let mut b = BloomBuilder::new();
+        for fid in 1u64..=8 {
+            let idx = b.begin_with_blocks(fid, "user.id", 4096);
+            b.insert(idx, format!("u_{fid}").as_bytes());
+        }
+        let blob = bytes::Bytes::from(BloomWriter::serialize(b.finish()).unwrap());
+        let reader = BloomReader::parse(&blob).unwrap();
+        let (range, hash) = reader.row_range("user.id", b"u_1").unwrap();
+        assert_eq!(range.end - range.start, 8 * 32);
+
+        let predicates = vec![Predicate {
+            field: "user.id".into(),
+            values: vec!["u_1".into()],
+            composite_fallback: false,
+            legacy_admitted: true,
+        }];
+        let rows = vec![RowPlan {
+            pred_idx: 0,
+            value_idx: Some(0),
+            range: range.clone(),
+            mask: mask_from_hash(hash),
+            composite_row: false,
+        }];
+
+        let body_cache = BloomBodyCache::new(4 * 1024 * 1024);
+        let calls = AtomicUsize::new(0);
+        let cold = resolve_rows_with_cache(
+            "default",
+            "files/default/bloom/default_logs/2026/12/08/10/200.bf",
+            &reader,
+            &predicates,
+            &rows,
+            &body_cache,
+            16 * 1024,
+            |ranges| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                let blob = blob.clone();
+                let expected = range.clone();
+                async move {
+                    assert_eq!(ranges, vec![expected]);
+                    Ok(ranges
+                        .into_iter()
+                        .map(|r| blob.slice(r.start as usize..r.end as usize))
+                        .collect())
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(cold[0], blob.slice(range.start as usize..range.end as usize));
+
+        // Warm repeat of the same single value hits the per-row cache with 0 storage I/O.
+        let warm = resolve_rows_with_cache(
+            "default",
+            "files/default/bloom/default_logs/2026/12/08/10/200.bf",
+            &reader,
+            &predicates,
+            &rows,
+            &body_cache,
+            16 * 1024,
+            |_ranges| async { panic!("warm single-row hit must not call fetch_ranges") },
+        )
+        .await
+        .unwrap();
+        assert_eq!(warm, cold);
     }
 }

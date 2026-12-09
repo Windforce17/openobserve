@@ -2887,6 +2887,13 @@ pub struct Limit {
     )]
     pub vix_search_concurrency: usize,
     #[env_config(
+        name = "ZO_BLOOM_FETCH_CONCURRENCY",
+        default = 0,
+        help = "Max concurrent `.bf` group buckets fetched in parallel during bloom pruning. \
+                0 = auto: (cpu_num * 32).clamp(64, 512) in cluster mode, (cpu_num * 8).clamp(16, 128) in local mode."
+    )]
+    pub bloom_fetch_concurrency: usize,
+    #[env_config(
         name = "ZO_VIX_FETCH_TIMEOUT",
         default = 30, // seconds
         help = "Timeout in seconds for one .vix range fetch (footer/dictionary/postings/docs \
@@ -3500,6 +3507,14 @@ pub struct Limit {
     )]
     pub bloom_footer_cache_max_size: usize,
     #[env_config(
+        name = "ZO_BLOOM_BODY_CACHE_MAX_SIZE",
+        default = 256, // MB
+        help = "Maximum memory size in MB for `.bf` group bloom body cache (whole sections and block rows). \
+                `.bf` files are write-once immutable objects, so cached entries serve repeat and batched IN queries \
+                with zero disk or object-store I/O. 0 disables the in-memory body cache."
+    )]
+    pub bloom_body_cache_max_size: usize,
+    #[env_config(
         name = "ZO_VIX_FILE_BLOOM_CACHE_MAX_SIZE",
         default = 256, // MB
         help = "Maximum memory size in MB for per-file bloom filter sections kept in memory. Files that no group `.bf` covers yet are probed in their own sidecar; the first probe of a section reads it whole (one range) and later probes of that file read nothing. A section is not kept, and is read per block, when it is larger than 1/8 of this size or 1/8 of ZO_VIX_FETCH_MAX_BYTES, or when keeping it would release the section of a file probed within the last 60 seconds; otherwise the least recently probed files are released first. 0 keeps nothing: every probe reads the blocks it addresses."
@@ -3543,8 +3558,8 @@ pub struct Limit {
     pub vix_topn_empty_filter_first_enabled: bool,
     #[env_config(
         name = "ZO_VIX_ABSENT_OR_PRUNING_ENABLED",
-        default = false,
-        help = "Simplify positive equality/IN ORs per indexed file when its complete column list proves some fields absent and all remaining arms have raw-value term capability. No NOT, NULL tests, partial, token-only or bloom-only fields are rewritten. False preserves the original mixed-OR fallback; no writer or format change is required."
+        default = true,
+        help = "Evaluate positive ORs per arm per indexed file: drop provably absent arms when the file's column list is complete, narrow token-only arms (e.g. str_match on body) via FTS supersets, and guard scalar-like literals on present term fields. False disables dropping absent OR arms; no writer or format change is required."
     )]
     pub vix_absent_or_pruning_enabled: bool,
     #[env_config(
@@ -3775,7 +3790,7 @@ pub struct Compact {
     pub bloom_regroup_max_age_hours: i64,
     #[env_config(
         name = "ZO_COMPACT_BLOOM_MAX_CHUNKS",
-        default = 8,
+        default = 2,
         help = "When an hour carries more than this many stamped `.bf` versions, the build \
                 also folds the SMALL chunks (members <= ZO_COMPACT_BLOOM_CHUNK_FILES / 4, and \
                 every v1 chunk) into the new chunks and CAS-restamps their files; the \
@@ -4132,7 +4147,7 @@ pub struct DiskCache {
     /// at its 4,096 IOPS (~800 MB/s of fills, util 86-90%) during a cold
     /// 7-day point lookup, and the hit path's local preads behind those
     /// fills took 105-120 ms.
-    #[env_config(name = "ZO_DISK_CACHE_BLOCK_FILL_QUEUE_SIZE", default = 256)]
+    #[env_config(name = "ZO_DISK_CACHE_BLOCK_FILL_QUEUE_SIZE", default = 512)]
     pub block_fill_queue_size: usize,
 }
 
@@ -4805,6 +4820,14 @@ fn check_limit_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
         cfg.limit.vix_search_concurrency = (cpu_num * 16).clamp(64, 256);
     }
     cfg.limit.vix_search_concurrency = max(1, cfg.limit.vix_search_concurrency);
+    if cfg.limit.bloom_fetch_concurrency == 0 {
+        if cfg.common.local_mode {
+            cfg.limit.bloom_fetch_concurrency = (cpu_num * 8).clamp(16, 128);
+        } else {
+            cfg.limit.bloom_fetch_concurrency = (cpu_num * 32).clamp(64, 512);
+        }
+    }
+    cfg.limit.bloom_fetch_concurrency = max(1, cfg.limit.bloom_fetch_concurrency);
 
     if cfg.limit.file_download_thread_num == 0 {
         cfg.limit.file_download_thread_num = std::cmp::max(1, cpu_num / 2);
@@ -5574,6 +5597,11 @@ fn check_memory_config_with(cfg: &mut Config, mem_total: usize) -> Result<(), an
     } else {
         cfg.limit.bloom_footer_cache_max_size *= SIZE_IN_MB as usize;
     }
+    // MB to bytes; 0 stays 0 (in-memory `.bf` body cache disabled).
+    cfg.limit.bloom_body_cache_max_size = cfg
+        .limit
+        .bloom_body_cache_max_size
+        .saturating_mul(SIZE_IN_MB as usize);
     // MB to bytes; 0 stays 0 (no per-file bloom section is kept in memory).
     cfg.limit.vix_file_bloom_cache_max_size = cfg
         .limit
@@ -6604,7 +6632,7 @@ mod tests {
         assert_eq!(cfg.disk_cache.release_size, 256 * mib / 10 / 4);
         assert_eq!(
             cfg.disk_cache.block_fill_queue_size,
-            256 * mib,
+            512 * mib,
             "fill queue budget in bytes, not split per bucket"
         );
 
@@ -7549,6 +7577,25 @@ mod tests {
         assert_eq!(resolved(Some(1024)), 1024 * MIB);
     }
 
+    /// `ZO_BLOOM_BODY_CACHE_MAX_SIZE` is megabytes, on by default, and 0 stays 0.
+    #[test]
+    fn bloom_body_cache_size_is_megabytes_and_zero_stays_off() {
+        const MIB: usize = 1024 * 1024;
+        assert_eq!(Config::init().unwrap().limit.bloom_body_cache_max_size, 256);
+        let resolved = |megabytes: Option<usize>| {
+            let mut cfg = Config::init().unwrap();
+            cfg.limit.cpu_num = 8;
+            if let Some(megabytes) = megabytes {
+                cfg.limit.bloom_body_cache_max_size = megabytes;
+            }
+            check_memory_config_with(&mut cfg, 16 * 1024 * MIB).unwrap();
+            cfg.limit.bloom_body_cache_max_size
+        };
+        assert_eq!(resolved(None), 256 * MIB);
+        assert_eq!(resolved(Some(0)), 0);
+        assert_eq!(resolved(Some(512)), 512 * MIB);
+    }
+
     /// An overcommitted querier configuration (16 GiB container) resolved by the
     /// same checks startup runs: the ceilings sum to 19.96 GiB.
     #[test]
@@ -7605,6 +7652,7 @@ mod tests {
                 ("index_result_cache", 256 * MIB),
                 ("file_stat_cache", 819 * MIB),
                 ("bloom_footer_cache", 163 * MIB),
+                ("bloom_body_cache", 0),
                 ("file_bloom_cache", 256 * MIB),
                 ("segment_scan_pool", 2048 * MIB),
                 ("background_download", 1024 * MIB),
@@ -8452,7 +8500,7 @@ mod absent_or_config_tests {
     use super::Config;
 
     #[test]
-    fn absent_or_switch_is_strict_and_defaults_off() {
+    fn absent_or_switch_is_strict_and_defaults_on() {
         const KEY: &str = "ZO_VIX_ABSENT_OR_PRUNING_ENABLED";
         const CHILD: &str = "OO_ABSENT_OR_CONFIG_EXPECTED";
         if let Ok(expected) = std::env::var(CHILD) {
@@ -8463,7 +8511,7 @@ mod absent_or_config_tests {
             return;
         }
         for (value, expected) in [
-            (None, Some(false)),
+            (None, Some(true)),
             (Some("true"), Some(true)),
             (Some("false"), Some(false)),
             (Some("TRUE"), Some(true)),
@@ -8477,7 +8525,7 @@ mod absent_or_config_tests {
             child
                 .args([
                     "--exact",
-                    "config::absent_or_config_tests::absent_or_switch_is_strict_and_defaults_off",
+                    "config::absent_or_config_tests::absent_or_switch_is_strict_and_defaults_on",
                     "--nocapture",
                 ])
                 .env(CHILD, expected.unwrap_or(false).to_string())

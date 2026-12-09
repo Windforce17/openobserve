@@ -129,6 +129,8 @@ pub struct BloomReader {
     by_field: HashMap<String, FieldSection>,
     /// v2 group metadata; `None` for a v1 blob.
     group: Option<GroupFooter>,
+    /// Total size of the `.bf` object in bytes (known when parsed from suffix or whole blob).
+    file_size: u64,
 }
 
 /// Footer facts for one field, independent of a query's file subset and
@@ -267,6 +269,7 @@ impl BloomReader {
         Ok(Self {
             by_field,
             group: None,
+            file_size: total_size,
         })
     }
 
@@ -432,12 +435,18 @@ impl BloomReader {
                 complete,
                 column_count,
             }),
+            file_size: total as u64,
         })
     }
 
     /// True when this blob is a v2 footer carrying a presence block.
     pub fn is_v2(&self) -> bool {
         self.group.is_some()
+    }
+
+    /// Total size of the `.bf` object in bytes.
+    pub fn file_size(&self) -> u64 {
+        self.file_size
     }
 
     /// True when the group's column table lists `name` at all (i.e. at least
@@ -574,6 +583,21 @@ impl BloomReader {
         let row_bytes = section.file_count as u64 * BLOCK_BYTES as u64;
         let start = section.body_offset + bi * row_bytes;
         Some((start..start + row_bytes, h))
+    }
+
+    /// Contiguous byte range of a field section's entire transposed matrix
+    /// (`body_offset .. body_offset + num_blocks × file_count × 32`).
+    /// Returns `None` if `field` has no section or if its matrix is empty.
+    pub fn section_range(&self, field: &str) -> Option<Range<u64>> {
+        let section = self.by_field.get(field)?;
+        let len = (section.num_blocks as u64)
+            .checked_mul(section.file_count as u64)?
+            .checked_mul(BLOCK_BYTES as u64)?;
+        if len == 0 {
+            return None;
+        }
+        let end = section.body_offset.checked_add(len)?;
+        Some(section.body_offset..end)
     }
 
     /// Column index of `file_id` within `field`'s rows (None if absent).

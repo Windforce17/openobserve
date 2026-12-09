@@ -535,6 +535,20 @@ fn merge_ranges(ranges: impl Iterator<Item = Range<u64>>) -> Vec<Range<u64>> {
     merged
 }
 
+/// Coalesce sorted, disjoint block runs separated by at most the configured
+/// coalesce gap so nearby missing blocks issue one remote GET.
+fn coalesce_block_runs(runs: Vec<Range<u64>>, block_size: u64) -> Vec<Range<u64>> {
+    let gap_blocks = effective_coalesce_gap_bytes().div_ceil(block_size);
+    let mut merged: Vec<Range<u64>> = Vec::with_capacity(runs.len());
+    for run in runs {
+        match merged.last_mut() {
+            Some(last) if run.start.saturating_sub(last.end) <= gap_blocks => last.end = run.end,
+            _ => merged.push(run),
+        }
+    }
+    merged
+}
+
 fn overlap(a: &Range<u64>, b: &Range<u64>) -> u64 {
     a.end.min(b.end).saturating_sub(a.start.max(b.start))
 }
@@ -961,13 +975,15 @@ impl Entry {
     fn missing_runs(
         &self,
         block_ranges: &[Range<u64>],
-        covered: Option<&Range<u64>>,
+        covered: &[(Range<u64>, Bytes)],
     ) -> Vec<Range<u64>> {
         let state = self.state.lock();
         let mut runs: Vec<Range<u64>> = Vec::new();
         for range in merge_ranges(block_ranges.iter().cloned()) {
             for block in range {
-                if is_set(&state.bits, block) || covered.is_some_and(|c| c.contains(&block)) {
+                if is_set(&state.bits, block)
+                    || covered.iter().any(|(c, _)| c.contains(&block))
+                {
                     continue;
                 }
                 match runs.last_mut() {
@@ -977,15 +993,7 @@ impl Entry {
             }
         }
         drop(state);
-        let gap_blocks = effective_coalesce_gap_bytes().div_ceil(self.block_size);
-        let mut merged: Vec<Range<u64>> = Vec::with_capacity(runs.len());
-        for run in runs {
-            match merged.last_mut() {
-                Some(last) if run.start - last.end <= gap_blocks => last.end = run.end,
-                _ => merged.push(run),
-            }
-        }
-        merged
+        coalesce_block_runs(runs, self.block_size)
     }
 
     /// Mark `blocks` present after their bytes were written; returns the
@@ -1315,6 +1323,22 @@ impl BlockCache {
         owner: Option<Arc<dyn Send + Sync>>,
         fetch: &(dyn Fn(Range<u64>) -> FetchFuture + Sync),
     ) -> object_store::Result<BlockReads> {
+        self.read_through_many_sized(key, requested, None, owner, fetch)
+            .await
+    }
+
+    /// Like [`Self::read_through_many`], but when the caller already knows the
+    /// object's exact byte size (e.g. a `.bf` whose footer was just parsed),
+    /// a cold cache entry skips the serial first-block size probe and fetches
+    /// all missing blocks in one parallel wave.
+    pub async fn read_through_many_sized(
+        &self,
+        key: &str,
+        requested: &[Range<u64>],
+        known_object_size: Option<u64>,
+        owner: Option<Arc<dyn Send + Sync>>,
+        fetch: &(dyn Fn(Range<u64>) -> FetchFuture + Sync),
+    ) -> object_store::Result<BlockReads> {
         if requested.iter().any(|r| r.start > r.end) {
             return Err(crate::storage::Error::BadRange(key.to_string()).into());
         }
@@ -1339,6 +1363,69 @@ impl BlockCache {
         let mut remote_bytes = 0u64;
         let entry = match self.get_entry(key) {
             Some(entry) => entry,
+            None if known_object_size.is_some_and(|sz| sz > 0) => {
+                // Fetch all missing block runs in one parallel wave BEFORE
+                // inserting into `BlockCache`, so a 404/network error never
+                // leaves a 0-block ghost entry and a stale size hint never
+                // poisons `entry.object_size`.
+                let known_size = known_object_size.unwrap();
+                let ranges = clip_ranges(key, requested, known_size)?;
+                let wanted = merge_ranges(ranges.iter().filter(|r| !r.is_empty()).cloned());
+                if wanted.is_empty() {
+                    return Ok(BlockReads {
+                        bytes: vec![Bytes::new(); requested.len()],
+                        object_size: known_size,
+                        outcome: Outcome::Hit,
+                        remote_bytes: 0,
+                    });
+                }
+                let cold_runs = coalesce_block_runs(
+                    merge_ranges(wanted.iter().map(|r| r.start / bs..r.end.div_ceil(bs))),
+                    bs,
+                );
+                let fetches: Vec<FetchFuture> = cold_runs
+                    .iter()
+                    .map(|run| fetch(run.start * bs..(run.end * bs).min(known_size)))
+                    .collect();
+                let results: Vec<Fetched> = futures::stream::iter(fetches)
+                    .buffered(FILL_CONCURRENCY)
+                    .try_collect()
+                    .await?;
+                let mut size_mismatch = false;
+                for (run, fetched) in cold_runs.into_iter().zip(results) {
+                    if fetched.object_size != known_size {
+                        size_mismatch = true;
+                        break;
+                    }
+                    let expected = (run.end * bs).min(known_size) - run.start * bs;
+                    if fetched.bytes.len() as u64 != expected {
+                        return Err(short_response(key, expected, fetched.bytes.len()));
+                    }
+                    remote_bytes += expected;
+                    fills.push((run, fetched.bytes));
+                }
+                if size_mismatch {
+                    log::warn!(
+                        "[BlockCache] {key} known_object_size={known_size} disagreed with remote; retrying unsized"
+                    );
+                    return Box::pin(self.read_through_many(key, requested, owner, fetch)).await;
+                }
+                match self.insert_or_get(key, known_size) {
+                    Some(entry) => {
+                        if entry.object_size != known_size {
+                            fills.clear();
+                        }
+                        entry
+                    }
+                    None => {
+                        log::debug!(
+                            "[BlockCache] {key} unlink pending, serving remote without caching"
+                        );
+                        let plans = plan_ranges(&ranges, &fills, bs, known_size);
+                        return serve_remote(key, plans, known_size, remote_bytes, fetch).await;
+                    }
+                }
+            }
             None => {
                 // Cold object: the first fetch also tells us its size. Past the
                 // end the store clips the response (`as_range` semantics).
@@ -1376,8 +1463,7 @@ impl BlockCache {
             .iter()
             .map(|r| r.start / bs..r.end.div_ceil(bs))
             .collect();
-        let covered = fills.first().map(|(run, _)| run.clone());
-        let missing = entry.missing_runs(&wanted_blocks, covered.as_ref());
+        let missing = entry.missing_runs(&wanted_blocks, &fills);
         if !missing.is_empty() {
             // Futures are created eagerly: a lazy map over `&missing` held
             // across the await makes this future's type non-spawnable.
@@ -4035,6 +4121,92 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn read_through_many_sized_skips_cold_serial_probe_and_serves_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = cache_with_fill_budget(dir.path(), 1 << 30, 1 << 20);
+        let remote = Remote::new((4 * BS) as usize);
+        let fetch = remote.fetcher();
+        // Two nearby disjoint blocks (gap = 1 block <= COALESCE_GAP_BYTES) on a
+        // brand-new cold key: with known_object_size, the cold serial probe is
+        // skipped so plan_ranges coalesces blocks 0..3 into ONE single remote GET.
+        let ranges = [10..42, 2 * BS + 16..2 * BS + 48];
+        let reads = cache
+            .read_through_many_sized(KEY, &ranges, Some(4 * BS), None, &fetch)
+            .await
+            .unwrap();
+        assert_eq!(reads.outcome, Outcome::Miss);
+        assert_eq!(reads.object_size, 4 * BS);
+        assert_eq!(reads.remote_bytes, 3 * BS);
+        assert_eq!(remote.calls(), 1);
+        for (range, bytes) in ranges.iter().zip(&reads.bytes) {
+            assert_eq!(
+                *bytes,
+                remote.data.slice(range.start as usize..range.end as usize)
+            );
+        }
+        // Flush fill writers, then confirm the second read is a 100% cache hit (0 remote calls).
+        while cache.pending_fill_bytes() > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let warm = cache
+            .read_through_many_sized(KEY, &ranges, Some(4 * BS), None, &fetch)
+            .await
+            .unwrap();
+        assert_eq!(warm.outcome, Outcome::Hit);
+        assert_eq!(warm.remote_bytes, 0);
+        assert_eq!(remote.calls(), 1);
+        assert_eq!(warm.bytes, reads.bytes);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn read_through_many_sized_distant_cold_ranges_and_error_leaves_no_ghost() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = cache_with_fill_budget(dir.path(), 1 << 30, 1 << 20);
+        let far_block = effective_coalesce_gap_bytes().div_ceil(BS) + 2;
+        let total = (far_block + 2) * BS;
+        let remote = Remote::new(total as usize);
+        let fetch = remote.fetcher();
+        // Gap strictly larger than `effective_coalesce_gap_bytes()` -> 2 parallel
+        // GETs in one cold wave, with zero duplicate fetch of the second run.
+        let ranges = [10..42, far_block * BS + 16..far_block * BS + 48];
+        let reads = cache
+            .read_through_many_sized(KEY, &ranges, Some(total), None, &fetch)
+            .await
+            .unwrap();
+        assert_eq!(reads.outcome, Outcome::Miss);
+        assert_eq!(reads.remote_bytes, 2 * BS);
+        assert_eq!(remote.calls(), 2);
+        for (range, bytes) in ranges.iter().zip(&reads.bytes) {
+            assert_eq!(
+                *bytes,
+                remote.data.slice(range.start as usize..range.end as usize)
+            );
+        }
+
+        // A failing cold fetch must NOT insert a 0-block ghost entry into BlockCache.
+        let failing_fetch = |_range: Range<u64>| -> FetchFuture {
+            Box::pin(async {
+                Err(object_store::Error::NotFound {
+                    path: "missing.bf".into(),
+                    source: Box::new(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "gone",
+                    )),
+                })
+            })
+        };
+        let err = cache
+            .read_through_many_sized("missing.bf", &[0..32], Some(4 * BS), None, &failing_fetch)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, object_store::Error::NotFound { .. }));
+        assert!(
+            cache.get_entry("missing.bf").is_none(),
+            "failed cold sized fetch must not leave a ghost entry"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn fill_over_the_queue_budget_is_dropped_and_the_read_still_served() {
         let dir = tempfile::tempdir().unwrap();
         let cache = cache_with_fill_budget(dir.path(), 1 << 30, BS / 2);
@@ -4111,7 +4283,7 @@ mod tests {
         assert_eq!(entry.mark_present(0..1), 0);
         let wanted = 0..1;
         assert_eq!(
-            entry.missing_runs(std::slice::from_ref(&wanted), None),
+            entry.missing_runs(std::slice::from_ref(&wanted), &[]),
             vec![0..1]
         );
         wait_gone(&dir.path().join(KEY)).await;

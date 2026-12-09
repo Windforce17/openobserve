@@ -2536,13 +2536,14 @@ fn evaluate_vix_index(
     bitmap_cache_key: Option<String>,
     full_text_fields: Option<&[String]>,
 ) -> anyhow::Result<RawVixResult> {
+    let absent_or_enabled = get_config().limit.vix_absent_or_pruning_enabled;
     let simplified = absent_or::simplify(
         reader,
         condition,
-        get_config().limit.vix_absent_or_pruning_enabled,
+        absent_or_enabled,
     );
     let condition = simplified.as_ref().unwrap_or(condition);
-    evaluate_vix_index_with_empty_topn(
+    evaluate_vix_index_with_flags(
         trace_id,
         reader,
         condition,
@@ -2553,10 +2554,12 @@ fn evaluate_vix_index(
         bitmap_cache_key,
         full_text_fields,
         get_config().limit.vix_topn_empty_filter_first_enabled,
+        absent_or_enabled,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn evaluate_vix_index_with_empty_topn(
     trace_id: &str,
     reader: &VixReader,
@@ -2568,6 +2571,35 @@ fn evaluate_vix_index_with_empty_topn(
     bitmap_cache_key: Option<String>,
     full_text_fields: Option<&[String]>,
     empty_filter_first: bool,
+) -> anyhow::Result<RawVixResult> {
+    evaluate_vix_index_with_flags(
+        trace_id,
+        reader,
+        condition,
+        idx_optimize_rule,
+        time_range,
+        file_in_range,
+        file_range,
+        bitmap_cache_key,
+        full_text_fields,
+        empty_filter_first,
+        get_config().limit.vix_absent_or_pruning_enabled,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_vix_index_with_flags(
+    trace_id: &str,
+    reader: &VixReader,
+    condition: &IndexCondition,
+    idx_optimize_rule: Option<IndexOptimizeMode>,
+    time_range: (i64, i64),
+    file_in_range: bool,
+    file_range: Option<(i64, i64)>,
+    bitmap_cache_key: Option<String>,
+    full_text_fields: Option<&[String]>,
+    empty_filter_first: bool,
+    absent_or_enabled: bool,
 ) -> anyhow::Result<RawVixResult> {
     vortex_index::check_read_cancelled()?;
     let (start_time, end_time) = time_range;
@@ -2686,10 +2718,10 @@ fn evaluate_vix_index_with_empty_topn(
     // granularity: unsafe conjuncts skip and force DataFusion filter-back, while
     // safe sibling conjuncts in the top-level AND still prune files and rows.
     // Only bail the whole file (PartialFields) when zero conjuncts remain safe.
+    let docs = reader.detached_docs();
     let safe_conjuncts: Vec<bool> = if stats_eq.is_some() {
         vec![true; condition.conditions.len()]
     } else {
-        let docs = reader.detached_docs();
         let mut safe = Vec::with_capacity(condition.conditions.len());
         for conjunct in &condition.conditions {
             let has_oversize = conjunct
@@ -2703,7 +2735,11 @@ fn evaluate_vix_index_with_empty_topn(
                     })?;
             safe.push(ok);
         }
-        if !condition.conditions.is_empty() && safe.iter().all(|&ok| !ok) {
+        let has_or_conjunct = condition
+            .conditions
+            .iter()
+            .any(|c| matches!(c, crate::index::Condition::Or(_)));
+        if !condition.conditions.is_empty() && !has_or_conjunct && safe.iter().all(|&ok| !ok) {
             return Ok(RawVixResult::PartialFields);
         }
         safe
@@ -2714,12 +2750,19 @@ fn evaluate_vix_index_with_empty_topn(
     // back); fields NO document carries evaluate to the exact empty result
     // (the file is eliminated, not scanned). match_all values tokenize with
     // the canonical index tokenizer (the writer's).
-    let (query, verdicts) = match condition.to_vix_query_detailed_with_guard(
+    let drop_absent_or_arms = absent_or_enabled
+        && reader.has_index()
+        && reader.columns_complete();
+    let (query, verdicts) = match condition.to_vix_query_detailed_with_arm_guard(
         trace_id,
         &|field| field_capability(reader, field),
         &index_match_all_tokens,
         fulltext_servable,
         &|idx| safe_conjuncts.get(idx).copied().unwrap_or(true),
+        drop_absent_or_arms,
+        &|arm, cap| {
+            crate::index::pruning::arm_candidates_safe(arm, cap, reader, &docs).unwrap_or(false)
+        },
     ) {
         Ok(built) => built,
         // M16 §4: the whole condition is ONE skipped conjunct

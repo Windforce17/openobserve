@@ -37,7 +37,8 @@ use datafusion::{
 };
 use hashbrown::{HashMap, HashSet};
 use vortex_index::{
-    VixQuery, canonical_f64_text, canonical_i64_text, canonical_u64_text, numeric_value_token,
+    VixQuery, canonical_f32_text, canonical_f64_text, canonical_i64_text, canonical_u64_text,
+    numeric_value_token,
 };
 
 pub(crate) mod pruning;
@@ -293,10 +294,60 @@ impl IndexCondition {
         fulltext_servable: bool,
         conjunct_safe: &dyn Fn(usize) -> bool,
     ) -> anyhow::Result<(VixQuery, Vec<ConjunctVerdict>)> {
+        self.to_vix_query_detailed_with_arm_guard(
+            trace_id,
+            field_cap,
+            tokenize,
+            fulltext_servable,
+            conjunct_safe,
+            false,
+            &|_, _| true,
+        )
+    }
+
+    /// Like [`Self::to_vix_query_detailed_with_guard`], plus per-arm evaluation
+    /// for positive top-level `Condition::Or` conjuncts:
+    /// - `FieldCap::Absent` arms that can never be TRUE when NULL are dropped
+    ///   when `drop_absent_or_arms` is true (caller proved `columns_complete`),
+    ///   including numeric-looking string literals;
+    /// - `FieldCap::Tokens` arms (e.g. `str_match(body, ...)`) narrow via
+    ///   [`Condition::fts_superset_query`] as [`ConjunctVerdict::Superset`];
+    /// - `FieldCap::Term` arms with scalar-looking string literals probe both
+    ///   the raw string and canonical tagged numeric/bool tokens as
+    ///   [`ConjunctVerdict::Superset`] so schema-drifted rows are never missed;
+    /// - any unservable or unsafe arm fails the entire `OR` open to `Skipped`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn to_vix_query_detailed_with_arm_guard(
+        &self,
+        trace_id: &str,
+        field_cap: &dyn Fn(&str) -> FieldCap,
+        tokenize: &dyn Fn(&str) -> Vec<String>,
+        fulltext_servable: bool,
+        conjunct_safe: &dyn Fn(usize) -> bool,
+        drop_absent_or_arms: bool,
+        arm_safe: &dyn Fn(&Condition, FieldCap) -> bool,
+    ) -> anyhow::Result<(VixQuery, Vec<ConjunctVerdict>)> {
         let mut exact = Vec::with_capacity(self.conditions.len());
         let mut queries: Vec<VixQuery> = Vec::with_capacity(self.conditions.len());
         for (idx, condition) in self.conditions.iter().enumerate() {
             if !conjunct_safe(idx) {
+                // A positive `Condition::Or` may have failed whole-conjunct
+                // checks solely because of an absent arm or scalar-looking
+                // literal that per-arm conversion handles safely (with
+                // `arm_safe` verifying every surviving arm).
+                if matches!(condition, Condition::Or(_))
+                    && let Some((query, verdict)) = convert_positive_or_per_arm(
+                        condition,
+                        field_cap,
+                        tokenize,
+                        drop_absent_or_arms,
+                        arm_safe,
+                    )
+                {
+                    queries.push(query);
+                    exact.push(verdict);
+                    continue;
+                }
                 log::debug!(
                     "[trace_id {trace_id}] to_vix_query: skipping conjunct {} due to per-file safety guard",
                     condition.to_query()
@@ -362,6 +413,22 @@ impl IndexCondition {
                 continue;
             }
             if let Some((missing, why)) = unservable {
+                // Positive multi-field OR containing a token-indexed arm
+                // (e.g. `id = 'x' OR str_match(body, 'x')`): fall through to
+                // per-arm conversion instead of skipping the whole OR.
+                if matches!(condition, Condition::Or(_))
+                    && let Some((query, verdict)) = convert_positive_or_per_arm(
+                        condition,
+                        field_cap,
+                        tokenize,
+                        drop_absent_or_arms,
+                        arm_safe,
+                    )
+                {
+                    queries.push(query);
+                    exact.push(verdict);
+                    continue;
+                }
                 log::debug!(
                     "[trace_id {trace_id}] to_vix_query: skipping condition, field {missing} is {why} in this file"
                 );
@@ -379,6 +446,19 @@ impl IndexCondition {
                     );
                     queries.push(VixQuery::Nothing);
                     exact.push(ConjunctVerdict::Exact);
+                    continue;
+                }
+                if matches!(condition, Condition::Or(_))
+                    && let Some((query, verdict)) = convert_positive_or_per_arm(
+                        condition,
+                        field_cap,
+                        tokenize,
+                        drop_absent_or_arms,
+                        arm_safe,
+                    )
+                {
+                    queries.push(query);
+                    exact.push(verdict);
                     continue;
                 }
                 // mixed shape (e.g. OR of an absent-field predicate with a
@@ -1865,6 +1945,277 @@ fn integral_int_text(value: f64) -> Option<String> {
 /// same value under the scan's `json_get_*` projection, so they must match
 /// too. `Int` deliberately probes no float form (`json_get_int` maps
 /// float-stored rows to NULL).
+/// Build a superset of dictionary tokens covering a string literal that could
+/// match a numeric or boolean value after DataFusion's `CAST(col AS VARCHAR)`.
+///
+/// Returns `None` for non-finite float spellings (`NaN`, `inf`, `-inf`,
+/// `Infinity`) which carry no tagged value term in `.vxi` (caller fails open).
+/// Returns `Some((tokens, is_superset))`: for non-scalar strings this is just
+/// the single raw string token (`is_superset = false`); for finite numbers or
+/// booleans it includes both the raw string and every canonical tagged numeric/
+/// bool token (`is_superset = true`, so DataFusion re-applies the exact filter).
+fn string_or_scalar_probe_tokens(value: &str) -> Option<(Vec<Vec<u8>>, bool)> {
+    if !pruning::may_match_scalar_text(value, false) {
+        return Some((vec![value.as_bytes().to_vec()], false));
+    }
+    if value.parse::<f64>().is_ok_and(|f| !f.is_finite()) {
+        return None;
+    }
+    let mut tokens: Vec<Vec<u8>> = vec![value.as_bytes().to_vec()];
+    if value.eq_ignore_ascii_case("true") {
+        tokens.push(numeric_value_token("true"));
+    } else if value.eq_ignore_ascii_case("false") {
+        tokens.push(numeric_value_token("false"));
+    }
+    if let Ok(u) = value.parse::<u64>() {
+        tokens.push(numeric_value_token(&canonical_u64_text(u)));
+    }
+    if let Ok(i) = value.parse::<i64>() {
+        tokens.push(numeric_value_token(&canonical_i64_text(i)));
+    }
+    if let Ok(f) = value.parse::<f64>()
+        && f.is_finite()
+    {
+        if let Some(txt) = canonical_f64_text(f) {
+            tokens.push(numeric_value_token(&txt));
+        }
+        if f == 0.0 {
+            for z in ["0", "0.0", "-0.0"] {
+                tokens.push(numeric_value_token(z));
+            }
+        }
+        if let Some(int_txt) = integral_int_text(f) {
+            tokens.push(numeric_value_token(&int_txt));
+        }
+    }
+    if let Ok(f32_val) = value.parse::<f32>()
+        && let Some(txt) = canonical_f32_text(f32_val)
+    {
+        tokens.push(numeric_value_token(&txt));
+    }
+    tokens.sort_unstable();
+    tokens.dedup();
+    Some((tokens, true))
+}
+
+enum OrArmVix {
+    AlwaysFalse,
+    Matched(VixQuery, ConjunctVerdict),
+    Unservable,
+}
+
+fn is_internal_or_field(field: &str) -> bool {
+    matches!(field, "" | "_timestamp" | "_source" | "_original" | "_id")
+}
+
+const MAX_PER_ARM_OR_ARMS: usize = 1024;
+
+/// Iteratively flatten nested `Condition::Or` trees without recursion (deep
+/// left-skewed OR chains must never overflow the stack). Returns `false` if the
+/// flattened arm count exceeds `max_arms`.
+fn flatten_positive_or_arms<'a>(
+    cond: &'a Condition,
+    max_arms: usize,
+    out: &mut Vec<&'a Condition>,
+) -> bool {
+    let mut stack = vec![cond];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Condition::Or(items) => {
+                for item in items.iter().rev() {
+                    stack.push(item);
+                }
+            }
+            other => {
+                if out.len() >= max_arms {
+                    return false;
+                }
+                out.push(other);
+            }
+        }
+    }
+    true
+}
+
+fn convert_single_or_arm(
+    arm: &Condition,
+    field_cap: &dyn Fn(&str) -> FieldCap,
+    tokenize: &dyn Fn(&str) -> Vec<String>,
+    drop_absent_or_arms: bool,
+    arm_safe: &dyn Fn(&Condition, FieldCap) -> bool,
+) -> OrArmVix {
+    let inner = match arm {
+        Condition::NormalizedOr(inner) => inner.as_ref(),
+        other => other,
+    };
+
+    // Positive single-field predicate shapes safe to evaluate independently in a WHERE OR.
+    let field = match inner {
+        Condition::Equal(f, _) => f,
+        Condition::In(f, values, false) if !values.is_empty() => f,
+        Condition::NumericCmp(f, values, false, _) if !values.is_empty() => f,
+        Condition::StrMatch(f, ..) | Condition::Prefix(f, _) | Condition::Like(f, _) => f,
+        _ => return OrArmVix::Unservable,
+    };
+    if is_internal_or_field(field) {
+        return OrArmVix::Unservable;
+    }
+
+    let cap = field_cap(field);
+    match cap {
+        FieldCap::Absent => {
+            if !drop_absent_or_arms {
+                return OrArmVix::Unservable;
+            }
+            let mut single = HashSet::with_capacity(1);
+            single.insert(field.clone());
+            if inner.never_true_when_null(&single) && arm_safe(arm, FieldCap::Absent) {
+                OrArmVix::AlwaysFalse
+            } else {
+                OrArmVix::Unservable
+            }
+        }
+        FieldCap::Tokens => {
+            if !arm_safe(arm, FieldCap::Tokens) {
+                return OrArmVix::Unservable;
+            }
+            match inner.fts_superset_query(field, tokenize) {
+                Some(q) => OrArmVix::Matched(q, ConjunctVerdict::Superset),
+                None => OrArmVix::Unservable,
+            }
+        }
+        FieldCap::Term => {
+            if !arm_safe(arm, FieldCap::Term) {
+                return OrArmVix::Unservable;
+            }
+            match inner {
+                Condition::Equal(f, value) => {
+                    let Some((tokens, is_superset)) = string_or_scalar_probe_tokens(value) else {
+                        return OrArmVix::Unservable;
+                    };
+                    let q = if tokens.len() == 1 {
+                        VixQuery::Exact {
+                            field: f.clone(),
+                            token: tokens.into_iter().next().unwrap(),
+                        }
+                    } else {
+                        VixQuery::Or(
+                            tokens
+                                .into_iter()
+                                .map(|token| VixQuery::Exact {
+                                    field: f.clone(),
+                                    token,
+                                })
+                                .collect(),
+                        )
+                    };
+                    let verdict = if is_superset {
+                        ConjunctVerdict::Superset
+                    } else {
+                        ConjunctVerdict::Exact
+                    };
+                    OrArmVix::Matched(q, verdict)
+                }
+                Condition::In(f, values, false) => {
+                    let mut all_queries = Vec::with_capacity(values.len());
+                    let mut any_superset = false;
+                    for value in values {
+                        let Some((tokens, is_superset)) = string_or_scalar_probe_tokens(value)
+                        else {
+                            return OrArmVix::Unservable;
+                        };
+                        any_superset |= is_superset;
+                        for token in tokens {
+                            all_queries.push(VixQuery::Exact {
+                                field: f.clone(),
+                                token,
+                            });
+                        }
+                    }
+                    let q = if all_queries.len() == 1 {
+                        all_queries.pop().unwrap()
+                    } else {
+                        VixQuery::Or(all_queries)
+                    };
+                    let verdict = if any_superset {
+                        ConjunctVerdict::Superset
+                    } else {
+                        ConjunctVerdict::Exact
+                    };
+                    OrArmVix::Matched(q, verdict)
+                }
+                _ => match inner.to_vix_query(tokenize) {
+                    Ok(q) => {
+                        let verdict = if inner.contains_superset_like() {
+                            ConjunctVerdict::Superset
+                        } else if inner.can_remove_filter() {
+                            ConjunctVerdict::Exact
+                        } else {
+                            ConjunctVerdict::Phrase
+                        };
+                        OrArmVix::Matched(q, verdict)
+                    }
+                    Err(_) => OrArmVix::Unservable,
+                },
+            }
+        }
+        FieldCap::Partial | FieldCap::Unservable => OrArmVix::Unservable,
+    }
+}
+
+/// Convert a top-level positive `Condition::Or` arm-by-arm.
+/// Returns `None` if the shape is unsupported or any arm is `Unservable`,
+/// preserving full fail-open soundness.
+fn convert_positive_or_per_arm(
+    condition: &Condition,
+    field_cap: &dyn Fn(&str) -> FieldCap,
+    tokenize: &dyn Fn(&str) -> Vec<String>,
+    drop_absent_or_arms: bool,
+    arm_safe: &dyn Fn(&Condition, FieldCap) -> bool,
+) -> Option<(VixQuery, ConjunctVerdict)> {
+    let Condition::Or(_) = condition else {
+        return None;
+    };
+    let mut flat_arms = Vec::new();
+    if !flatten_positive_or_arms(condition, MAX_PER_ARM_OR_ARMS, &mut flat_arms)
+        || flat_arms.len() < 2
+    {
+        return None;
+    }
+
+    let mut surviving = Vec::with_capacity(flat_arms.len());
+    let mut verdict = ConjunctVerdict::Exact;
+    for arm in flat_arms {
+        match convert_single_or_arm(
+            arm,
+            field_cap,
+            tokenize,
+            drop_absent_or_arms,
+            arm_safe,
+        ) {
+            OrArmVix::AlwaysFalse => {}
+            OrArmVix::Matched(q, v) => {
+                surviving.push(q);
+                verdict = match (verdict, v) {
+                    (ConjunctVerdict::Superset, _) | (_, ConjunctVerdict::Superset) => {
+                        ConjunctVerdict::Superset
+                    }
+                    (ConjunctVerdict::Phrase, _) | (_, ConjunctVerdict::Phrase) => {
+                        ConjunctVerdict::Phrase
+                    }
+                    _ => ConjunctVerdict::Exact,
+                };
+            }
+            OrArmVix::Unservable => return None,
+        }
+    }
+    match surviving.len() {
+        0 => Some((VixQuery::Nothing, ConjunctVerdict::Exact)),
+        1 => Some((surviving.pop().unwrap(), verdict)),
+        _ => Some((VixQuery::Or(surviving), verdict)),
+    }
+}
+
 fn numeric_probe_tokens(kind: NumericKind, value: &str) -> Vec<Vec<u8>> {
     let mut texts: Vec<String> = vec![value.to_string()];
     match kind {
@@ -3654,43 +4005,63 @@ mod tests {
     /// on another.
     #[test]
     fn test_to_vix_query_tokens_field_superset_is_single_field() {
-        for condition in [
-            // OR with a term-indexed field: the other arm's rows carry no
-            // `body` token
-            Condition::Or(vec![
-                body_str_match("deploy"),
-                Condition::Equal("svc".into(), "x".into()),
-            ]),
-            // a nested AND over two fields stays one skipped conjunct
-            Condition::And(vec![
-                body_str_match("deploy"),
-                Condition::Equal("svc".into(), "x".into()),
-            ]),
-        ] {
-            assert_token_skip(condition);
-        }
-        // two token-indexed fields in one tree: skipped as well
+        // Positive multi-field OR combining a token-indexed arm with a
+        // term-indexed arm is evaluated arm-by-arm as a Superset OR.
+        let mut cond = IndexCondition::new();
+        cond.add_condition(Condition::Or(vec![
+            body_str_match("deploy"),
+            Condition::Equal("svc".into(), "x".into()),
+        ]));
+        let (query, verdicts) = cond
+            .to_vix_query_detailed("test", &body_is_tokens, &index_tok, true)
+            .unwrap();
+        assert_eq!(
+            query,
+            VixQuery::Or(vec![body_scoped(token_contains("deploy")), exact("svc", "x")])
+        );
+        assert_eq!(verdicts, vec![ConjunctVerdict::Superset]);
+
+        // A nested AND over two fields still skips whole.
+        assert_token_skip(Condition::And(vec![
+            body_str_match("deploy"),
+            Condition::Equal("svc".into(), "x".into()),
+        ]));
+
+        // Two token-indexed fields: positive OR evaluates per arm as Superset,
+        // while a nested AND over two token-indexed fields still skips.
         let both_tokens = |name: &str| match name {
             "body" | "message" => FieldCap::Tokens,
             _ => FieldCap::Term,
         };
-        for condition in [
-            Condition::Or(vec![
-                body_str_match("deploy"),
-                Condition::StrMatch("message".into(), "deploy".into(), true),
-            ]),
-            Condition::And(vec![
-                body_prefix("Archive pending widget"),
-                Condition::Equal("message".into(), "needle".into()),
-            ]),
-        ] {
-            let mut cond = IndexCondition::new();
-            cond.add_condition(condition.clone());
-            let error = cond
-                .to_vix_query_detailed("test", &both_tokens, &index_tok, true)
-                .expect_err("a tree over two token-indexed fields must skip");
-            assert!(error.is::<AllConditionsSkipped>(), "{condition:?}: {error}");
-        }
+        let mut or_two = IndexCondition::new();
+        or_two.add_condition(Condition::Or(vec![
+            body_str_match("deploy"),
+            Condition::StrMatch("message".into(), "deploy".into(), true),
+        ]));
+        let (query, verdicts) = or_two
+            .to_vix_query_detailed("test", &both_tokens, &index_tok, true)
+            .unwrap();
+        assert_eq!(
+            query,
+            VixQuery::Or(vec![
+                body_scoped(token_contains("deploy")),
+                VixQuery::FullText {
+                    fields: vec!["message".to_string()],
+                    query: Box::new(token_contains("deploy")),
+                },
+            ])
+        );
+        assert_eq!(verdicts, vec![ConjunctVerdict::Superset]);
+
+        let mut and_two = IndexCondition::new();
+        and_two.add_condition(Condition::And(vec![
+            body_prefix("Archive pending widget"),
+            Condition::Equal("message".into(), "needle".into()),
+        ]));
+        let error = and_two
+            .to_vix_query_detailed("test", &both_tokens, &index_tok, true)
+            .expect_err("an AND over two token-indexed fields must skip");
+        assert!(error.is::<AllConditionsSkipped>(), "{error}");
 
         // the builder itself: nothing for a field the condition is not on
         assert!(
@@ -3706,6 +4077,25 @@ mod tests {
             .fts_superset_query("body", &index_tok)
             .is_none()
         );
+    }
+
+    #[test]
+    fn test_flatten_positive_or_arms_iterative_handles_deep_chain_and_cap() {
+        // 5,000-deep left-skewed nested OR must not overflow the stack.
+        let mut deep = Condition::Equal("a".into(), "0".into());
+        for i in 1..5000 {
+            deep = Condition::Or(vec![deep, Condition::Equal("a".into(), i.to_string())]);
+        }
+        let mut out = Vec::new();
+        assert!(!flatten_positive_or_arms(&deep, MAX_PER_ARM_OR_ARMS, &mut out));
+        assert_eq!(out.len(), MAX_PER_ARM_OR_ARMS);
+        // Iterative drop so debug test thread doesn't recurse on Drop.
+        let mut stack = vec![deep];
+        while let Some(c) = stack.pop() {
+            if let Condition::Or(items) = c {
+                stack.extend(items);
+            }
+        }
     }
 
     /// A file whose active full-text scope is only partly token-indexed
