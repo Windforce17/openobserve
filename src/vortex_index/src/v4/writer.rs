@@ -586,6 +586,21 @@ impl VixV4Writer {
                             .iter()
                             .map(|b| b.column(input_idx).as_ref())
                             .collect();
+                        if col_arrays.iter().all(|a| a.null_count() == a.len()) {
+                            let mut pages = Vec::with_capacity(n_pages);
+                            for _ in 0..n_pages {
+                                pages.push(super::codec::EncodedPage {
+                                    bytes: Vec::new(),
+                                    raw_len: 0,
+                                    codec: super::PageCodec::AllNull,
+                                    non_null_count: 0,
+                                    min: None,
+                                    max: None,
+                                });
+                            }
+                            out.push(pages);
+                            continue;
+                        }
                         let full_col = if col_arrays.len() == 1 {
                             Arc::clone(batches_ref[0].column(input_idx))
                         } else {

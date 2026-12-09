@@ -854,6 +854,12 @@ impl VixCoreSource {
 
     pub(crate) fn has_late_source_predicate(&self) -> bool {
         self.late_source_predicate.is_some()
+            && self.projection.source.iter().any(|p| {
+                p.alias == SOURCE_COL_NAME
+                    || p.expr
+                        .downcast_ref::<Column>()
+                        .is_some_and(|c| c.name() == SOURCE_COL_NAME)
+            })
     }
 
     pub(crate) fn projection_exprs(&self) -> &ProjectionExprs {

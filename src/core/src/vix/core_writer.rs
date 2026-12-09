@@ -4218,8 +4218,10 @@ fn merge_core_files_indexed(
 /// and carry per-row byte sizes for the window accounting.
 struct MergeChunk {
     timestamps: Int64Array,
-    /// Aligned with `plan.preserved`.
+    /// Sparse preserved columns present in this input, aligned 1:1 with `present_preserved`.
     cs: Vec<ArrayRef>,
+    /// Sorted indices into `plan.preserved` for the columns stored in `cs`.
+    present_preserved: Arc<[usize]>,
     source: StringArray,
     /// All-null when the input has no `_original` column; ignored when the
     /// plan does not store `_original`.
@@ -4231,16 +4233,6 @@ struct MergeChunk {
     /// it `false`) — the consumer counts delivered units off this tag to
     /// keep its grant accounting in producer units.
     last_in_unit: bool,
-    /// M25: aligned with `plan.preserved` — `true` where the column is
-    /// ABSENT from this input's docs schema, so `cs[i]` is a SYNTHESIZED
-    /// all-null array (one shared allocation per (type, len) per input, see
-    /// [`NullArrayCache`]) rather than decoded data. Synthesized columns are
-    /// skipped by the gated deep copy (they share nothing with decode
-    /// buffers) and by the transit byte accounting (their cost amortizes to
-    /// ~zero) — at prod schema widths they are MOST of the union, and
-    /// counting them at face value made a 4096-row unit ~35-50 MB of
-    /// transit. Empty slice = nothing synthesized.
-    synthesized: Arc<[bool]>,
 }
 
 impl MergeChunk {
@@ -4384,9 +4376,7 @@ fn merge_chunk_arrow_bytes(chunk: &MergeChunk) -> usize {
         + chunk
             .cs
             .iter()
-            .enumerate()
-            .filter(|(index, _)| !chunk.synthesized.get(*index).copied().unwrap_or(false))
-            .map(|(_, column)| column.get_array_memory_size())
+            .map(|column| column.get_array_memory_size())
             .sum::<usize>()
 }
 
@@ -4453,7 +4443,6 @@ fn normalize_merge_chunk(
     plan: &MergePlan,
     scan: &MergeScanPlan,
     batch: &RecordBatch,
-    null_cache: &mut NullArrayCache,
 ) -> Result<MergeChunk, anyhow::Error> {
     let raw_timestamps = as_int64_array(batch.column(scan.timestamp_index))?;
     let cleansed_batch;
@@ -4483,31 +4472,21 @@ fn normalize_merge_chunk(
         Some(index) => as_string_array(batch.column(index))?,
         None => StringArray::new_null(rows),
     };
-    let mut cs = Vec::with_capacity(plan.preserved.len());
-    for ((name, target_type), input_index) in plan.preserved.iter().zip(&scan.preserved_indices) {
-        let column = match input_index {
-            Some(index) => {
-                normalize_merge_column(batch.column(*index), target_type).map_err(|e| {
-                    anyhow::anyhow!("core file {key}: column {name:?} cast to {target_type}: {e}")
-                })?
-            }
-            // v2 all-present-columns: an input lacking a column means the
-            // column was ABSENT from its records. An exact zero in the
-            // input's column-presence metadata proves the same thing without
-            // decoding its physical all-null array. Both contribute nulls
-            // for these rows (`_source` still carries each record's real
-            // fields; the scan-side json_get fallback serves fields absent
-            // from a file's columns). M25: the null array is SHARED per
-            // (type, len) across all omitted columns and chunks of this input
-            // (see [`NullArrayCache`]).
-            None => null_cache.get(target_type, rows),
-        };
+    // Store ONLY columns physically present in this input file (~5-10% of union width
+    // on wide OTel streams). Absent/known-empty columns are omitted from chunks and
+    // cursors and shared as O(1) null arrays only when materializing output windows.
+    let mut cs = Vec::with_capacity(scan.present_preserved.len());
+    for (&preserved_idx, &input_index) in scan
+        .present_preserved
+        .iter()
+        .zip(&scan.present_batch_indices)
+    {
+        let (name, target_type) = &plan.preserved[preserved_idx];
+        let column = normalize_merge_column(batch.column(input_index), target_type).map_err(|e| {
+            anyhow::anyhow!("core file {key}: column {name:?} cast to {target_type}: {e}")
+        })?;
         cs.push(column);
     }
-    debug_assert!(
-        scan.synthesized.len() == plan.preserved.len(),
-        "core file {key}: synthesized mask out of sync with the batch's columns"
-    );
     let mut accessors: Vec<VarBytes> = Vec::with_capacity(cs.len() + 2);
     accessors.push(VarBytes::new(&source));
     accessors.push(VarBytes::new(&original));
@@ -4515,9 +4494,9 @@ fn normalize_merge_chunk(
         accessors.push(VarBytes::new(column.as_ref()));
     }
     // At the window peak both staged and interleaved value buffers are
-    // live. Build the exact same conservative per-row bound column-major:
-    // all-null columns become O(1), sparse columns visit only validity set
-    // bits, and dense columns run tight type-specialized loops.
+    // live. Charge fixed overhead ONLY for columns present in this input
+    // (absent columns share one cached null array at output time), preventing
+    // wide sparse unions from shattering 8192-row windows into ~500-row micro-windows.
     let resident_fixed = 16usize // timestamp's 8 bytes, counted twice
         .saturating_add(48usize.saturating_mul(accessors.len() + 1));
     let mut row_bytes = vec![resident_fixed; rows];
@@ -4531,11 +4510,11 @@ fn normalize_merge_chunk(
     Ok(MergeChunk {
         timestamps,
         cs,
+        present_preserved: Arc::clone(&scan.present_preserved),
         source,
         original,
         row_bytes,
         last_in_unit: false,
-        synthesized: Arc::clone(&scan.synthesized),
     })
 }
 
@@ -4555,10 +4534,11 @@ struct MergeScanPlan {
     timestamp_index: usize,
     source_index: Option<usize>,
     original_index: Option<usize>,
-    preserved_indices: Vec<Option<usize>>,
-    /// Columns materialized from [`NullArrayCache`] instead of decoded:
-    /// absent from the input schema or proven all-null by exact metadata.
-    synthesized: Arc<[bool]>,
+    /// Sorted indices into `plan.preserved` for columns physically present and non-empty
+    /// in this input file.
+    present_preserved: Arc<[usize]>,
+    /// Aligned 1:1 with `present_preserved`: column index inside the decoded `RecordBatch`.
+    present_batch_indices: Vec<usize>,
 }
 
 fn build_merge_scan_plan(
@@ -4588,13 +4568,13 @@ fn build_merge_scan_plan(
     } else {
         None
     };
-    let mut preserved_indices = Vec::with_capacity(plan.preserved.len());
-    for (name, _) in &plan.preserved {
+    let mut present_preserved = Vec::new();
+    let mut present_batch_indices = Vec::new();
+    for (preserved_idx, (name, _)) in plan.preserved.iter().enumerate() {
         if present.contains(name.as_str()) && !known_empty.contains(name.as_str()) {
-            preserved_indices.push(Some(projection.len()));
+            present_preserved.push(preserved_idx);
+            present_batch_indices.push(projection.len());
             projection.push(name.clone());
-        } else {
-            preserved_indices.push(None);
         }
     }
     let original_index = if plan.store_original && present.contains(ORIGINAL_DATA_COL_NAME) {
@@ -4604,18 +4584,13 @@ fn build_merge_scan_plan(
     } else {
         None
     };
-    let synthesized = preserved_indices
-        .iter()
-        .map(Option::is_none)
-        .collect::<Vec<_>>()
-        .into();
     MergeScanPlan {
         projection,
         timestamp_index,
         source_index,
         original_index,
-        preserved_indices,
-        synthesized,
+        present_preserved: present_preserved.into(),
+        present_batch_indices,
     }
 }
 
@@ -4656,14 +4631,13 @@ fn stream_input_chunks(
         return Ok(());
     }
     let scan = build_merge_scan_plan(docs.schema(), docs.column_presence(), plan);
-    let mut null_cache = NullArrayCache::default();
     docs.scan_docs(Some(&scan.projection), None, None, &mut |batch| {
         plan.check_cancel_context("decode unit", key)?;
         if batch.num_rows() == 0 {
             return Ok(());
         }
         for part in split_batch_by_bytes(&batch, plan.caps, false) {
-            let chunk = normalize_merge_chunk(key, plan, &scan, &part, &mut null_cache)?;
+            let chunk = normalize_merge_chunk(key, plan, &scan, &part)?;
             if chunk.rows() == 0 {
                 // every row of the part was cleansed away: nothing to stage
                 // (the merge order skipped the same rows)
@@ -4737,7 +4711,6 @@ fn stream_input_row_ranges(
         return Ok(());
     }
     let scan = build_merge_scan_plan(docs.schema(), docs.column_presence(), plan);
-    let mut null_cache = NullArrayCache::default();
     let max_unit_rows = ranged_unit_rows(plan.caps);
     // M25: width-aware unit sizing — the resident cost of a unit is its
     // ARROW bytes (per-column offset/validity slots of the DECODED columns;
@@ -4746,7 +4719,7 @@ fn stream_input_row_ranges(
     // then track the measured bytes/row of the previous unit. Unit
     // boundaries are decode granularity only (byte-identical outputs across
     // unit sizes — the M23b oracle).
-    let present_columns = scan.synthesized.iter().filter(|synth| !**synth).count();
+    let present_columns = scan.present_preserved.len();
     let mut est_row_arrow_bytes = present_columns * 4 + 512;
     // units DELIVERED (>= 1 chunk sent): a unit whose rows all cleansed away
     // consumes no grant — the consumer never sees it, so it must not advance
@@ -4775,21 +4748,16 @@ fn stream_input_row_ranges(
                 return Ok(());
             }
             for part in split_batch_by_bytes(&batch, part_caps, false) {
-                let mut chunk = normalize_merge_chunk(key, plan, &scan, &part, &mut null_cache)?;
+                let mut chunk = normalize_merge_chunk(key, plan, &scan, &part)?;
                 if chunk.rows() == 0 {
                     continue; // fully cleansed part (order skipped the rows)
                 }
                 // decouple the unit from the decode's backing buffers.
-                // M25: SYNTHESIZED all-null columns skip the copy — they
-                // are our own shared allocations (see [`NullArrayCache`]),
-                // not views into the reader's decode buffers.
+                // All entries in `chunk.cs` are physically present decoded columns.
                 chunk.timestamps = as_int64_array(&deep_copy_array(&chunk.timestamps)?)?;
                 chunk.source = as_string_array(&deep_copy_array(&chunk.source)?)?;
                 chunk.original = as_string_array(&deep_copy_array(&chunk.original)?)?;
-                for (index, column) in chunk.cs.iter_mut().enumerate() {
-                    if chunk.synthesized.get(index).copied().unwrap_or(false) {
-                        continue;
-                    }
+                for column in &mut chunk.cs {
                     *column = deep_copy_array(column.as_ref())?;
                 }
                 chunks.push(chunk);
@@ -4849,7 +4817,9 @@ struct InputCursor {
 /// One input's contribution to one merge window (the interleave sources).
 struct StagedInput {
     timestamps: ArrayRef,
+    /// Sparse present columns aligned 1:1 with `present_preserved`.
     cs: Vec<ArrayRef>,
+    present_preserved: Arc<[usize]>,
     source: ArrayRef,
     original: ArrayRef,
 }
@@ -4991,11 +4961,52 @@ impl InputCursor {
     /// boundaries — bounded by the window caps), advancing the cursor past
     /// them.
     fn take_staged(&mut self, plan: &MergePlan) -> Result<StagedInput, anyhow::Error> {
+        let _ = plan;
         let mut remaining = self.staged;
+        let front = self.pending.front().ok_or_else(|| {
+            anyhow::anyhow!(
+                "core file {}: internal: staged rows beyond the buffered chunks",
+                self.key
+            )
+        })?;
+        let present_preserved = Arc::clone(&front.present_preserved);
+        let num_present = present_preserved.len();
+        let front_avail = front.rows() - self.consumed;
+        // Common single-chunk fast path: slice present columns directly without
+        // allocating per-column inner `Vec<ArrayRef>` wrappers.
+        if remaining <= front_avail {
+            let start = self.consumed;
+            let len = remaining;
+            let timestamps: ArrayRef = Arc::new(front.timestamps.slice(start, len));
+            let source: ArrayRef = Arc::new(front.source.slice(start, len));
+            let original: ArrayRef = Arc::new(front.original.slice(start, len));
+            let cs: Vec<ArrayRef> = front
+                .cs
+                .iter()
+                .map(|column| column.slice(start, len))
+                .collect();
+            if start + len == front.rows() {
+                self.pending.pop_front();
+                self.consumed = 0;
+            } else {
+                self.consumed = start + len;
+            }
+            self.staged = 0;
+            return Ok(StagedInput {
+                timestamps,
+                cs,
+                present_preserved,
+                source,
+                original,
+            });
+        }
+
         let mut ts_parts: Vec<ArrayRef> = Vec::new();
         let mut source_parts: Vec<ArrayRef> = Vec::new();
         let mut original_parts: Vec<ArrayRef> = Vec::new();
-        let mut cs_parts: Vec<Vec<ArrayRef>> = vec![Vec::new(); plan.preserved.len()];
+        let mut cs_parts: Vec<Vec<ArrayRef>> = (0..num_present)
+            .map(|_| Vec::with_capacity(2))
+            .collect();
         while remaining > 0 {
             let chunk = self.pending.front().ok_or_else(|| {
                 anyhow::anyhow!(
@@ -5005,6 +5016,12 @@ impl InputCursor {
             })?;
             let start = self.consumed;
             let len = remaining.min(chunk.rows() - start);
+            debug_assert_eq!(
+                chunk.present_preserved.as_ref(),
+                present_preserved.as_ref(),
+                "core file {}: inconsistent present_preserved across chunks",
+                self.key
+            );
             ts_parts.push(Arc::new(chunk.timestamps.slice(start, len)));
             source_parts.push(Arc::new(chunk.source.slice(start, len)));
             original_parts.push(Arc::new(chunk.original.slice(start, len)));
@@ -5028,6 +5045,7 @@ impl InputCursor {
                 .into_iter()
                 .map(concat_parts)
                 .collect::<Result<_, _>>()?,
+            present_preserved,
         })
     }
 }
@@ -5127,6 +5145,13 @@ fn stream_merge_windows(
         };
         let low_water_rows = merge_low_water_rows(plan.caps);
         let mut cursors: Vec<Option<InputCursor>> = (0..inputs.len()).map(|_| None).collect();
+        let mut null_singletons: FastHashMap<DataType, ArrayRef> = FastHashMap::default();
+        let mut cached_window_nulls: (usize, FastHashMap<DataType, (ArrayRef, ArrayRef)>) =
+            (0, FastHashMap::default());
+        let mut col_contributors: Vec<Vec<(usize, usize)>> =
+            (0..plan.preserved.len()).map(|_| Vec::new()).collect();
+        let mut input_out_rows: Vec<Vec<(u32, u32)>> =
+            (0..inputs.len()).map(|_| Vec::new()).collect();
 
         let mut result = MergeStreamResult::default();
         let mut start = 0usize;
@@ -5206,23 +5231,118 @@ fn stream_merge_windows(
             } else {
                 None
             };
-            // the preserved columns, in MergeChunk::cs positional order
-            let cs_columns: Vec<(String, ArrayRef)> = plan
-                .preserved
-                .iter()
-                .enumerate()
-                .map(|(column, (name, _))| {
-                    let arrays: Vec<&dyn Array> =
-                        staged.iter().map(|s| s.cs[column].as_ref()).collect();
-                    Ok((name.clone(), interleave(&arrays, &indices)?))
-                })
-                .collect::<Result<_, arrow::error::ArrowError>>()?;
+            // Register only non-null contributing inputs per preserved column.
+            // Absent or all-null columns are materialized in O(1) via shared
+            // `null_cache`, and sparse columns interleave ONLY their K present
+            // inputs in O(present_rows) instead of scanning all `window_rows` nulls.
+            for (s_idx, s) in staged.iter().enumerate() {
+                for (local_idx, &preserved_col) in s.present_preserved.iter().enumerate() {
+                    let arr = s.cs[local_idx].as_ref();
+                    if arr.null_count() < arr.len() {
+                        col_contributors[preserved_col].push((s_idx, local_idx));
+                    }
+                }
+            }
+            let window_rows = indices.len();
+            let num_staged = staged.len();
+            // Group output row positions by staged input once per window (<20us)
+            // so sparse column builders visit only rows from contributing inputs.
+            for rows in &mut input_out_rows[..num_staged] {
+                rows.clear();
+            }
+            for (out_row, &(s_idx, row_pos)) in indices.iter().enumerate() {
+                input_out_rows[s_idx].push((out_row as u32, row_pos as u32));
+            }
+
+            // Pre-populate shared null arrays for all types in this window so parallel
+            // column workers can share them read-only without contention.
+            // Keep only the current `window_rows` entry cached so variable-sized
+            // byte-capped windows never retain stale null arrays across the merge.
+            if cached_window_nulls.0 != window_rows || cached_window_nulls.1.is_empty() {
+                cached_window_nulls.0 = window_rows;
+                cached_window_nulls.1.clear();
+                for (_, target_type) in &plan.preserved {
+                    if !cached_window_nulls.1.contains_key(target_type) {
+                        let full = arrow::array::new_null_array(target_type, window_rows);
+                        let one = Arc::clone(
+                            null_singletons
+                                .entry(target_type.clone())
+                                .or_insert_with(|| arrow::array::new_null_array(target_type, 1)),
+                        );
+                        cached_window_nulls.1.insert(target_type.clone(), (full, one));
+                    }
+                }
+            }
+            let shared_nulls = &cached_window_nulls.1;
+
+            let num_cols = plan.preserved.len();
+            let il_threads = if num_cols >= 128 {
+                merge_threads().max(1)
+            } else {
+                1
+            };
+            let (cs_columns, interleaved_cs_cols): (Vec<(String, ArrayRef)>, u64) =
+                if il_threads <= 1 {
+                    interleave_preserved_range(
+                        &plan.preserved,
+                        &col_contributors,
+                        &staged,
+                        &indices,
+                        &input_out_rows[..num_staged],
+                        shared_nulls,
+                        window_rows,
+                        num_staged,
+                    )?
+                } else {
+                    let chunk_len = num_cols.div_ceil(il_threads).max(1);
+                    let preserved_ref = &plan.preserved;
+                    let contrib_ref = &col_contributors;
+                    let staged_ref = &staged;
+                    let indices_ref = &indices;
+                    let input_rows_ref = &input_out_rows[..num_staged];
+                    let nulls_ref = shared_nulls;
+                    std::thread::scope(|il_scope| -> Result<(Vec<(String, ArrayRef)>, u64), anyhow::Error> {
+                        let mut handles = Vec::with_capacity(il_threads);
+                        let mut offset = 0usize;
+                        while offset < num_cols {
+                            let end_col = (offset + chunk_len).min(num_cols);
+                            let p_slice = &preserved_ref[offset..end_col];
+                            let c_slice = &contrib_ref[offset..end_col];
+                            handles.push(il_scope.spawn(move || {
+                                interleave_preserved_range(
+                                    p_slice,
+                                    c_slice,
+                                    staged_ref,
+                                    indices_ref,
+                                    input_rows_ref,
+                                    nulls_ref,
+                                    window_rows,
+                                    num_staged,
+                                )
+                            }));
+                            offset = end_col;
+                        }
+                        let mut merged_cols = Vec::with_capacity(num_cols);
+                        let mut total_il = 0u64;
+                        for h in handles {
+                            let (part_cols, part_il) = h.join().map_err(|_| {
+                                anyhow::anyhow!("vix merge interleave worker panicked")
+                            })??;
+                            merged_cols.extend(part_cols);
+                            total_il += part_il;
+                        }
+                        Ok((merged_cols, total_il))
+                    })?
+                };
+            for c in &mut col_contributors {
+                c.clear();
+            }
             plan.check_cancel("writer push before interleave window")?;
             push(&timestamps, &cs_columns, &source, original.as_ref())?;
             plan.check_cancel("writer push after interleave window")?;
             result.batches += 1;
             result.perf.interleaved_columns +=
-                (2 + usize::from(plan.store_original) + plan.preserved.len()) as u64;
+                2 + u64::from(plan.store_original) + interleaved_cs_cols;
             // M23b transit gauge (debug builds of the OOM analysis): counts
             // only — proves the staged-transit bound vs writer-side growth.
             // m25: plus the pending chunks' ARROW bytes (width-scaled: every
@@ -5271,6 +5391,7 @@ fn stream_concat_windows(
 ) -> Result<MergeStreamResult, anyhow::Error> {
     std::thread::scope(|scope| {
         let mut result = MergeStreamResult::default();
+        let mut null_cache = NullArrayCache::default();
         for run in runs.iter().filter(|run| run.rows > 0) {
             let (key, data, _) = &inputs[run.input];
             plan.check_cancel_context("concat run before", key)?;
@@ -5300,12 +5421,8 @@ fn stream_concat_windows(
                     let timestamps = chunk.timestamps.slice(start, len);
                     let source = chunk.source.slice(start, len);
                     let original = chunk.original.slice(start, len);
-                    let cs_columns: Vec<(String, ArrayRef)> = plan
-                        .preserved
-                        .iter()
-                        .zip(&chunk.cs)
-                        .map(|((name, _), column)| (name.clone(), column.slice(start, len)))
-                        .collect();
+                    let cs_columns =
+                        materialize_chunk_cs_columns(plan, &chunk, start, len, &mut null_cache);
                     push(
                         &timestamps,
                         &cs_columns,
@@ -5529,14 +5646,11 @@ fn drain_input_cursor(
     writer: &mut VixWriter,
 ) -> Result<usize, anyhow::Error> {
     let mut batches = 0usize;
+    let mut null_cache = NullArrayCache::default();
     while let Some(chunk) = cursor.next_chunk()? {
         plan.check_cancel_context("writer push before disjoint chunk", &cursor.key)?;
-        let cs_columns: Vec<(String, ArrayRef)> = plan
-            .preserved
-            .iter()
-            .zip(&chunk.cs)
-            .map(|((name, _), column)| (name.clone(), Arc::clone(column)))
-            .collect();
+        let cs_columns =
+            materialize_chunk_cs_columns(plan, &chunk, 0, chunk.rows(), &mut null_cache);
         writer.push_docs_rows_unindexed(
             &chunk.timestamps,
             &cs_columns,
@@ -5547,6 +5661,344 @@ fn drain_input_cursor(
         batches += 1;
     }
     Ok(batches)
+}
+
+/// Expand a sparse [`MergeChunk`]'s present columns to the full `plan.preserved`
+/// order, slicing each present column to `start..start + len` and sharing a
+/// cached all-null array for every column absent from this input.
+fn materialize_chunk_cs_columns(
+    plan: &MergePlan,
+    chunk: &MergeChunk,
+    start: usize,
+    len: usize,
+    null_cache: &mut NullArrayCache,
+) -> Vec<(String, ArrayRef)> {
+    let full_chunk = start == 0 && len == chunk.rows();
+    let mut out = Vec::with_capacity(plan.preserved.len());
+    let mut next_present = 0usize;
+    let present = &chunk.present_preserved;
+    for (col_idx, (name, target_type)) in plan.preserved.iter().enumerate() {
+        let array = if next_present < present.len() && present[next_present] == col_idx {
+            let col = &chunk.cs[next_present];
+            next_present += 1;
+            if full_chunk {
+                Arc::clone(col)
+            } else {
+                col.slice(start, len)
+            }
+        } else {
+            null_cache.get(target_type, len)
+        };
+        out.push((name.clone(), array));
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn interleave_preserved_range(
+    preserved: &[(String, DataType)],
+    contributors: &[Vec<(usize, usize)>],
+    staged: &[StagedInput],
+    indices: &[(usize, usize)],
+    input_out_rows: &[Vec<(u32, u32)>],
+    shared_nulls: &FastHashMap<DataType, (ArrayRef, ArrayRef)>,
+    window_rows: usize,
+    num_staged: usize,
+) -> Result<(Vec<(String, ArrayRef)>, u64), anyhow::Error> {
+    let mut out = Vec::with_capacity(preserved.len());
+    let mut interleaved_cols = 0u64;
+    let mut slot_of_input: Vec<usize> = vec![0; num_staged];
+    let mut col_indices: Vec<(usize, usize)> = Vec::new();
+    let mut utf8_entries: Vec<(u32, u16, u32, u32)> = Vec::new();
+    for ((name, target_type), contribs) in preserved.iter().zip(contributors) {
+        let (full_null, one_null) = &shared_nulls[target_type];
+        let col_arr = if contribs.is_empty() {
+            Arc::clone(full_null)
+        } else if contribs.len() == num_staged {
+            interleaved_cols += 1;
+            let arrays_buf: Vec<&dyn Array> = contribs
+                .iter()
+                .map(|&(s_idx, local_idx)| staged[s_idx].cs[local_idx].as_ref())
+                .collect();
+            interleave(&arrays_buf, indices)?
+        } else {
+            interleaved_cols += 1;
+            if let Some(arr) = try_sparse_interleave(
+                target_type,
+                contribs,
+                staged,
+                input_out_rows,
+                full_null,
+                window_rows,
+                &mut utf8_entries,
+            )? {
+                arr
+            } else {
+                let k = contribs.len();
+                let mut arrays_buf: Vec<&dyn Array> = Vec::with_capacity(k + 1);
+                for slot in &mut slot_of_input[..num_staged] {
+                    *slot = k;
+                }
+                for (slot, &(s_idx, local_idx)) in contribs.iter().enumerate() {
+                    slot_of_input[s_idx] = slot;
+                    arrays_buf.push(staged[s_idx].cs[local_idx].as_ref());
+                }
+                arrays_buf.push(one_null.as_ref());
+                col_indices.clear();
+                col_indices.reserve(window_rows);
+                for &(s_idx, row_pos) in indices {
+                    let slot = slot_of_input[s_idx];
+                    if slot < k {
+                        col_indices.push((slot, row_pos));
+                    } else {
+                        col_indices.push((k, 0));
+                    }
+                }
+                interleave(&arrays_buf, &col_indices)?
+            }
+        };
+        out.push((name.clone(), col_arr));
+    }
+    Ok((out, interleaved_cols))
+}
+
+/// O(present_rows) sparse interleave for common analytical column types
+/// (`Utf8`, `Int64`, `Float64`, `Int32`, `UInt64`, `Float32`). Visits only the
+/// rows belonging to the `K` contributing inputs instead of scanning all
+/// `window_rows` NULL slots from absent inputs.
+fn try_sparse_interleave(
+    target_type: &DataType,
+    contribs: &[(usize, usize)],
+    staged: &[StagedInput],
+    input_out_rows: &[Vec<(u32, u32)>],
+    full_null: &ArrayRef,
+    window_rows: usize,
+    utf8_entries: &mut Vec<(u32, u16, u32, u32)>,
+) -> Result<Option<ArrayRef>, anyhow::Error> {
+    if contribs.len() > u16::MAX as usize || window_rows > u32::MAX as usize {
+        return Ok(None);
+    }
+    match target_type {
+        DataType::Utf8 => {
+            // Fast check: all contributing arrays must be StringArray (Utf8).
+            let mut src_arrays: Vec<&StringArray> = Vec::with_capacity(contribs.len());
+            for &(s_idx, local_idx) in contribs {
+                let Some(sa) = staged[s_idx].cs[local_idx]
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                else {
+                    return Ok(None);
+                };
+                src_arrays.push(sa);
+            }
+            utf8_entries.clear();
+            let mut total_bytes = 0usize;
+            for (c_slot, &(s_idx, _)) in contribs.iter().enumerate() {
+                let sa = src_arrays[c_slot];
+                let offsets = sa.value_offsets();
+                if let Some(nulls) = sa.nulls() {
+                    for &(out_row, in_pos) in &input_out_rows[s_idx] {
+                        let idx = in_pos as usize;
+                        if nulls.is_valid(idx) {
+                            let s = offsets[idx] as u32;
+                            let e = offsets[idx + 1] as u32;
+                            total_bytes += (e - s) as usize;
+                            utf8_entries.push((out_row, c_slot as u16, s, e));
+                        }
+                    }
+                } else {
+                    for &(out_row, in_pos) in &input_out_rows[s_idx] {
+                        let idx = in_pos as usize;
+                        let s = offsets[idx] as u32;
+                        let e = offsets[idx + 1] as u32;
+                        total_bytes += (e - s) as usize;
+                        utf8_entries.push((out_row, c_slot as u16, s, e));
+                    }
+                }
+            }
+            if utf8_entries.is_empty() {
+                return Ok(Some(Arc::clone(full_null)));
+            }
+            if i32::try_from(total_bytes).is_err() {
+                return Ok(None);
+            }
+            if contribs.len() > 1 {
+                utf8_entries.sort_unstable_by_key(|e| e.0);
+            }
+            let mut out_offsets = vec![0i32; window_rows + 1];
+            let mut out_values = Vec::<u8>::with_capacity(total_bytes);
+            let mut validity = arrow::buffer::MutableBuffer::new_null(window_rows);
+            let validity_slice = validity.as_slice_mut();
+            let mut prev_fill = 1usize;
+            let mut cur_off = 0i32;
+            for &(out_row, c_slot, s, e) in utf8_entries.iter() {
+                let r = out_row as usize;
+                if prev_fill <= r {
+                    out_offsets[prev_fill..=r].fill(cur_off);
+                }
+                let src_data = src_arrays[c_slot as usize].value_data();
+                out_values.extend_from_slice(&src_data[s as usize..e as usize]);
+                cur_off += (e - s) as i32;
+                out_offsets[r + 1] = cur_off;
+                arrow::util::bit_util::set_bit(validity_slice, r);
+                prev_fill = r + 2;
+            }
+            if prev_fill <= window_rows {
+                out_offsets[prev_fill..=window_rows].fill(cur_off);
+            }
+            let null_buf = arrow::buffer::NullBuffer::new(arrow::buffer::BooleanBuffer::new(
+                validity.into(),
+                0,
+                window_rows,
+            ));
+            let arr = StringArray::new(
+                arrow::buffer::OffsetBuffer::new(arrow::buffer::ScalarBuffer::from(out_offsets)),
+                arrow::buffer::Buffer::from(out_values),
+                Some(null_buf),
+            );
+            Ok(Some(Arc::new(arr) as ArrayRef))
+        }
+        DataType::Int64 => sparse_interleave_primitive::<arrow::datatypes::Int64Type>(
+            contribs,
+            staged,
+            input_out_rows,
+            full_null,
+            window_rows,
+        ),
+        DataType::Float64 => sparse_interleave_primitive::<arrow::datatypes::Float64Type>(
+            contribs,
+            staged,
+            input_out_rows,
+            full_null,
+            window_rows,
+        ),
+        DataType::Int32 => sparse_interleave_primitive::<arrow::datatypes::Int32Type>(
+            contribs,
+            staged,
+            input_out_rows,
+            full_null,
+            window_rows,
+        ),
+        DataType::UInt64 => sparse_interleave_primitive::<arrow::datatypes::UInt64Type>(
+            contribs,
+            staged,
+            input_out_rows,
+            full_null,
+            window_rows,
+        ),
+        DataType::Float32 => sparse_interleave_primitive::<arrow::datatypes::Float32Type>(
+            contribs,
+            staged,
+            input_out_rows,
+            full_null,
+            window_rows,
+        ),
+        DataType::Boolean => {
+            let mut values = arrow::buffer::MutableBuffer::new_null(window_rows);
+            let mut validity = arrow::buffer::MutableBuffer::new_null(window_rows);
+            let val_slice = values.as_slice_mut();
+            let valid_slice = validity.as_slice_mut();
+            let mut valid_count = 0usize;
+            for &(s_idx, local_idx) in contribs {
+                let Some(ba) = staged[s_idx].cs[local_idx]
+                    .as_any()
+                    .downcast_ref::<arrow::array::BooleanArray>()
+                else {
+                    return Ok(None);
+                };
+                if let Some(nulls) = ba.nulls() {
+                    for &(out_row, in_pos) in &input_out_rows[s_idx] {
+                        let idx = in_pos as usize;
+                        if nulls.is_valid(idx) {
+                            let r = out_row as usize;
+                            if ba.value(idx) {
+                                arrow::util::bit_util::set_bit(val_slice, r);
+                            }
+                            arrow::util::bit_util::set_bit(valid_slice, r);
+                            valid_count += 1;
+                        }
+                    }
+                } else {
+                    for &(out_row, in_pos) in &input_out_rows[s_idx] {
+                        let idx = in_pos as usize;
+                        let r = out_row as usize;
+                        if ba.value(idx) {
+                            arrow::util::bit_util::set_bit(val_slice, r);
+                        }
+                        arrow::util::bit_util::set_bit(valid_slice, r);
+                        valid_count += 1;
+                    }
+                }
+            }
+            if valid_count == 0 {
+                return Ok(Some(Arc::clone(full_null)));
+            }
+            let val_buf = arrow::buffer::BooleanBuffer::new(values.into(), 0, window_rows);
+            let null_buf = arrow::buffer::NullBuffer::new(arrow::buffer::BooleanBuffer::new(
+                validity.into(),
+                0,
+                window_rows,
+            ));
+            Ok(Some(
+                Arc::new(arrow::array::BooleanArray::new(val_buf, Some(null_buf))) as ArrayRef,
+            ))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn sparse_interleave_primitive<T: arrow::datatypes::ArrowPrimitiveType>(
+    contribs: &[(usize, usize)],
+    staged: &[StagedInput],
+    input_out_rows: &[Vec<(u32, u32)>],
+    full_null: &ArrayRef,
+    window_rows: usize,
+) -> Result<Option<ArrayRef>, anyhow::Error> {
+    let mut values: Vec<T::Native> = vec![T::default_value(); window_rows];
+    let mut validity = arrow::buffer::MutableBuffer::new_null(window_rows);
+    let validity_slice = validity.as_slice_mut();
+    let mut valid_count = 0usize;
+    for &(s_idx, local_idx) in contribs {
+        let Some(pa) = staged[s_idx].cs[local_idx]
+            .as_any()
+            .downcast_ref::<arrow::array::PrimitiveArray<T>>()
+        else {
+            return Ok(None);
+        };
+        let src_vals = pa.values();
+        if let Some(nulls) = pa.nulls() {
+            for &(out_row, in_pos) in &input_out_rows[s_idx] {
+                let idx = in_pos as usize;
+                if nulls.is_valid(idx) {
+                    let r = out_row as usize;
+                    values[r] = src_vals[idx];
+                    arrow::util::bit_util::set_bit(validity_slice, r);
+                    valid_count += 1;
+                }
+            }
+        } else {
+            for &(out_row, in_pos) in &input_out_rows[s_idx] {
+                let idx = in_pos as usize;
+                let r = out_row as usize;
+                values[r] = src_vals[idx];
+                arrow::util::bit_util::set_bit(validity_slice, r);
+                valid_count += 1;
+            }
+        }
+    }
+    if valid_count == 0 {
+        return Ok(Some(Arc::clone(full_null)));
+    }
+    let null_buf = arrow::buffer::NullBuffer::new(arrow::buffer::BooleanBuffer::new(
+        validity.into(),
+        0,
+        window_rows,
+    ));
+    let arr = arrow::array::PrimitiveArray::<T>::new(
+        arrow::buffer::ScalarBuffer::from(values),
+        Some(null_buf),
+    );
+    Ok(Some(Arc::new(arr) as ArrayRef))
 }
 
 /// Why one input's #51c passthrough copy did not complete.
@@ -6502,10 +6954,7 @@ fn rebuild_over_sources_admitted(
                 if plan.opts.index_enabled {
                     writer.push_batch_with_source_index_only(&batch, source, original)?;
                 }
-                let src_strs: Vec<String> = (0..source.len())
-                    .map(|i| source.value(i).to_string())
-                    .collect();
-                v4w.push_batch(batch, src_strs, None)?;
+                v4w.push_batch_with_source_array(batch, source, None)?;
             } else {
                 writer.push_batch_with_source(&batch, source, original)?;
             }
@@ -6518,6 +6967,12 @@ fn rebuild_over_sources_admitted(
             }
         }
     } else {
+        let preserved_pos: FastHashMap<&str, usize> = plan
+            .preserved
+            .iter()
+            .enumerate()
+            .map(|(idx, (name, _))| (name.as_str(), idx))
+            .collect();
         let mut push = |ts: &Int64Array,
                         cs: &[(String, ArrayRef)],
                         source: &StringArray,
@@ -6535,17 +6990,14 @@ fn rebuild_over_sources_admitted(
                 for f in plan.writer_schema.fields() {
                     if f.name() == TIMESTAMP_COL_NAME {
                         arrays.push(Arc::new(ts.clone()) as ArrayRef);
-                    } else if let Some((_, col)) = cs.iter().find(|(n, _)| n == f.name()) {
-                        arrays.push(Arc::clone(col));
+                    } else if let Some(&idx) = preserved_pos.get(f.name().as_str()) {
+                        arrays.push(Arc::clone(&cs[idx].1));
                     } else {
                         arrays.push(arrow::array::new_null_array(f.data_type(), ts.len()));
                     }
                 }
                 let batch = RecordBatch::try_new(Arc::clone(&plan.writer_schema), arrays)?;
-                let src_strs: Vec<String> = (0..source.len())
-                    .map(|i| source.value(i).to_string())
-                    .collect();
-                v4w.push_batch(batch, src_strs, None)?;
+                v4w.push_batch_with_source_array(batch, source, None)?;
                 Ok(())
             } else {
                 writer.push_docs_rows(ts, cs, source, original)
@@ -18866,5 +19318,160 @@ mod tests {
         assert_eq!(merged.stats.row_count, 256);
         assert_eq!(merged.stats.max_ts, base_ts + 2_000);
         assert_eq!(merged.stats.min_ts, base_ts + 500 - 127);
+    }
+
+    #[test]
+    fn sparse_interleave_matches_arrow_interleave_exact() {
+        // Differential test covering sliced Utf8 (non-zero offset, empty "", adjacent valid,
+        // leading/trailing nulls), Int64, Float64, and all-null edge cases.
+        let raw_s0 = StringArray::from(vec![
+            Some("skip-prefix"),
+            Some(""),
+            None,
+            Some("alpha"),
+            Some("beta"),
+        ]);
+        let s0_utf8: ArrayRef = Arc::new(raw_s0.slice(1, 4)); // ["", None, "alpha", "beta"]
+        let s2_utf8: ArrayRef = Arc::new(StringArray::from(vec![Some("gamma"), Some(""), None]));
+
+        let raw_i0 = Int64Array::from(vec![Some(999), Some(-10), None, Some(0), Some(42)]);
+        let s0_i64: ArrayRef = Arc::new(raw_i0.slice(1, 4));
+        let s2_i64: ArrayRef = Arc::new(Int64Array::from(vec![None, Some(77), Some(-1)]));
+
+        let s0_f64: ArrayRef = Arc::new(arrow::array::Float64Array::from(vec![
+            Some(1.5),
+            None,
+            Some(0.0),
+            Some(-3.25),
+        ]));
+        let s2_f64: ArrayRef = Arc::new(arrow::array::Float64Array::from(vec![
+            Some(2.5),
+            None,
+            Some(9.0),
+        ]));
+        let raw_b0 = arrow::array::BooleanArray::from(vec![
+            Some(true),
+            Some(false),
+            None,
+            Some(true),
+            Some(false),
+        ]);
+        let s0_bool: ArrayRef = Arc::new(raw_b0.slice(1, 4));
+        let s2_bool: ArrayRef = Arc::new(arrow::array::BooleanArray::from(vec![
+            Some(true),
+            Some(false),
+            None,
+        ]));
+
+        let staged = vec![
+            StagedInput {
+                timestamps: Arc::new(Int64Array::from(vec![0; 4])),
+                cs: vec![
+                    Arc::clone(&s0_utf8),
+                    Arc::clone(&s0_i64),
+                    Arc::clone(&s0_f64),
+                    Arc::clone(&s0_bool),
+                ],
+                present_preserved: vec![0, 1, 2, 3].into(),
+                source: Arc::new(StringArray::from(vec!["{}"; 4])),
+                original: Arc::new(StringArray::new_null(4)),
+            },
+            StagedInput {
+                timestamps: Arc::new(Int64Array::from(vec![0; 3])),
+                cs: Vec::new(), // absent input
+                present_preserved: Vec::new().into(),
+                source: Arc::new(StringArray::from(vec!["{}"; 3])),
+                original: Arc::new(StringArray::new_null(3)),
+            },
+            StagedInput {
+                timestamps: Arc::new(Int64Array::from(vec![0; 3])),
+                cs: vec![
+                    Arc::clone(&s2_utf8),
+                    Arc::clone(&s2_i64),
+                    Arc::clone(&s2_f64),
+                    Arc::clone(&s2_bool),
+                ],
+                present_preserved: vec![0, 1, 2, 3].into(),
+                source: Arc::new(StringArray::from(vec!["{}"; 3])),
+                original: Arc::new(StringArray::new_null(3)),
+            },
+        ];
+
+        // Interleaved order touching adjacent valid rows, leading/trailing nulls, and absent input 1.
+        let indices: Vec<(usize, usize)> = vec![
+            (1, 0),
+            (0, 0), // ""
+            (2, 0), // "gamma"
+            (0, 1), // None
+            (1, 1),
+            (0, 2), // "alpha"
+            (0, 3), // "beta"
+            (2, 1), // ""
+            (2, 2), // None
+            (1, 2),
+        ];
+        let window_rows = indices.len();
+        let mut input_out_rows: Vec<Vec<(u32, u32)>> = vec![Vec::new(); 3];
+        for (out_row, &(s_idx, in_pos)) in indices.iter().enumerate() {
+            input_out_rows[s_idx].push((out_row as u32, in_pos as u32));
+        }
+        let mut utf8_entries = Vec::new();
+
+        for (col_idx, dt) in [
+            (0usize, DataType::Utf8),
+            (1usize, DataType::Int64),
+            (2usize, DataType::Float64),
+            (3usize, DataType::Boolean),
+        ] {
+            let full_null = arrow::array::new_null_array(&dt, window_rows);
+            let absent_arr = arrow::array::new_null_array(&dt, 3);
+            let expected = interleave(
+                &[
+                    staged[0].cs[col_idx].as_ref(),
+                    absent_arr.as_ref(),
+                    staged[2].cs[col_idx].as_ref(),
+                ],
+                &indices,
+            )
+            .unwrap();
+            let actual = try_sparse_interleave(
+                &dt,
+                &[(0, col_idx), (2, col_idx)],
+                &staged,
+                &input_out_rows,
+                &full_null,
+                window_rows,
+                &mut utf8_entries,
+            )
+            .unwrap()
+            .expect("supported type must use sparse fast path");
+            assert_eq!(actual.as_ref(), expected.as_ref(), "mismatch on {dt:?}");
+            // Single-contributor path (exercises unsorted/no-sort Utf8 fast path too).
+            let expected_single = interleave(
+                &[
+                    staged[0].cs[col_idx].as_ref(),
+                    absent_arr.as_ref(),
+                    absent_arr.as_ref(),
+                ],
+                &indices,
+            )
+            .unwrap();
+            let actual_single = try_sparse_interleave(
+                &dt,
+                &[(0, col_idx)],
+                &staged,
+                &input_out_rows,
+                &full_null,
+                window_rows,
+                &mut utf8_entries,
+            )
+            .unwrap()
+            .expect("single contributor must use sparse fast path");
+            assert_eq!(
+                actual_single.as_ref(),
+                expected_single.as_ref(),
+                "single-contributor mismatch on {dt:?}"
+            );
+        }
     }
 }
