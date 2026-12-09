@@ -82,10 +82,11 @@ struct Predicate {
 /// Bytes pulled from the tail of a `.bf` on footer-cache miss. A v2 footer
 /// (DESIGN-COLD-MISS §4 B1) carries the hour chunk's file table, column
 /// table, presence bitmaps and per-section member lists, zstd-compressed:
-/// 64 KiB covers a 256-file chunk with tens of AUTO sections. When the
+/// 128 KiB covers wide-schema production chunks (measured ~90 KiB compressed
+/// for 8k-column `default_logs` chunks) in a single RTT. When the
 /// footer still overflows the probe, [`footer_shortfall`] issues one exact
 /// second read.
-const BLOOM_SUFFIX_PROBE_BYTES: u64 = 64 * 1024;
+const BLOOM_SUFFIX_PROBE_BYTES: u64 = 128 * 1024;
 
 /// Outcome of running one (date, bloom_ver) bucket. The `Ok` variant carries
 /// one tuple per resolvable `(file_idx, pred_idx, value_idx)`; missing
@@ -294,7 +295,21 @@ pub async fn prune(
     //    check_block per target. Outer concurrency is config-driven.
     let total_groups = specs.len();
     let with_bloom_ref = &with_bloom;
-    // (the outer concurrency, `bloom_prefetch_concurrency()`, is shared with stage 1b)
+    // Scale outer group concurrency inversely when a predicate fans out into
+    // many values (e.g. `IN(50)`) so total concurrent S3 range GETs stay near
+    // ~1,000-1,500 instead of 256 × 50 socket storms, while single-value lookups
+    // run at full `bloom_prefetch_concurrency()`.
+    let max_pred_values = predicates
+        .iter()
+        .map(|p| p.values.len())
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let group_concurrency = if max_pred_values <= 4 {
+        concurrency
+    } else {
+        (concurrency.saturating_mul(4) / max_pred_values).clamp(32, concurrency)
+    };
     let results: Vec<(Group, GroupResult)> = stream::iter(specs)
         .map(|spec| async move {
             let group = spec.group.clone();
@@ -309,7 +324,7 @@ pub async fn prune(
             .await;
             (group, res)
         })
-        .buffer_unordered(concurrency)
+        .buffer_unordered(group_concurrency)
         .collect()
         .await;
 
@@ -629,6 +644,12 @@ async fn run_group_with_reader(
     // contiguous section read and passing the known `.bf` file size to
     // `BlockCache` to avoid the cold 2-RTT serial size probe.
     let known_size = (reader.file_size() > 0).then_some(reader.file_size());
+    let effective_bs = bloom_effective_block_size();
+    // Cap `BlockCache` gap-bridging for `.bf` sparse row reads to 2 cache
+    // blocks (32 KiB on 16 KiB blocks) so 50 random rows inside a 26 MiB
+    // `o2:any` composite section do not bridge 500 KiB holes into a 26 MiB
+    // whole-section download (20+ GB burst / FillQueue saturation).
+    let max_coalesce_gap = Some(effective_bs.saturating_mul(2));
     let fetched = match resolve_rows_with_cache(
         account,
         path,
@@ -636,10 +657,16 @@ async fn run_group_with_reader(
         predicates,
         &rows,
         &BLOOM_BODY_CACHE,
-        bloom_effective_block_size(),
+        effective_bs,
         |ranges| async move {
-            infra::cache::storage::get_ranges_sized(account, &path.into(), &ranges, known_size)
-                .await
+            infra::cache::storage::get_ranges_sized(
+                account,
+                &path.into(),
+                &ranges,
+                known_size,
+                max_coalesce_gap,
+            )
+            .await
         },
     )
     .await

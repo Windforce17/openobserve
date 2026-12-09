@@ -299,6 +299,7 @@ pub async fn get_ranges_sized(
     location: &Path,
     ranges: &[Range<u64>],
     known_object_size: Option<u64>,
+    max_coalesce_gap_bytes: Option<u64>,
 ) -> Result<Vec<bytes::Bytes>> {
     if ranges.is_empty() {
         return Ok(Vec::new());
@@ -308,8 +309,15 @@ pub async fn get_ranges_sized(
         return Ok(v);
     }
     let blocks = file_data::block::global().map(|blocks| blocks.as_ref());
-    if let Some(v) =
-        block_get_ranges_sized(account, &path, ranges, known_object_size, blocks).await?
+    if let Some(v) = block_get_ranges_sized(
+        account,
+        &path,
+        ranges,
+        known_object_size,
+        max_coalesce_gap_bytes,
+        blocks,
+    )
+    .await?
     {
         return Ok(v);
     }
@@ -476,7 +484,7 @@ async fn block_get_ranges(
     ranges: &[Range<u64>],
     blocks: Option<&file_data::block::BlockCache>,
 ) -> Result<Option<Vec<Bytes>>> {
-    block_get_ranges_sized(account, file, ranges, None, blocks).await
+    block_get_ranges_sized(account, file, ranges, None, None, blocks).await
 }
 
 async fn block_get_ranges_sized(
@@ -484,6 +492,7 @@ async fn block_get_ranges_sized(
     file: &str,
     ranges: &[Range<u64>],
     known_object_size: Option<u64>,
+    max_coalesce_gap_bytes: Option<u64>,
     blocks: Option<&file_data::block::BlockCache>,
 ) -> Result<Option<Vec<Bytes>>> {
     let total = ranges.iter().map(|r| r.end.saturating_sub(r.start)).sum();
@@ -493,7 +502,14 @@ async fn block_get_ranges_sized(
     let fetch = block_fetcher(account.to_string(), file.to_string());
     Ok(Some(
         blocks
-            .read_through_many_sized(file, ranges, known_object_size, None, &fetch)
+            .read_through_many_sized(
+                file,
+                ranges,
+                known_object_size,
+                max_coalesce_gap_bytes,
+                None,
+                &fetch,
+            )
             .await?
             .bytes,
     ))

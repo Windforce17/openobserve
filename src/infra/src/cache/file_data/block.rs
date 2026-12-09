@@ -537,8 +537,13 @@ fn merge_ranges(ranges: impl Iterator<Item = Range<u64>>) -> Vec<Range<u64>> {
 
 /// Coalesce sorted, disjoint block runs separated by at most the configured
 /// coalesce gap so nearby missing blocks issue one remote GET.
-fn coalesce_block_runs(runs: Vec<Range<u64>>, block_size: u64) -> Vec<Range<u64>> {
-    let gap_blocks = effective_coalesce_gap_bytes().div_ceil(block_size);
+fn coalesce_block_runs(
+    runs: Vec<Range<u64>>,
+    block_size: u64,
+    max_gap_bytes: Option<u64>,
+) -> Vec<Range<u64>> {
+    let gap_bytes = max_gap_bytes.unwrap_or_else(effective_coalesce_gap_bytes);
+    let gap_blocks = gap_bytes.div_ceil(block_size);
     let mut merged: Vec<Range<u64>> = Vec::with_capacity(runs.len());
     for run in runs {
         match merged.last_mut() {
@@ -976,6 +981,7 @@ impl Entry {
         &self,
         block_ranges: &[Range<u64>],
         covered: &[(Range<u64>, Bytes)],
+        max_gap_bytes: Option<u64>,
     ) -> Vec<Range<u64>> {
         let state = self.state.lock();
         let mut runs: Vec<Range<u64>> = Vec::new();
@@ -993,7 +999,7 @@ impl Entry {
             }
         }
         drop(state);
-        coalesce_block_runs(runs, self.block_size)
+        coalesce_block_runs(runs, self.block_size, max_gap_bytes)
     }
 
     /// Mark `blocks` present after their bytes were written; returns the
@@ -1323,7 +1329,7 @@ impl BlockCache {
         owner: Option<Arc<dyn Send + Sync>>,
         fetch: &(dyn Fn(Range<u64>) -> FetchFuture + Sync),
     ) -> object_store::Result<BlockReads> {
-        self.read_through_many_sized(key, requested, None, owner, fetch)
+        self.read_through_many_sized(key, requested, None, None, owner, fetch)
             .await
     }
 
@@ -1331,11 +1337,17 @@ impl BlockCache {
     /// object's exact byte size (e.g. a `.bf` whose footer was just parsed),
     /// a cold cache entry skips the serial first-block size probe and fetches
     /// all missing blocks in one parallel wave.
+    ///
+    /// `max_coalesce_gap_bytes` optionally overrides the global 1 MiB coalesce
+    /// gap (e.g. sparse `.bf` row reads inside a 26 MiB composite section pass
+    /// a small gap so 50 random rows do not bridge 500 KiB holes into a 26 MiB
+    /// whole-section download).
     pub async fn read_through_many_sized(
         &self,
         key: &str,
         requested: &[Range<u64>],
         known_object_size: Option<u64>,
+        max_coalesce_gap_bytes: Option<u64>,
         owner: Option<Arc<dyn Send + Sync>>,
         fetch: &(dyn Fn(Range<u64>) -> FetchFuture + Sync),
     ) -> object_store::Result<BlockReads> {
@@ -1382,6 +1394,7 @@ impl BlockCache {
                 let cold_runs = coalesce_block_runs(
                     merge_ranges(wanted.iter().map(|r| r.start / bs..r.end.div_ceil(bs))),
                     bs,
+                    max_coalesce_gap_bytes,
                 );
                 let fetches: Vec<FetchFuture> = cold_runs
                     .iter()
@@ -1463,7 +1476,7 @@ impl BlockCache {
             .iter()
             .map(|r| r.start / bs..r.end.div_ceil(bs))
             .collect();
-        let missing = entry.missing_runs(&wanted_blocks, &fills);
+        let missing = entry.missing_runs(&wanted_blocks, &fills, max_coalesce_gap_bytes);
         if !missing.is_empty() {
             // Futures are created eagerly: a lazy map over `&missing` held
             // across the await makes this future's type non-spawnable.
@@ -4131,7 +4144,7 @@ mod tests {
         // skipped so plan_ranges coalesces blocks 0..3 into ONE single remote GET.
         let ranges = [10..42, 2 * BS + 16..2 * BS + 48];
         let reads = cache
-            .read_through_many_sized(KEY, &ranges, Some(4 * BS), None, &fetch)
+            .read_through_many_sized(KEY, &ranges, Some(4 * BS), None, None, &fetch)
             .await
             .unwrap();
         assert_eq!(reads.outcome, Outcome::Miss);
@@ -4149,7 +4162,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         let warm = cache
-            .read_through_many_sized(KEY, &ranges, Some(4 * BS), None, &fetch)
+            .read_through_many_sized(KEY, &ranges, Some(4 * BS), None, None, &fetch)
             .await
             .unwrap();
         assert_eq!(warm.outcome, Outcome::Hit);
@@ -4170,7 +4183,7 @@ mod tests {
         // GETs in one cold wave, with zero duplicate fetch of the second run.
         let ranges = [10..42, far_block * BS + 16..far_block * BS + 48];
         let reads = cache
-            .read_through_many_sized(KEY, &ranges, Some(total), None, &fetch)
+            .read_through_many_sized(KEY, &ranges, Some(total), None, None, &fetch)
             .await
             .unwrap();
         assert_eq!(reads.outcome, Outcome::Miss);
@@ -4196,7 +4209,14 @@ mod tests {
             })
         };
         let err = cache
-            .read_through_many_sized("missing.bf", &[0..32], Some(4 * BS), None, &failing_fetch)
+            .read_through_many_sized(
+                "missing.bf",
+                &[0..32],
+                Some(4 * BS),
+                None,
+                None,
+                &failing_fetch,
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, object_store::Error::NotFound { .. }));
@@ -4204,6 +4224,24 @@ mod tests {
             cache.get_entry("missing.bf").is_none(),
             "failed cold sized fetch must not leave a ghost entry"
         );
+
+        // Explicit small `max_coalesce_gap_bytes = Some(0)` must NOT bridge a
+        // 1-block gap (prevents sparse `.bf` rows from coalescing into 26 MiB GETs).
+        let remote2 = Remote::new((4 * BS) as usize);
+        let fetch2 = remote2.fetcher();
+        let tight = cache
+            .read_through_many_sized(
+                "sparse.bf",
+                &[10..42, 2 * BS + 16..2 * BS + 48],
+                Some(4 * BS),
+                Some(0),
+                None,
+                &fetch2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(tight.remote_bytes, 2 * BS);
+        assert_eq!(remote2.calls(), 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4283,7 +4321,7 @@ mod tests {
         assert_eq!(entry.mark_present(0..1), 0);
         let wanted = 0..1;
         assert_eq!(
-            entry.missing_runs(std::slice::from_ref(&wanted), &[]),
+            entry.missing_runs(std::slice::from_ref(&wanted), &[], None),
             vec![0..1]
         );
         wait_gone(&dir.path().join(KEY)).await;

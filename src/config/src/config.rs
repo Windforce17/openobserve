@@ -2890,7 +2890,7 @@ pub struct Limit {
         name = "ZO_BLOOM_FETCH_CONCURRENCY",
         default = 0,
         help = "Max concurrent `.bf` group buckets fetched in parallel during bloom pruning. \
-                0 = auto: (cpu_num * 32).clamp(64, 512) in cluster mode, (cpu_num * 8).clamp(16, 128) in local mode."
+                0 = auto: (cpu_num * 16).clamp(64, 256) in cluster mode, (cpu_num * 8).clamp(16, 128) in local mode."
     )]
     pub bloom_fetch_concurrency: usize,
     #[env_config(
@@ -3502,7 +3502,7 @@ pub struct Limit {
     pub vix_reader_cache_max_size: usize,
     #[env_config(
         name = "ZO_BLOOM_FOOTER_CACHE_MAX_SIZE",
-        default = 0, // MB, default is 1% of total memory, clamped to [32, 256] MB
+        default = 0, // MB, default is 2% of total memory, clamped to [32, 512] MB
         help = "Maximum memory size in MB for the bloom-filter footer cache. The cache holds the PARSED footer of each `.bf` (section tables, and for v2 the group file table + presence bits, accounted by decoded size) so subsequent prune calls skip both the suffix-range GET and the footer decode. `.bf` body bytes are not cached here — they go through the regular file_data cache."
     )]
     pub bloom_footer_cache_max_size: usize,
@@ -4824,7 +4824,7 @@ fn check_limit_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
         if cfg.common.local_mode {
             cfg.limit.bloom_fetch_concurrency = (cpu_num * 8).clamp(16, 128);
         } else {
-            cfg.limit.bloom_fetch_concurrency = (cpu_num * 32).clamp(64, 512);
+            cfg.limit.bloom_fetch_concurrency = (cpu_num * 16).clamp(64, 256);
         }
     }
     cfg.limit.bloom_fetch_concurrency = max(1, cfg.limit.bloom_fetch_concurrency);
@@ -5587,12 +5587,12 @@ fn check_memory_config_with(cfg: &mut Config, mem_total: usize) -> Result<(), an
         cfg.limit.inverted_index_footer_cache_max_size *= SIZE_IN_MB as usize;
     }
     if cfg.limit.bloom_footer_cache_max_size == 0 {
-        // 1% of total mem, clamped to [32, 256] MB. Bloom footers are an
-        // order of magnitude smaller than inverted-index footers (footer
-        // payload ≈ 24 B per file × 3 fields + per-field header ≈ 7.5 KB
-        // per `.bf`), so the cache holds 4-32 K entries at this size.
+        // 2% of total mem, clamped to [32, 512] MB. v2 group footers carry
+        // wide-schema column tables + per-file presence bitmaps (~280-350 KB
+        // decoded each), so a 30-day window (~1,050 `.bf` groups) needs ~300 MB
+        // to stay resident without LRU thrashing across repeated queries.
         cfg.limit.bloom_footer_cache_max_size =
-            ((cfg.limit.mem_total as f64 / SIZE_IN_MB * 0.01) as usize).clamp(32, 256)
+            ((cfg.limit.mem_total as f64 / SIZE_IN_MB * 0.02) as usize).clamp(32, 512)
                 * (SIZE_IN_MB as usize);
     } else {
         cfg.limit.bloom_footer_cache_max_size *= SIZE_IN_MB as usize;
@@ -7651,7 +7651,7 @@ mod tests {
                 ("vix_reader_cache", 4096 * MIB),
                 ("index_result_cache", 256 * MIB),
                 ("file_stat_cache", 819 * MIB),
-                ("bloom_footer_cache", 163 * MIB),
+                ("bloom_footer_cache", 327 * MIB),
                 ("bloom_body_cache", 0),
                 ("file_bloom_cache", 256 * MIB),
                 ("segment_scan_pool", 2048 * MIB),
@@ -7659,9 +7659,9 @@ mod tests {
                 ("memory_cache", 0),
             ]
         );
-        assert_eq!(summary.total, 20438 * MIB);
+        assert_eq!(summary.total, 20602 * MIB);
         assert_eq!(summary.memory_limit, 16 * GIB);
-        assert_eq!(summary.overcommit(), Some(20438 * MIB - 12 * GIB));
+        assert_eq!(summary.overcommit(), Some(20602 * MIB - 12 * GIB));
         let info = summary.info_line();
         let warning = summary
             .warning_line()
@@ -7669,14 +7669,14 @@ mod tests {
         println!("INFO {info}\nWARN {warning}");
         assert!(
             info.starts_with(
-                "Memory budget ceilings: total=19.96 GB (21430796288 bytes) \
+                "Memory budget ceilings: total=20.12 GB (21602762752 bytes) \
                  memory_limit=16.00 GB memory_ledger_target=12.00 GB; datafusion_pool=8.00 GB, "
             ),
             "{info}"
         );
         assert!(
             warning.contains(
-                "total=19.96 GB exceeds memory_ledger_target=12.00 GB by 7.96 GB \
+                "total=20.12 GB exceeds memory_ledger_target=12.00 GB by 8.12 GB \
                  (memory_limit=16.00 GB)"
             ),
             "{warning}"
@@ -7690,11 +7690,11 @@ mod tests {
 
         // ledger off: the sum is still past the 16 GiB limit itself
         let off = crate::memory_budget::CeilingSummary::from_config(&cfg, None);
-        assert_eq!(off.overcommit(), Some(20438 * MIB - 16 * GIB));
+        assert_eq!(off.overcommit(), Some(20602 * MIB - 16 * GIB));
         let warning = off.warning_line().unwrap();
         println!("WARN (ledger off) {warning}");
         assert!(
-            warning.contains("total=19.96 GB exceeds memory_limit=16.00 GB by 3.96 GB; "),
+            warning.contains("total=20.12 GB exceeds memory_limit=16.00 GB by 4.12 GB; "),
             "{warning}"
         );
     }
