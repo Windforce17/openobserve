@@ -104,6 +104,15 @@ pub enum ClaimOrder {
     LateOldestFirst,
 }
 
+/// Lightweight projection for querier-side segment prefetching: avoids
+/// transferring and JSON-decoding `streams` / `stream_ranges` on every poll.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct SegmentPrefetchMeta {
+    pub id: i64,
+    pub object_key: String,
+    pub size: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SegmentMeta {
     pub id: i64,
@@ -880,6 +889,25 @@ pub async fn list_unbuilt_after(after_id: i64, limit: usize) -> Result<Vec<Segme
     }
 }
 
+/// Lightweight variant of [`list_unbuilt_after`] for opportunistic querier
+/// prefetching: selects only `(id, object_key, size)` for `status < Built` so
+/// PostgreSQL serves it via an Index-Only Scan on the partial covering index
+/// without fetching or JSON-decoding `streams` / `stream_ranges`.
+pub async fn list_unbuilt_prefetch_after(
+    after_id: i64,
+    limit: usize,
+) -> Result<Vec<SegmentPrefetchMeta>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    if use_postgres() {
+        postgres::list_unbuilt_prefetch_after(after_id, limit).await
+    } else {
+        sqlite::list_unbuilt_prefetch_after(after_id, limit).await
+    }
+}
+
 /// Fetch segments by id — follower-side resolution of leader-assigned
 /// segment ids. Missing ids are simply absent from the result; the caller
 /// decides whether that is an error.
@@ -1038,7 +1066,146 @@ CREATE TABLE IF NOT EXISTS wal_segments
                 ))
             })?;
 
+        apply_table_tuning(&pool).await;
         create_indexes().await
+    }
+
+    const UNBUILT_PREFETCH_INDEX: &str = "wal_segments_unbuilt_id_idx";
+
+    /// Tune `wal_segments` for high-churn status/lease updates: lower fillfactor
+    /// preserves HOT update headroom, and aggressive autovacuum matches
+    /// `file_list_jobs` / `file_list_deleted`.
+    async fn apply_table_tuning(pool: &sqlx::Pool<sqlx::Postgres>) {
+        let reloptions: Option<String> = sqlx::query_scalar(
+            "SELECT array_to_string(reloptions, ',') FROM pg_class \
+             WHERE oid = to_regclass($1)",
+        )
+        .bind(TABLE)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+        .flatten();
+        if let Some(ref opts) = reloptions
+            && opts.contains("fillfactor=80")
+            && opts.contains("autovacuum_vacuum_scale_factor=0.01")
+        {
+            return;
+        }
+        let sql = format!(
+            r#"ALTER TABLE IF EXISTS {TABLE} SET (
+                fillfactor = 80,
+                autovacuum_vacuum_scale_factor = 0.01,
+                autovacuum_vacuum_cost_delay = 2,
+                autovacuum_vacuum_cost_limit = 1000,
+                autovacuum_analyze_scale_factor = 0.02
+            )"#
+        );
+        if let Err(e) = sqlx::query(&sql).execute(pool).await {
+            log::warn!("[WAL_SEGMENTS] failed to apply table tuning on {TABLE}: {e}");
+        }
+    }
+
+    /// Build the partial covering index for `list_unbuilt_prefetch_after`
+    /// concurrently so rolling boots never take a write-blocking SHARE lock.
+    /// Missing this index only falls back to existing indexes, so concurrent
+    /// creation races are logged and ignored rather than failing boot.
+    async fn ensure_unbuilt_prefetch_index(pool: &sqlx::Pool<sqlx::Postgres>) {
+        // Fast path: index already exists and is valid — no lock needed.
+        let fast_valid: Option<bool> = match sqlx::query_scalar(
+            "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)",
+        )
+        .bind(UNBUILT_PREFETCH_INDEX)
+        .fetch_optional(pool)
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("[WAL_SEGMENTS] check {UNBUILT_PREFETCH_INDEX} failed: {e}");
+                return;
+            }
+        };
+        if fast_valid == Some(true) {
+            return;
+        }
+
+        // Serialize concurrent index build/cleanup across rolling-boot pods on a
+        // single session connection so a second pod never sees an in-progress
+        // CREATE INDEX CONCURRENTLY (`indisvalid = false`) and drops it.
+        let mut conn = match pool.acquire().await {
+            Ok(c) => c,
+            Err(e) => {
+                log::warn!("[WAL_SEGMENTS] acquire conn for {UNBUILT_PREFETCH_INDEX} failed: {e}");
+                return;
+            }
+        };
+        const LOCK_KEY: &str = "obs:wal_segments_unbuilt_id_idx";
+        let locked: bool = match sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtext($1))")
+            .bind(LOCK_KEY)
+            .fetch_one(&mut *conn)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("[WAL_SEGMENTS] try advisory lock for {UNBUILT_PREFETCH_INDEX} failed: {e}");
+                return;
+            }
+        };
+        if !locked {
+            return;
+        }
+
+        let valid: Option<bool> = sqlx::query_scalar(
+            "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)",
+        )
+        .bind(UNBUILT_PREFETCH_INDEX)
+        .fetch_optional(&mut *conn)
+        .await
+        .ok()
+        .flatten();
+        if valid != Some(true) {
+            let mut can_create = true;
+            if valid == Some(false) {
+                let in_progress: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_progress_create_index \
+                     WHERE index_relid = to_regclass($1))",
+                )
+                .bind(UNBUILT_PREFETCH_INDEX)
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap_or(true);
+                if in_progress {
+                    can_create = false;
+                } else if let Err(e) = sqlx::query(&format!(
+                    "DROP INDEX CONCURRENTLY IF EXISTS {UNBUILT_PREFETCH_INDEX}"
+                ))
+                .execute(&mut *conn)
+                .await
+                {
+                    log::warn!("[WAL_SEGMENTS] drop invalid {UNBUILT_PREFETCH_INDEX} failed: {e}");
+                    can_create = false;
+                }
+            }
+            if can_create {
+                let ddl = format!(
+                    "CREATE INDEX CONCURRENTLY IF NOT EXISTS {UNBUILT_PREFETCH_INDEX} \
+                     ON {TABLE} (id) INCLUDE (object_key, size) WHERE status < {}",
+                    SegmentStatus::Built as i16
+                );
+                if let Err(e) = sqlx::query(&ddl).execute(&mut *conn).await {
+                    log::warn!(
+                        "[WAL_SEGMENTS] create {UNBUILT_PREFETCH_INDEX} failed (non-fatal): {e}"
+                    );
+                }
+            }
+        }
+        if let Err(e) = sqlx::query("SELECT pg_advisory_unlock(hashtext($1))")
+            .bind(LOCK_KEY)
+            .execute(&mut *conn)
+            .await
+        {
+            log::warn!("[WAL_SEGMENTS] unlock advisory lock for {UNBUILT_PREFETCH_INDEX} failed: {e}");
+        }
     }
 
     // `wal_segments_object_key_idx` (UNIQUE on object_key) is gone on purpose:
@@ -1066,6 +1233,8 @@ CREATE TABLE IF NOT EXISTS wal_segments
         for (idx, unique, fields) in indices {
             create_index(IndexStatement::new(idx, TABLE, unique, fields)).await?;
         }
+        let pool = CLIENT_DDL.clone();
+        ensure_unbuilt_prefetch_index(&pool).await;
         Ok(())
     }
 
@@ -1241,65 +1410,65 @@ RETURNING {COLUMNS};"#
     pub(super) async fn heartbeat(ids: &[i64], node: &str) -> Result<()> {
         let pool = CLIENT.clone();
         DB_QUERY_NUMS.with_label_values(&["update", TABLE]).inc();
-        let sql = format!(
-            "UPDATE wal_segments SET updated_at = $1 WHERE builder_node = $2 AND status = $3 AND id IN ({});",
-            ids_csv(ids)
-        );
-        sqlx::query(&sql)
-            .bind(now_micros())
-            .bind(node)
-            .bind(SegmentStatus::Building as i16)
-            .execute(&pool)
-            .await
-            .map_err(|e| {
-                Error::Message(format!(
-                    "[WAL_SEGMENTS] heartbeat node={node} ids={ids:?}: {e}"
-                ))
-            })?;
+        sqlx::query(
+            "UPDATE wal_segments SET updated_at = $1 \
+             WHERE builder_node = $2 AND status = $3 AND id = ANY($4);",
+        )
+        .bind(now_micros())
+        .bind(node)
+        .bind(SegmentStatus::Building as i16)
+        .bind(ids)
+        .execute(&pool)
+        .await
+        .map_err(|e| {
+            Error::Message(format!(
+                "[WAL_SEGMENTS] heartbeat node={node} ids={ids:?}: {e}"
+            ))
+        })?;
         Ok(())
     }
 
     pub(super) async fn release_claims(ids: &[i64], node: &str) -> Result<u64> {
         let pool = CLIENT.clone();
         DB_QUERY_NUMS.with_label_values(&["update", TABLE]).inc();
-        let sql = format!(
-            "UPDATE wal_segments SET status = $1, builder_node = '', updated_at = $2 WHERE builder_node = $3 AND status = $4 AND id IN ({});",
-            ids_csv(ids)
-        );
-        let ret = sqlx::query(&sql)
-            .bind(SegmentStatus::Pending as i16)
-            .bind(now_micros())
-            .bind(node)
-            .bind(SegmentStatus::Building as i16)
-            .execute(&pool)
-            .await
-            .map_err(|e| {
-                Error::Message(format!(
-                    "[WAL_SEGMENTS] release_claims node={node} ids={ids:?}: {e}"
-                ))
-            })?;
+        let ret = sqlx::query(
+            "UPDATE wal_segments SET status = $1, builder_node = '', updated_at = $2 \
+             WHERE builder_node = $3 AND status = $4 AND id = ANY($5);",
+        )
+        .bind(SegmentStatus::Pending as i16)
+        .bind(now_micros())
+        .bind(node)
+        .bind(SegmentStatus::Building as i16)
+        .bind(ids)
+        .execute(&pool)
+        .await
+        .map_err(|e| {
+            Error::Message(format!(
+                "[WAL_SEGMENTS] release_claims node={node} ids={ids:?}: {e}"
+            ))
+        })?;
         Ok(ret.rows_affected())
     }
 
     pub(super) async fn mark_built(ids: &[i64], node: &str) -> Result<u64> {
         let pool = CLIENT.clone();
         DB_QUERY_NUMS.with_label_values(&["update", TABLE]).inc();
-        let sql = format!(
-            "UPDATE wal_segments SET status = $1, updated_at = $2, l0_planned = '' WHERE builder_node = $3 AND status = $4 AND id IN ({});",
-            ids_csv(ids)
-        );
-        let ret = sqlx::query(&sql)
-            .bind(SegmentStatus::Built as i16)
-            .bind(now_micros())
-            .bind(node)
-            .bind(SegmentStatus::Building as i16)
-            .execute(&pool)
-            .await
-            .map_err(|e| {
-                Error::Message(format!(
-                    "[WAL_SEGMENTS] mark_built node={node} ids={ids:?}: {e}"
-                ))
-            })?;
+        let ret = sqlx::query(
+            "UPDATE wal_segments SET status = $1, updated_at = $2, l0_planned = '' \
+             WHERE builder_node = $3 AND status = $4 AND id = ANY($5);",
+        )
+        .bind(SegmentStatus::Built as i16)
+        .bind(now_micros())
+        .bind(node)
+        .bind(SegmentStatus::Building as i16)
+        .bind(ids)
+        .execute(&pool)
+        .await
+        .map_err(|e| {
+            Error::Message(format!(
+                "[WAL_SEGMENTS] mark_built node={node} ids={ids:?}: {e}"
+            ))
+        })?;
         Ok(ret.rows_affected())
     }
 
@@ -1334,17 +1503,17 @@ RETURNING {COLUMNS};"#
         DB_QUERY_NUMS.with_label_values(&["update", TABLE]).inc();
         // the flip also clears l0_planned: a committed registration ends the
         // crash-GC's interest in these rows (same statement, same fence)
-        let sql = format!(
-            "UPDATE wal_segments SET status = $1, updated_at = $2, l0_planned = '' WHERE builder_node = $3 AND status = $4 AND id IN ({});",
-            ids_csv(ids)
-        );
-        let ret = match sqlx::query(&sql)
-            .bind(SegmentStatus::Built as i16)
-            .bind(now_micros())
-            .bind(node)
-            .bind(SegmentStatus::Building as i16)
-            .execute(&mut *tx)
-            .await
+        let ret = match sqlx::query(
+            "UPDATE wal_segments SET status = $1, updated_at = $2, l0_planned = '' \
+             WHERE builder_node = $3 AND status = $4 AND id = ANY($5);",
+        )
+        .bind(SegmentStatus::Built as i16)
+        .bind(now_micros())
+        .bind(node)
+        .bind(SegmentStatus::Building as i16)
+        .bind(ids)
+        .execute(&mut *tx)
+        .await
         {
             Ok(v) => v,
             Err(e) => {
@@ -1380,21 +1549,21 @@ RETURNING {COLUMNS};"#
     pub(super) async fn set_l0_planned(ids: &[i64], node: &str, planned_json: &str) -> Result<u64> {
         let pool = CLIENT.clone();
         DB_QUERY_NUMS.with_label_values(&["update", TABLE]).inc();
-        let sql = format!(
-            "UPDATE wal_segments SET l0_planned = $1 WHERE builder_node = $2 AND status = $3 AND id IN ({});",
-            ids_csv(ids)
-        );
-        let ret = sqlx::query(&sql)
-            .bind(planned_json)
-            .bind(node)
-            .bind(SegmentStatus::Building as i16)
-            .execute(&pool)
-            .await
-            .map_err(|e| {
-                Error::Message(format!(
-                    "[WAL_SEGMENTS] set_l0_planned node={node} ids={ids:?}: {e}"
-                ))
-            })?;
+        let ret = sqlx::query(
+            "UPDATE wal_segments SET l0_planned = $1 \
+             WHERE builder_node = $2 AND status = $3 AND id = ANY($4);",
+        )
+        .bind(planned_json)
+        .bind(node)
+        .bind(SegmentStatus::Building as i16)
+        .bind(ids)
+        .execute(&pool)
+        .await
+        .map_err(|e| {
+            Error::Message(format!(
+                "[WAL_SEGMENTS] set_l0_planned node={node} ids={ids:?}: {e}"
+            ))
+        })?;
         Ok(ret.rows_affected())
     }
 
@@ -1554,8 +1723,8 @@ LIMIT $2;"#,
     pub(super) async fn delete(ids: &[i64]) -> Result<()> {
         let pool = CLIENT.clone();
         DB_QUERY_NUMS.with_label_values(&["delete", TABLE]).inc();
-        let sql = format!("DELETE FROM wal_segments WHERE id IN ({});", ids_csv(ids));
-        sqlx::query(&sql)
+        sqlx::query("DELETE FROM wal_segments WHERE id = ANY($1);")
+            .bind(ids)
             .execute(&pool)
             .await
             .map_err(|e| Error::Message(format!("[WAL_SEGMENTS] delete ids={ids:?}: {e}")))?;
@@ -1582,14 +1751,37 @@ LIMIT $2;"#,
         rows_into_metas(rows)
     }
 
+    pub(super) async fn list_unbuilt_prefetch_after(
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<SegmentPrefetchMeta>> {
+        let pool = CLIENT_RO.clone();
+        DB_QUERY_NUMS.with_label_values(&["select", TABLE]).inc();
+        let sql = format!(
+            "SELECT id, object_key, size FROM wal_segments \
+             WHERE id > $1 AND status < {built} ORDER BY id ASC LIMIT $2;",
+            built = SegmentStatus::Built as i16
+        );
+        sqlx::query_as::<_, SegmentPrefetchMeta>(&sql)
+            .bind(after_id)
+            .bind(limit)
+            .fetch_all(&pool)
+            .await
+            .map_err(|e| {
+                Error::Message(format!(
+                    "[WAL_SEGMENTS] list_unbuilt_prefetch_after id>{after_id} limit={limit}: {e}"
+                ))
+            })
+    }
+
     pub(super) async fn get_by_ids(ids: &[i64]) -> Result<Vec<SegmentMeta>> {
         let pool = CLIENT_RO.clone();
         DB_QUERY_NUMS.with_label_values(&["select", TABLE]).inc();
         let sql = format!(
-            "SELECT {COLUMNS} FROM wal_segments WHERE id IN ({}) ORDER BY min_ts ASC, id ASC;",
-            ids_csv(ids)
+            "SELECT {COLUMNS} FROM wal_segments WHERE id = ANY($1) ORDER BY min_ts ASC, id ASC;"
         );
         let rows: Vec<SegmentRow> = sqlx::query_as(&sql)
+            .bind(ids)
             .fetch_all(&pool)
             .await
             .map_err(|e| Error::Message(format!("[WAL_SEGMENTS] get_by_ids ids={ids:?}: {e}")))?;
@@ -2287,6 +2479,27 @@ LIMIT $3;"#
                 ))
             })?;
         rows_into_metas(rows)
+    }
+
+    pub(super) async fn list_unbuilt_prefetch_after(
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<SegmentPrefetchMeta>> {
+        let pool = CLIENT_RO.clone();
+        sqlx::query_as::<_, SegmentPrefetchMeta>(
+            "SELECT id, object_key, size FROM wal_segments \
+             WHERE id > $1 AND status < $2 ORDER BY id ASC LIMIT $3;",
+        )
+        .bind(after_id)
+        .bind(SegmentStatus::Built as i16)
+        .bind(limit)
+        .fetch_all(&pool)
+        .await
+        .map_err(|e| {
+            Error::Message(format!(
+                "[WAL_SEGMENTS] list_unbuilt_prefetch_after id>{after_id} limit={limit}: {e}"
+            ))
+        })
     }
 
     pub(super) async fn get_by_ids(ids: &[i64]) -> Result<Vec<SegmentMeta>> {
@@ -3242,6 +3455,43 @@ LIMIT $6;"#
             vec![id_lit],
             "underscores must match literally; segment {id_wild} is not a candidate"
         );
+    }
+
+    #[tokio::test]
+    async fn test_list_unbuilt_prefetch_after_matches_full_list_and_skips_built() {
+        let _guard = setup().await;
+        let id1 = add(&seg("node-pf", 1, T0, T0 + 1000, &["o/logs/s"]))
+            .await
+            .unwrap();
+        let id2 = add(&seg("node-pf", 2, T0, T0 + 1000, &["o/logs/s"]))
+            .await
+            .unwrap();
+        let id3 = add(&seg("node-pf", 3, T0, T0 + 1000, &["o/logs/s"]))
+            .await
+            .unwrap();
+        // Claim newest two (id3, id2); release id3 back to Pending and mark id2 Built
+        let _ = claim_pending("pf-b", 2, 60).await.unwrap();
+        assert_eq!(release_claims(&[id3], "pf-b").await.unwrap(), 1);
+        assert_eq!(mark_built(&[id2], "pf-b").await.unwrap(), 1);
+
+        let full = list_unbuilt_after(0, 10).await.unwrap();
+        let lite = list_unbuilt_prefetch_after(0, 10).await.unwrap();
+        assert_eq!(lite.len(), full.len());
+        for (l, f) in lite.iter().zip(&full) {
+            assert_eq!(l.id, f.id);
+            assert_eq!(l.object_key, f.object_key);
+            assert_eq!(l.size, f.size);
+        }
+        assert_eq!(
+            lite.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![id1, id3],
+            "Built row id2 must be skipped while Pending/Building rows remain"
+        );
+        // after_id and limit respected
+        let paged = list_unbuilt_prefetch_after(id1, 1).await.unwrap();
+        assert_eq!(paged.len(), 1);
+        assert_eq!(paged[0].id, id3);
+        assert!(list_unbuilt_prefetch_after(0, 0).await.unwrap().is_empty());
     }
 
     #[tokio::test]

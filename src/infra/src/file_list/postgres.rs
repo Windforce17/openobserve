@@ -13,7 +13,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::{collections::HashMap as stdHashMap, sync::LazyLock as Lazy};
+use std::{
+    collections::{BTreeMap, HashMap as stdHashMap},
+    sync::LazyLock as Lazy,
+};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
@@ -25,13 +28,12 @@ use config::{
     },
     metrics::{DB_QUERY_NUMS, DB_QUERY_TIME},
     utils::{
-        hash::Sum64,
         parquet::parse_file_key_columns,
         time::{DAY_MICRO_SECS, end_of_the_day, now_micros},
     },
 };
 use hashbrown::{HashMap, HashSet};
-use sqlx::{Executor, PgConnection, Postgres, QueryBuilder, Row};
+use sqlx::{PgConnection, Postgres, Row};
 
 use crate::{
     db::{
@@ -59,6 +61,53 @@ const FILE_LIST_POST_PARTITION_DAYS: i64 = 7;
 /// 1000-id statements took 26-29 s per follower, one statement took 1.1-2.7 s.
 /// The cap only bounds the size of one bind message (8 bytes per id).
 const QUERY_BY_IDS_BATCH_SIZE: usize = 50_000;
+
+/// Batch chunk size for UNNEST-based bulk DML statements on `file_list` / `file_list_deleted`.
+const UNNEST_BATCH_SIZE: usize = 500;
+
+const INSERT_FILE_LIST_UNNEST_SQL: &str = r#"
+INSERT INTO file_list
+    (account, org, stream, date, file, deleted, min_ts, max_ts, records, original_size, compressed_size, index_size, index_generation, bloom_ver, flattened, updated_at)
+SELECT v.account, v.org, v.stream, v.date, v.file, false, v.min_ts, v.max_ts, v.records, v.original_size, v.compressed_size, v.index_size, v.index_generation, v.bloom_ver, v.flattened, $15
+FROM UNNEST(
+    $1::text[], $2::text[], $3::text[], $4::text[], $5::text[],
+    $6::bigint[], $7::bigint[], $8::bigint[], $9::bigint[], $10::bigint[],
+    $11::bigint[], $12::bigint[], $13::bigint[], $14::boolean[]
+) AS v(account, org, stream, date, file, min_ts, max_ts, records, original_size, compressed_size, index_size, index_generation, bloom_ver, flattened);
+"#;
+
+const INSERT_FILE_LIST_HISTORY_UNNEST_SQL: &str = r#"
+INSERT INTO file_list_history
+    (account, org, stream, date, file, deleted, min_ts, max_ts, records, original_size, compressed_size, index_size, index_generation, bloom_ver, flattened, updated_at)
+SELECT v.account, v.org, v.stream, v.date, v.file, false, v.min_ts, v.max_ts, v.records, v.original_size, v.compressed_size, v.index_size, v.index_generation, v.bloom_ver, v.flattened, $15
+FROM UNNEST(
+    $1::text[], $2::text[], $3::text[], $4::text[], $5::text[],
+    $6::bigint[], $7::bigint[], $8::bigint[], $9::bigint[], $10::bigint[],
+    $11::bigint[], $12::bigint[], $13::bigint[], $14::boolean[]
+) AS v(account, org, stream, date, file, min_ts, max_ts, records, original_size, compressed_size, index_size, index_generation, bloom_ver, flattened);
+"#;
+
+const INSERT_FILE_LIST_DELETED_UNNEST_SQL: &str = r#"
+INSERT INTO file_list_deleted
+    (account, org, stream, date, file, index_generation, index_file, flattened, created_at)
+SELECT v.account, v.org, v.stream, v.date, v.file, v.index_generation, v.index_file, v.flattened, $9
+FROM UNNEST(
+    $1::text[], $2::text[], $3::text[], $4::text[], $5::text[],
+    $6::bigint[], $7::boolean[], $8::boolean[]
+) AS v(account, org, stream, date, file, index_generation, index_file, flattened);
+"#;
+
+const ADD_SWEEP_JOB_RETURNING_SQL: &str = r#"INSERT INTO file_list_jobs
+    (org, stream, offsets, status, node, started_at, updated_at)
+VALUES ($1, $2, $3, $4, '', 0, 1)
+ON CONFLICT (stream, offsets) DO UPDATE SET
+    status = CASE WHEN file_list_jobs.node = '' THEN $4 ELSE file_list_jobs.status END,
+    started_at = CASE WHEN file_list_jobs.node = '' THEN 0 ELSE file_list_jobs.started_at END,
+    dumped = CASE WHEN file_list_jobs.node = '' THEN false ELSE file_list_jobs.dumped END,
+    pending_after_run = CASE WHEN file_list_jobs.node = '' THEN false ELSE file_list_jobs.pending_after_run END,
+    pending_after_dump = CASE WHEN file_list_jobs.node = '' THEN false ELSE true END
+WHERE file_list_jobs.status = $5
+RETURNING id;"#;
 
 const OLD_DATA_HOURS_SQL: &str = r#"
 SELECT date
@@ -150,74 +199,116 @@ impl super::FileList for PostgresFileList {
             return Ok(());
         }
         let pool = CLIENT.clone();
+
+        // Parse and group by `date` once before opening the transaction so each
+        // statement prunes to a single daily partition and uses a single static
+        // UNNEST prepared statement instead of dynamic OR chains.
+        // BTreeMap + per-date sort guarantees deterministic cross-partition lock order.
+        let mut by_date_id: BTreeMap<String, Vec<(i64, i64, i64)>> = BTreeMap::new();
+        let mut by_date_key: BTreeMap<String, Vec<(String, String, i64, i64)>> = BTreeMap::new();
+        for file in expected {
+            let (stream_key, date_key, file_name) =
+                parse_file_key_columns(&file.key).map_err(|e| Error::Message(e.to_string()))?;
+            if file.id > 0 {
+                by_date_id.entry(date_key).or_default().push((
+                    file.id,
+                    file.meta.index_generation,
+                    file.meta.index_size,
+                ));
+            } else {
+                by_date_key.entry(date_key).or_default().push((
+                    stream_key,
+                    file_name,
+                    file.meta.index_generation,
+                    file.meta.index_size,
+                ));
+            }
+        }
+        for rows in by_date_id.values_mut() {
+            rows.sort_unstable_by_key(|r| r.0);
+        }
+        for rows in by_date_key.values_mut() {
+            rows.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        }
         if matches!(&mode, FileListBookKeepMode::History) {
-            for file in expected {
-                let (_, date_key, _) =
-                    parse_file_key_columns(&file.key).map_err(|e| Error::Message(e.to_string()))?;
-                ensure_file_list_partition(&pool, "file_list_history", &date_key).await?;
+            let mut all_dates: HashSet<&str> = HashSet::new();
+            for d in by_date_id.keys() {
+                all_dates.insert(d.as_str());
+            }
+            for d in by_date_key.keys() {
+                all_dates.insert(d.as_str());
+            }
+            for date_key in all_dates {
+                ensure_file_list_partition(&pool, "file_list_history", date_key).await?;
             }
         }
 
         let mut tx = pool.begin().await?;
         let mut retired = Vec::with_capacity(expected.len());
-        // `file_list` is partitioned by `date`; a bare `id = …` arm forces
-        // Postgres to probe every partition of the whole table. Grouping the
-        // arms under one `date = $1` prefix per (date, ≤300 rows) lets the
-        // planner prune to the single partition that holds those rows.
-        for chunk in expected.chunks(300) {
-            // one date group per statement; HashMap order is irrelevant,
-            // only the fence on the total RETURNING count matters
-            let mut by_date: HashMap<String, Vec<&FileKey>> = HashMap::new();
-            for file in chunk {
-                let (_, date_key, _) =
-                    parse_file_key_columns(&file.key).map_err(|e| Error::Message(e.to_string()))?;
-                by_date.entry(date_key).or_default().push(file);
-            }
-            for (date_key, files) in &by_date {
-                let mut query =
-                    QueryBuilder::<Postgres>::new("DELETE FROM file_list WHERE date = ");
-                query.push_bind(date_key);
-                query.push(" AND (");
-                let mut clauses = query.separated(" OR ");
-                for file in files {
-                    if file.id > 0 {
-                        clauses
-                            .push("(id = ")
-                            .push_bind_unseparated(file.id)
-                            .push_unseparated(" AND index_generation = ")
-                            .push_bind_unseparated(file.meta.index_generation)
-                            .push_unseparated(" AND index_size = ")
-                            .push_bind_unseparated(file.meta.index_size)
-                            .push_unseparated(")");
-                    } else {
-                        let (stream_key, date_key, file_name) =
-                            parse_file_key_columns(&file.key)
-                                .map_err(|e| Error::Message(e.to_string()))?;
-                        clauses
-                            .push("(stream = ")
-                            .push_bind_unseparated(stream_key)
-                            .push_unseparated(" AND date = ")
-                            .push_bind_unseparated(date_key)
-                            .push_unseparated(" AND file = ")
-                            .push_bind_unseparated(file_name)
-                            .push_unseparated(" AND index_generation = ")
-                            .push_bind_unseparated(file.meta.index_generation)
-                            .push_unseparated(" AND index_size = ")
-                            .push_bind_unseparated(file.meta.index_size)
-                            .push_unseparated(")");
-                    }
-                }
-                clauses.push_unseparated(")");
-                query.push(
-                    " RETURNING id, account, org, stream, date, file, deleted, min_ts, max_ts, \
-                     records, original_size, compressed_size, index_size, index_generation, \
-                     bloom_ver, flattened, updated_at",
-                );
+        for (date_key, rows) in &by_date_id {
+            for chunk in rows.chunks(UNNEST_BATCH_SIZE) {
+                let ids: Vec<i64> = chunk.iter().map(|r| r.0).collect();
+                let gens: Vec<i64> = chunk.iter().map(|r| r.1).collect();
+                let sizes: Vec<i64> = chunk.iter().map(|r| r.2).collect();
                 retired.extend(
-                    query
-                        .build_query_as::<super::FileRecord>()
-                        .fetch_all(&mut *tx)
-                        .await?,
+                    sqlx::query_as::<_, super::FileRecord>(
+                        r#"DELETE FROM file_list
+                           USING UNNEST($2::bigint[], $3::bigint[], $4::bigint[])
+                               AS v(id, index_generation, index_size)
+                           WHERE file_list.date = $1
+                             AND file_list.id = v.id
+                             AND file_list.index_generation = v.index_generation
+                             AND file_list.index_size = v.index_size
+                           RETURNING file_list.id, file_list.account, file_list.org,
+                                     file_list.stream, file_list.date, file_list.file,
+                                     file_list.deleted, file_list.min_ts, file_list.max_ts,
+                                     file_list.records, file_list.original_size,
+                                     file_list.compressed_size, file_list.index_size,
+                                     file_list.index_generation, file_list.bloom_ver,
+                                     file_list.flattened, file_list.updated_at;"#,
+                    )
+                    .persistent(false)
+                    .bind(date_key)
+                    .bind(&ids)
+                    .bind(&gens)
+                    .bind(&sizes)
+                    .fetch_all(&mut *tx)
+                    .await?,
+                );
+            }
+        }
+        for (date_key, rows) in &by_date_key {
+            for chunk in rows.chunks(UNNEST_BATCH_SIZE) {
+                let streams: Vec<&str> = chunk.iter().map(|r| r.0.as_str()).collect();
+                let files: Vec<&str> = chunk.iter().map(|r| r.1.as_str()).collect();
+                let gens: Vec<i64> = chunk.iter().map(|r| r.2).collect();
+                let sizes: Vec<i64> = chunk.iter().map(|r| r.3).collect();
+                retired.extend(
+                    sqlx::query_as::<_, super::FileRecord>(
+                        r#"DELETE FROM file_list
+                           USING UNNEST($2::text[], $3::text[], $4::bigint[], $5::bigint[])
+                               AS v(stream, file, index_generation, index_size)
+                           WHERE file_list.date = $1
+                             AND file_list.stream = v.stream
+                             AND file_list.file = v.file
+                             AND file_list.index_generation = v.index_generation
+                             AND file_list.index_size = v.index_size
+                           RETURNING file_list.id, file_list.account, file_list.org,
+                                     file_list.stream, file_list.date, file_list.file,
+                                     file_list.deleted, file_list.min_ts, file_list.max_ts,
+                                     file_list.records, file_list.original_size,
+                                     file_list.compressed_size, file_list.index_size,
+                                     file_list.index_generation, file_list.bloom_ver,
+                                     file_list.flattened, file_list.updated_at;"#,
+                    )
+                    .persistent(false)
+                    .bind(date_key)
+                    .bind(&streams)
+                    .bind(&files)
+                    .bind(&gens)
+                    .bind(&sizes)
+                    .fetch_all(&mut *tx)
+                    .await?,
                 );
             }
         }
@@ -237,22 +328,27 @@ impl super::FileList for PostgresFileList {
                 batch_add_with_tx(&mut tx, "file_list_history", &rows).await?;
             }
             FileListBookKeepMode::Deleted => {
-                for chunk in retired.chunks(100) {
-                    let mut query = QueryBuilder::<Postgres>::new(
-                        "INSERT INTO file_list_deleted (account, org, stream, date, file, index_generation, index_file, flattened, created_at)",
-                    );
-                    query.push_values(chunk, |mut b, row| {
-                        b.push_bind(&row.account)
-                            .push_bind(&row.org)
-                            .push_bind(&row.stream)
-                            .push_bind(&row.date)
-                            .push_bind(&row.file)
-                            .push_bind(row.index_generation)
-                            .push_bind(false)
-                            .push_bind(row.flattened)
-                            .push_bind(created_at);
-                    });
-                    query.build().execute(&mut *tx).await?;
+                for chunk in retired.chunks(UNNEST_BATCH_SIZE) {
+                    let accounts: Vec<&str> = chunk.iter().map(|r| r.account.as_str()).collect();
+                    let orgs: Vec<&str> = chunk.iter().map(|r| r.org.as_str()).collect();
+                    let streams: Vec<&str> = chunk.iter().map(|r| r.stream.as_str()).collect();
+                    let dates: Vec<&str> = chunk.iter().map(|r| r.date.as_str()).collect();
+                    let files: Vec<&str> = chunk.iter().map(|r| r.file.as_str()).collect();
+                    let gens: Vec<i64> = chunk.iter().map(|r| r.index_generation).collect();
+                    let index_files: Vec<bool> = vec![false; chunk.len()];
+                    let flatteneds: Vec<bool> = chunk.iter().map(|r| r.flattened).collect();
+                    sqlx::query(INSERT_FILE_LIST_DELETED_UNNEST_SQL)
+                        .bind(&accounts)
+                        .bind(&orgs)
+                        .bind(&streams)
+                        .bind(&dates)
+                        .bind(&files)
+                        .bind(&gens)
+                        .bind(&index_files)
+                        .bind(&flatteneds)
+                        .bind(created_at)
+                        .execute(&mut *tx)
+                        .await?;
                 }
             }
             FileListBookKeepMode::None => {}
@@ -290,39 +386,56 @@ impl super::FileList for PostgresFileList {
         let now_ts = now_micros();
 
         ensure_file_list_partition(&pool, "file_list", &date_key).await?;
-        let mut tx = pool.begin().await?;
 
         // Same partition-pruning grouping as retire_files: the expected rows
         // carry their `date` so every SELECT/DELETE below probes only the one
         // partition that holds them instead of the whole partitioned table.
-        let mut by_date: HashMap<&str, Vec<(i64, i64, i64)>> = HashMap::new();
+        // Reject duplicate `(date, id)` entries up front so JOIN UNNEST can
+        // never double-count a single table row, and iterate in deterministic
+        // `(date, id)` order to avoid cross-partition deadlocks.
+        let mut seen: HashSet<(&str, i64)> = HashSet::with_capacity(expected.len());
+        let mut by_date: BTreeMap<&str, Vec<(i64, i64, i64)>> = BTreeMap::new();
         for (id, index_generation, index_size, date) in expected {
+            if !seen.insert((date.as_str(), *id)) {
+                return Err(Error::FileGenerationConflict(format!(
+                    "duplicate dump source row id={id} date={date}"
+                )));
+            }
             by_date
                 .entry(date.as_str())
                 .or_default()
                 .push((*id, *index_generation, *index_size));
         }
+        for rows in by_date.values_mut() {
+            rows.sort_unstable_by_key(|r| r.0);
+        }
+        let mut tx = pool.begin().await?;
 
         let mut matched = 0;
         for (date_key, rows) in &by_date {
-            for chunk in rows.chunks(500) {
-                let mut query =
-                    QueryBuilder::<Postgres>::new("SELECT id FROM file_list WHERE date = ");
-                query.push_bind(date_key);
-                query.push(" AND (");
-                let mut clauses = query.separated(" OR ");
-                for (id, index_generation, index_size) in chunk {
-                    clauses
-                        .push("(id = ")
-                        .push_bind_unseparated(*id)
-                        .push_unseparated(" AND index_generation = ")
-                        .push_bind_unseparated(*index_generation)
-                        .push_unseparated(" AND index_size = ")
-                        .push_bind_unseparated(*index_size)
-                        .push_unseparated(")");
-                }
-                clauses.push_unseparated(") FOR UPDATE");
-                matched += query.build().fetch_all(&mut *tx).await?.len();
+            for chunk in rows.chunks(UNNEST_BATCH_SIZE) {
+                let ids: Vec<i64> = chunk.iter().map(|r| r.0).collect();
+                let gens: Vec<i64> = chunk.iter().map(|r| r.1).collect();
+                let sizes: Vec<i64> = chunk.iter().map(|r| r.2).collect();
+                matched += sqlx::query(
+                    r#"SELECT file_list.id
+                       FROM file_list
+                       JOIN UNNEST($2::bigint[], $3::bigint[], $4::bigint[])
+                           AS v(id, index_generation, index_size)
+                         ON file_list.id = v.id
+                        AND file_list.index_generation = v.index_generation
+                        AND file_list.index_size = v.index_size
+                       WHERE file_list.date = $1
+                       FOR UPDATE OF file_list;"#,
+                )
+                .persistent(false)
+                .bind(date_key)
+                .bind(&ids)
+                .bind(&gens)
+                .bind(&sizes)
+                .fetch_all(&mut *tx)
+                .await?
+                .len();
             }
         }
         if matched != expected.len() {
@@ -363,24 +476,27 @@ impl super::FileList for PostgresFileList {
         .await?;
 
         for (date_key, rows) in &by_date {
-            for chunk in rows.chunks(500) {
-                let mut query =
-                    QueryBuilder::<Postgres>::new("DELETE FROM file_list WHERE date = ");
-                query.push_bind(date_key);
-                query.push(" AND (");
-                let mut clauses = query.separated(" OR ");
-                for (id, index_generation, index_size) in chunk {
-                    clauses
-                        .push("(id = ")
-                        .push_bind_unseparated(*id)
-                        .push_unseparated(" AND index_generation = ")
-                        .push_bind_unseparated(*index_generation)
-                        .push_unseparated(" AND index_size = ")
-                        .push_bind_unseparated(*index_size)
-                        .push_unseparated(")");
-                }
-                clauses.push_unseparated(")");
-                let deleted = query.build().execute(&mut *tx).await?.rows_affected() as usize;
+            for chunk in rows.chunks(UNNEST_BATCH_SIZE) {
+                let ids: Vec<i64> = chunk.iter().map(|r| r.0).collect();
+                let gens: Vec<i64> = chunk.iter().map(|r| r.1).collect();
+                let sizes: Vec<i64> = chunk.iter().map(|r| r.2).collect();
+                let deleted = sqlx::query(
+                    r#"DELETE FROM file_list
+                       USING UNNEST($2::bigint[], $3::bigint[], $4::bigint[])
+                           AS v(id, index_generation, index_size)
+                       WHERE file_list.date = $1
+                         AND file_list.id = v.id
+                         AND file_list.index_generation = v.index_generation
+                         AND file_list.index_size = v.index_size;"#,
+                )
+                .persistent(false)
+                .bind(date_key)
+                .bind(&ids)
+                .bind(&gens)
+                .bind(&sizes)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected() as usize;
                 if deleted != chunk.len() {
                     tx.rollback().await?;
                     return Err(Error::FileGenerationConflict(format!(
@@ -404,39 +520,47 @@ impl super::FileList for PostgresFileList {
             return Ok(());
         }
         let pool = CLIENT.clone();
-        let chunks = files.chunks(100);
-        for files in chunks {
-            // we don't care the id here, because the id is from file_list table not for this table
-            let mut tx = pool.begin().await?;
-            let mut query_builder: QueryBuilder<Postgres> = QueryBuilder::new(
-                "INSERT INTO file_list_deleted (account, org, stream, date, file, index_generation, index_file, flattened, created_at)",
-            );
-            query_builder.push_values(files, |mut b, item| {
-                let (stream_key, date_key, file_name) =
-                    parse_file_key_columns(&item.file).expect("parse file key failed");
-                b.push_bind(&item.account)
-                    .push_bind(org_id)
-                    .push_bind(stream_key)
-                    .push_bind(date_key)
-                    .push_bind(file_name)
-                    .push_bind(item.index_generation)
-                    .push_bind(item.index_file)
-                    .push_bind(item.flattened)
-                    .push_bind(created_at);
-            });
+        let mut parsed = Vec::with_capacity(files.len());
+        for item in files {
+            let (stream_key, date_key, file_name) =
+                parse_file_key_columns(&item.file).expect("parse file key failed");
+            parsed.push((item, stream_key, date_key, file_name));
+        }
+        let mut tx = pool.begin().await?;
+        for chunk in parsed.chunks(UNNEST_BATCH_SIZE) {
+            let accounts: Vec<&str> = chunk.iter().map(|(i, ..)| i.account.as_str()).collect();
+            let orgs: Vec<&str> = vec![org_id; chunk.len()];
+            let streams: Vec<&str> = chunk.iter().map(|(_, s, ..)| s.as_str()).collect();
+            let dates: Vec<&str> = chunk.iter().map(|(_, _, d, _)| d.as_str()).collect();
+            let file_names: Vec<&str> = chunk.iter().map(|(_, _, _, f)| f.as_str()).collect();
+            let gens: Vec<i64> = chunk.iter().map(|(i, ..)| i.index_generation).collect();
+            let index_files: Vec<bool> = chunk.iter().map(|(i, ..)| i.index_file).collect();
+            let flatteneds: Vec<bool> = chunk.iter().map(|(i, ..)| i.flattened).collect();
             DB_QUERY_NUMS
                 .with_label_values(&["insert", "file_list_deleted"])
                 .inc();
-            if let Err(e) = query_builder.build().execute(&mut *tx).await {
+            if let Err(e) = sqlx::query(INSERT_FILE_LIST_DELETED_UNNEST_SQL)
+                .bind(&accounts)
+                .bind(&orgs)
+                .bind(&streams)
+                .bind(&dates)
+                .bind(&file_names)
+                .bind(&gens)
+                .bind(&index_files)
+                .bind(&flatteneds)
+                .bind(created_at)
+                .execute(&mut *tx)
+                .await
+            {
                 if let Err(e) = tx.rollback().await {
                     log::error!("[POSTGRES] rollback file_list_deleted batch add error: {e}");
                 }
                 return Err(e.into());
             }
-            if let Err(e) = tx.commit().await {
-                log::error!("[POSTGRES] commit file_list_deleted batch add error: {e}");
-                return Err(e.into());
-            }
+        }
+        if let Err(e) = tx.commit().await {
+            log::error!("[POSTGRES] commit file_list_deleted batch add error: {e}");
+            return Err(e.into());
         }
         Ok(())
     }
@@ -445,60 +569,47 @@ impl super::FileList for PostgresFileList {
         if files.is_empty() {
             return Ok(());
         }
-        let chunks = files.chunks(100);
-        for files in chunks {
-            // get ids of the files
-            let pool = CLIENT.clone();
-            let mut ids = Vec::with_capacity(files.len());
-            for file in files {
-                if file.id > 0 {
-                    ids.push(file.id.to_string());
-                    continue;
-                }
+        let pool = CLIENT.clone();
+        let mut ids = Vec::new();
+        let mut by_key = Vec::new();
+        for file in files {
+            if file.id > 0 {
+                ids.push(file.id);
+            } else {
                 let (stream_key, date_key, file_name) =
                     parse_file_key_columns(&file.key).map_err(|e| Error::Message(e.to_string()))?;
-                DB_QUERY_NUMS
-                    .with_label_values(&["select", "file_list_deleted"])
-                    .inc();
-                let ret: Option<i64> = match
-                    sqlx
-                        ::query_scalar(
-                            r#"SELECT id FROM file_list_deleted WHERE stream = $1 AND date = $2 AND file = $3;"#
-                        )
-                        .bind(stream_key)
-                        .bind(date_key)
-                        .bind(file_name)
-                        .fetch_one(&pool).await
-                {
-                    Ok(v) => v,
-                    Err(sqlx::Error::RowNotFound) => {
-                        continue;
-                    }
-                    Err(e) => {
-                        return Err(e.into());
-                    }
-                };
-                match ret {
-                    Some(v) => ids.push(v.to_string()),
-                    None => {
-                        return Err(Error::Message(
-                            "[POSTGRES] query error: id should not empty from file_list_deleted"
-                                .to_string(),
-                        ));
-                    }
-                }
+                by_key.push((stream_key, date_key, file_name));
             }
-            // delete files by ids
-            if !ids.is_empty() {
-                DB_QUERY_NUMS
-                    .with_label_values(&["delete", "file_list_deleted"])
-                    .inc();
-                let sql = format!(
-                    "DELETE FROM file_list_deleted WHERE id IN({});",
-                    ids.join(",")
-                );
-                _ = pool.execute(sql.as_str()).await?;
-            }
+        }
+        for chunk in ids.chunks(UNNEST_BATCH_SIZE) {
+            DB_QUERY_NUMS
+                .with_label_values(&["delete", "file_list_deleted"])
+                .inc();
+            sqlx::query("DELETE FROM file_list_deleted WHERE id = ANY($1);")
+                .bind(chunk)
+                .execute(&pool)
+                .await?;
+        }
+        for chunk in by_key.chunks(UNNEST_BATCH_SIZE) {
+            let streams: Vec<&str> = chunk.iter().map(|r| r.0.as_str()).collect();
+            let dates: Vec<&str> = chunk.iter().map(|r| r.1.as_str()).collect();
+            let file_names: Vec<&str> = chunk.iter().map(|r| r.2.as_str()).collect();
+            DB_QUERY_NUMS
+                .with_label_values(&["delete", "file_list_deleted"])
+                .inc();
+            sqlx::query(
+                r#"DELETE FROM file_list_deleted
+                   USING UNNEST($1::text[], $2::text[], $3::text[]) AS v(stream, date, file)
+                   WHERE file_list_deleted.stream = v.stream
+                     AND file_list_deleted.date = v.date
+                     AND file_list_deleted.file = v.file
+                     AND NOT (file_list_deleted.index_file AND file_list_deleted.index_generation > 0);"#,
+            )
+            .bind(&streams)
+            .bind(&dates)
+            .bind(&file_names)
+            .execute(&pool)
+            .await?;
         }
         Ok(())
     }
@@ -743,27 +854,31 @@ SELECT min_ts, max_ts, records, original_size, compressed_size, index_size, inde
         }
         let pool = CLIENT.clone();
         let mut updated = 0;
-        for chunk in expected.chunks(500) {
-            let mut query = QueryBuilder::<Postgres>::new("UPDATE file_list SET bloom_ver = ");
-            query
-                .push_bind(bloom_ver)
-                .push(" WHERE bloom_ver = 0 AND (");
-            let mut clauses = query.separated(" OR ");
-            for (id, index_generation, index_size) in chunk {
-                clauses
-                    .push("(id = ")
-                    .push_bind_unseparated(*id)
-                    .push_unseparated(" AND index_generation = ")
-                    .push_bind_unseparated(*index_generation)
-                    .push_unseparated(" AND index_size = ")
-                    .push_bind_unseparated(*index_size)
-                    .push_unseparated(")");
-            }
-            clauses.push_unseparated(")");
+        for chunk in expected.chunks(UNNEST_BATCH_SIZE) {
+            let ids: Vec<i64> = chunk.iter().map(|r| r.0).collect();
+            let gens: Vec<i64> = chunk.iter().map(|r| r.1).collect();
+            let sizes: Vec<i64> = chunk.iter().map(|r| r.2).collect();
             DB_QUERY_NUMS
                 .with_label_values(&["update", "file_list"])
                 .inc();
-            updated += query.build().execute(&pool).await?.rows_affected();
+            updated += sqlx::query(
+                r#"UPDATE file_list
+                   SET bloom_ver = $1
+                   FROM UNNEST($2::bigint[], $3::bigint[], $4::bigint[])
+                       AS v(id, index_generation, index_size)
+                   WHERE file_list.bloom_ver = 0
+                     AND file_list.id = v.id
+                     AND file_list.index_generation = v.index_generation
+                     AND file_list.index_size = v.index_size;"#,
+            )
+            .persistent(false)
+            .bind(bloom_ver)
+            .bind(&ids)
+            .bind(&gens)
+            .bind(&sizes)
+            .execute(&pool)
+            .await?
+            .rows_affected();
         }
         Ok(updated)
     }
@@ -784,35 +899,38 @@ SELECT min_ts, max_ts, records, original_size, compressed_size, index_size, inde
         let stream_key = format!("{org_id}/{stream_type}/{stream_name}");
         let pool = CLIENT.clone();
         let mut updated = 0;
-        for chunk in expected.chunks(500) {
+        for chunk in expected.chunks(UNNEST_BATCH_SIZE) {
             // one (stream, date) partition; the CAS on the old version keeps a
             // concurrent heal's re-pend (bloom_ver = 0) untouched
-            let mut query = QueryBuilder::<Postgres>::new("UPDATE file_list SET bloom_ver = ");
-            query
-                .push_bind(to)
-                .push(" WHERE stream = ")
-                .push_bind(stream_key.clone())
-                .push(" AND date = ")
-                .push_bind(date.to_string())
-                .push(" AND bloom_ver = ")
-                .push_bind(from)
-                .push(" AND (");
-            let mut clauses = query.separated(" OR ");
-            for (id, index_generation, index_size) in chunk {
-                clauses
-                    .push("(id = ")
-                    .push_bind_unseparated(*id)
-                    .push_unseparated(" AND index_generation = ")
-                    .push_bind_unseparated(*index_generation)
-                    .push_unseparated(" AND index_size = ")
-                    .push_bind_unseparated(*index_size)
-                    .push_unseparated(")");
-            }
-            clauses.push_unseparated(")");
+            let ids: Vec<i64> = chunk.iter().map(|r| r.0).collect();
+            let gens: Vec<i64> = chunk.iter().map(|r| r.1).collect();
+            let sizes: Vec<i64> = chunk.iter().map(|r| r.2).collect();
             DB_QUERY_NUMS
                 .with_label_values(&["update", "file_list"])
                 .inc();
-            updated += query.build().execute(&pool).await?.rows_affected();
+            updated += sqlx::query(
+                r#"UPDATE file_list
+                   SET bloom_ver = $1
+                   FROM UNNEST($5::bigint[], $6::bigint[], $7::bigint[])
+                       AS v(id, index_generation, index_size)
+                   WHERE file_list.stream = $2
+                     AND file_list.date = $3
+                     AND file_list.bloom_ver = $4
+                     AND file_list.id = v.id
+                     AND file_list.index_generation = v.index_generation
+                     AND file_list.index_size = v.index_size;"#,
+            )
+            .persistent(false)
+            .bind(to)
+            .bind(&stream_key)
+            .bind(date)
+            .bind(from)
+            .bind(&ids)
+            .bind(&gens)
+            .bind(&sizes)
+            .execute(&pool)
+            .await?
+            .rows_affected();
         }
         Ok(updated)
     }
@@ -1350,13 +1468,13 @@ ORDER BY date DESC, bloom_ver LIMIT $3;
                 if files.is_empty() {
                     continue;
                 }
-                let sql = format!(
-                    "SELECT id, file FROM file_list WHERE stream = $1 AND date = $2 AND file IN ('{}');",
-                    files.join("','")
-                );
-                let query_res = sqlx::query_as::<_, super::FileIdWithFile>(&sql)
+                let query_res = sqlx::query_as::<_, super::FileIdWithFile>(
+                    "SELECT id, file FROM file_list WHERE stream = $1 AND date = $2 AND file = ANY($3);",
+                )
+                    .persistent(false)
                     .bind(&stream_key)
                     .bind(&date_key)
+                    .bind(&files)
                     .fetch_all(&pool)
                     .await?;
                 for file in query_res {
@@ -1428,122 +1546,135 @@ ORDER BY date DESC, bloom_ver LIMIT $3;
         }
 
         let pool = CLIENT.clone();
-        let mut tx = pool.begin().await?;
-        let lock_key = "file_list_deleted:query_deleted";
-        let lock_id = config::utils::hash::gxhash::new().sum64(lock_key);
-        let lock_id = if lock_id > (i64::MAX as u64) {
-            (lock_id >> 1) as i64
-        } else {
-            lock_id as i64
-        };
-        let lock_sql = format!("SELECT pg_advisory_xact_lock({lock_id})");
-        DB_QUERY_NUMS.with_label_values(&["get_lock", ""]).inc();
-        if let Err(e) = sqlx::query(&lock_sql).execute(&mut *tx).await {
-            if let Err(e) = tx.rollback().await {
-                log::error!("[POSTGRES] rollback query_deleted error: {e}");
-            }
-            return Err(e.into());
-        }
-
+        let now = config::utils::time::now_micros();
         DB_QUERY_NUMS
             .with_label_values(&["select", "file_list_deleted"])
             .inc();
-        let mut items: Vec<FileListDeleted> = match sqlx::query_as::<_, super::FileDeletedRecord>(
-            r#"SELECT id, account, stream, date, file, index_generation, index_file, flattened FROM file_list_deleted WHERE org = $1 AND created_at < $2 ORDER BY created_at ASC LIMIT $3 FOR UPDATE;"#
+        // Single atomic autocommit statement:
+        // - `FOR UPDATE SKIP LOCKED` partitions batches across concurrent compactors
+        //   without a cluster-wide advisory lock and without opening/rolling back
+        //   transactions on empty polls.
+        // - Staged sidecar rows (`index_file = true AND index_generation > 0`) are
+        //   atomically disarmed into irrevocable exact `.vxi` tombstones under the
+        //   same row lock that `publish_index_generation` competes for.
+        // - Any invalid staged sidecar (`index_file = true AND index_generation <> 0`
+        //   that is not a positive-generation `.vix`) evaluates to `NULL` for the
+        //   `NOT NULL` column `file`, forcing PostgreSQL to abort and roll back the
+        //   entire single-statement update atomically so no valid rows in the batch
+        //   have `created_at` bumped or sidecars disarmed.
+        #[derive(sqlx::FromRow)]
+        struct ClaimedDeletedRow {
+            id: i64,
+            account: String,
+            stream: String,
+            date: String,
+            file: String,
+            index_generation: i64,
+            index_file: bool,
+            flattened: bool,
+            old_created_at: i64,
+        }
+        let mut rows: Vec<ClaimedDeletedRow> = match sqlx::query_as::<_, ClaimedDeletedRow>(
+            r#"WITH claimed AS (
+                   SELECT id, created_at AS old_created_at
+                   FROM file_list_deleted
+                   WHERE org = $1 AND created_at < $2
+                   ORDER BY created_at ASC
+                   LIMIT $3
+                   FOR UPDATE SKIP LOCKED
+               )
+               UPDATE file_list_deleted AS d
+               SET file = CASE
+                       WHEN d.index_file AND d.index_generation > 0 AND right(d.file, 4) = '.vix'
+                       THEN left(d.file, length(d.file) - 4) || '.' || d.index_generation::text || '.vxi'
+                       WHEN d.index_file AND d.index_generation <> 0
+                       THEN NULL
+                       ELSE d.file
+                   END,
+                   index_generation = CASE
+                       WHEN d.index_file AND d.index_generation > 0 AND right(d.file, 4) = '.vix'
+                       THEN 0
+                       ELSE d.index_generation
+                   END,
+                   index_file = CASE
+                       WHEN d.index_file AND d.index_generation > 0 AND right(d.file, 4) = '.vix'
+                       THEN false
+                       ELSE d.index_file
+                   END,
+                   flattened = CASE
+                       WHEN d.index_file AND d.index_generation > 0 AND right(d.file, 4) = '.vix'
+                       THEN false
+                       ELSE d.flattened
+                   END,
+                   created_at = $4
+               FROM claimed
+               WHERE d.id = claimed.id
+               RETURNING d.id, d.account, d.stream, d.date, d.file, d.index_generation, d.index_file, d.flattened, claimed.old_created_at;"#,
         )
         .bind(org_id)
         .bind(time_max)
         .bind(limit)
-        .fetch_all(&mut *tx)
-        .await {
-            Ok(v) => v
-                .iter()
-                .map(|r| FileListDeleted {
-                    id: r.id,
-                    account: r.account.to_string(),
-                    file: format!("files/{}/{}/{}", r.stream, r.date, r.file),
-                    index_generation: r.index_generation,
-                    index_file: r.index_file,
-                    flattened: r.flattened,
-                })
-                .collect(),
-            Err(e) => {
-                if let Err(e) = tx.rollback().await {
-                    log::error!(
-                        "[POSTGRES] rollback select query_deleted for update error: {e}"
-                    );
-                }
-                return Err(e.into());
+        .bind(now)
+        .fetch_all(&pool)
+        .await
+        {
+            Ok(r) => r,
+            Err(sqlx::Error::Database(db_err))
+                if db_err.code().as_deref() == Some("23502")
+                    && db_err
+                        .try_downcast_ref::<sqlx::postgres::PgDatabaseError>()
+                        .and_then(|pg| pg.column())
+                        == Some("file") =>
+            {
+                let bad: Option<(String, String, String)> = sqlx::query_as(
+                    r#"SELECT stream, date, file
+                       FROM file_list_deleted
+                       WHERE org = $1 AND created_at < $2
+                         AND index_file AND index_generation <> 0
+                         AND NOT (index_generation > 0 AND right(file, 4) = '.vix')
+                       ORDER BY created_at ASC
+                       LIMIT 1;"#,
+                )
+                .bind(org_id)
+                .bind(time_max)
+                .fetch_optional(&pool)
+                .await
+                .ok()
+                .flatten();
+                let detail = match bad {
+                    Some((stream, date, file)) => format!("files/{stream}/{date}/{file}"),
+                    None => format!("org={org_id}"),
+                };
+                return Err(Error::InvalidFileMeta(format!(
+                    "invalid staged sidecar: {detail}"
+                )));
             }
+            Err(e) => return Err(e.into()),
         };
 
-        for item in &mut items {
-            if !item.index_file || item.index_generation == 0 {
-                continue;
-            }
-            let exact_key =
-                config::vix_sidecar_key(&item.file, item.index_generation).ok_or_else(|| {
-                    Error::InvalidFileMeta(format!("invalid staged sidecar: {}", item.file))
-                })?;
-            let (_, _, exact_file) =
-                parse_file_key_columns(&exact_key).map_err(|e| Error::Message(e.to_string()))?;
-            // Keep the ID and row for retries, but irrevocably remove its
-            // eligibility for publication before handing the key to object GC.
-            sqlx::query(
-                r#"UPDATE file_list_deleted
-                   SET file = $1, index_generation = 0, index_file = false, flattened = false
-                   WHERE id = $2;"#,
-            )
-            .bind(exact_file)
-            .bind(item.id)
-            .execute(&mut *tx)
-            .await?;
-            item.file = exact_key;
-            item.index_generation = 0;
-            item.index_file = false;
-            item.flattened = false;
-        }
-
-        // update file created_at to NOW to avoid these files being deleted again
-        let ids = items.iter().map(|r| r.id.to_string()).collect::<Vec<_>>();
-        if ids.is_empty() {
-            if let Err(e) = tx.rollback().await {
-                log::error!("[POSTGRES] rollback select query_deleted error: {e}");
-            }
+        if rows.is_empty() {
             return Ok(Vec::new());
         }
-        let sql = format!(
-            "UPDATE file_list_deleted SET created_at = $1 WHERE id IN ({});",
-            ids.join(",")
-        );
-        let now = config::utils::time::now_micros();
         DB_QUERY_NUMS
             .with_label_values(&["update", "file_list_deleted"])
             .inc();
-        let ret = match sqlx::query(&sql).bind(now).execute(&mut *tx).await {
-            Ok(v) => v,
-            Err(e) => {
-                if let Err(e) = tx.rollback().await {
-                    log::error!("[POSTGRES] rollback update query_deleted status error: {e}");
-                }
-                return Err(e.into());
+        rows.sort_unstable_by_key(|r| (r.old_created_at, r.id));
+        let mut items = Vec::with_capacity(rows.len());
+        for r in rows {
+            let full_key = format!("files/{}/{}/{}", r.stream, r.date, r.file);
+            if r.index_file && r.index_generation != 0 {
+                return Err(Error::InvalidFileMeta(format!(
+                    "invalid staged sidecar: {full_key}"
+                )));
             }
-        };
-        if ret.rows_affected() != ids.len() as u64 {
-            log::warn!(
-                "[POSTGRES] update query_deleted error: query_deleted rows affected: {}, expected: {}, try again later",
-                ret.rows_affected(),
-                ids.len()
-            );
-            if let Err(e) = tx.rollback().await {
-                log::error!("[POSTGRES] rollback update query_deleted status error: {e}");
-            }
-            return Ok(Vec::new());
-        }
-
-        if let Err(e) = tx.commit().await {
-            log::error!("[POSTGRES] commit select query_deleted error: {e}");
-            return Err(e.into());
+            items.push(FileListDeleted {
+                id: r.id,
+                account: r.account,
+                file: full_key,
+                index_generation: r.index_generation,
+                index_file: r.index_file,
+                flattened: r.flattened,
+            });
         }
         Ok(items)
     }
@@ -1879,15 +2010,20 @@ DO UPDATE SET
     ) -> Result<i64> {
         let stream_key = format!("{org_id}/{stream_type}/{stream}");
         let pool = CLIENT.clone();
-        let mut tx = pool.begin().await?;
         DB_QUERY_NUMS
             .with_label_values(&["insert", "file_list_jobs"])
             .inc();
-        match sqlx::query(
-            // A trigger that collides with an owned merge or dump must survive
-            // that worker's snapshot. Unowned DONE rows are resurrected
-            // immediately. Neither conflict path changes the active lease.
-            r#"INSERT INTO file_list_jobs
+        // Single autocommit statement when inserting or resurrecting an unowned
+        // DONE row. Only falls back to a lookup when the row was already
+        // Pending or intercepted by the BEFORE INSERT mixed-version trigger.
+        // Retry once if a concurrent `clean_done_jobs` deletes the row in the
+        // window between an un-returned INSERT and the fallback SELECT.
+        for attempt in 0..2 {
+            let returned_id: Option<i64> = match sqlx::query_scalar(
+                // A trigger that collides with an owned merge or dump must survive
+                // that worker's snapshot. Unowned DONE rows are resurrected
+                // immediately. Neither conflict path changes the active lease.
+                r#"INSERT INTO file_list_jobs
     (org, stream, offsets, status, node, started_at, updated_at)
 VALUES ($1, $2, $3, $4, '', 0, 0)
 ON CONFLICT (stream, offsets) DO UPDATE SET
@@ -1909,70 +2045,49 @@ ON CONFLICT (stream, offsets) DO UPDATE SET
         WHEN file_list_jobs.status = $6 THEN true
         ELSE file_list_jobs.pending_after_dump
     END
-WHERE file_list_jobs.status IN ($5, $6);"#,
-        )
-        .bind(org_id)
-        .bind(&stream_key)
-        .bind(offset)
-        .bind(super::FileListJobStatus::Pending)
-        .bind(super::FileListJobStatus::Running)
-        .bind(super::FileListJobStatus::Done)
-        .execute(&mut *tx)
-        .await
-        {
-            Err(sqlx::Error::Database(e)) => {
-                if !e.is_unique_violation() {
-                    return Err(Error::Message(e.to_string()));
-                }
-            }
-            Err(e) => {
-                return Err(e.into());
-            }
-            Ok(_) => {}
-        };
-
-        // get job id
-        let ret = match sqlx::query(
-            "SELECT id, status FROM file_list_jobs WHERE org = $1 AND stream = $2 AND offsets = $3;",
-        )
-        .bind(org_id)
-        .bind(&stream_key)
-        .bind(offset)
-        .fetch_one(&mut *tx)
-        .await {
-            Ok(v) => v,
-            Err(e) => {
-                if let Err(e) = tx.rollback().await {
-                    log::error!("[POSTGRES] rollback add job error: {e}");
-                }
-                return Err(e.into());
-            }
-        };
-        let id = ret.try_get::<i64, &str>("id").unwrap_or_default();
-        let status = ret.try_get::<i64, &str>("status").unwrap_or_default();
-        if id > 0
-            && super::FileListJobStatus::from(status) == super::FileListJobStatus::Done
-            && let Err(e) = sqlx::query(
-                "UPDATE file_list_jobs SET status = $1, node = '', started_at = 0, \
-                 pending_after_run = false, pending_after_dump = false \
-                 WHERE status = $2 AND node = '' AND id = $3;",
+WHERE file_list_jobs.status IN ($5, $6)
+RETURNING id;"#,
             )
+            .bind(org_id)
+            .bind(&stream_key)
+            .bind(offset)
             .bind(super::FileListJobStatus::Pending)
+            .bind(super::FileListJobStatus::Running)
             .bind(super::FileListJobStatus::Done)
-            .bind(id)
-            .execute(&mut *tx)
+            .fetch_optional(&pool)
             .await
-        {
-            if let Err(e) = tx.rollback().await {
-                log::error!("[POSTGRES] rollback update job status error: {e}");
+            {
+                Err(sqlx::Error::Database(e)) => {
+                    if !e.is_unique_violation() {
+                        return Err(Error::Message(e.to_string()));
+                    }
+                    None
+                }
+                Err(e) => {
+                    return Err(e.into());
+                }
+                Ok(v) => v,
+            };
+            if let Some(id) = returned_id {
+                return Ok(id);
             }
-            return Err(e.into());
+            if let Some(id) = sqlx::query_scalar::<_, i64>(
+                "SELECT id FROM file_list_jobs WHERE stream = $1 AND offsets = $2;",
+            )
+            .bind(&stream_key)
+            .bind(offset)
+            .fetch_optional(&pool)
+            .await?
+            {
+                return Ok(id);
+            }
+            if attempt == 1 {
+                return Err(Error::Message(format!(
+                    "add_job row disappeared for {stream_key} offset={offset}"
+                )));
+            }
         }
-        if let Err(e) = tx.commit().await {
-            log::error!("[POSTGRES] commit add job error: {e}");
-            return Err(e.into());
-        }
-        Ok(id)
+        unreachable!()
     }
 
     async fn add_job_for_sweep(
@@ -1988,28 +2103,38 @@ WHERE file_list_jobs.status IN ($5, $6);"#,
         }
         let stream_key = format!("{org_id}/{stream_type}/{stream}");
         let pool = CLIENT.clone();
-        let mut tx = pool.begin().await?;
         DB_QUERY_NUMS
             .with_label_values(&["insert", "file_list_jobs"])
             .inc();
-        sqlx::query(super::ADD_SWEEP_JOB_SQL)
-            .bind(org_id)
+        for attempt in 0..2 {
+            if let Some(id) = sqlx::query_scalar::<_, i64>(ADD_SWEEP_JOB_RETURNING_SQL)
+                .bind(org_id)
+                .bind(&stream_key)
+                .bind(offset)
+                .bind(super::FileListJobStatus::Pending)
+                .bind(super::FileListJobStatus::Done)
+                .fetch_optional(&pool)
+                .await?
+            {
+                return Ok(id);
+            }
+            if let Some(id) = sqlx::query_scalar::<_, i64>(
+                "SELECT id FROM file_list_jobs WHERE stream = $1 AND offsets = $2;",
+            )
             .bind(&stream_key)
             .bind(offset)
-            .bind(super::FileListJobStatus::Pending)
-            .bind(super::FileListJobStatus::Done)
-            .execute(&mut *tx)
-            .await?;
-        let id = sqlx::query_scalar::<_, i64>(
-            "SELECT id FROM file_list_jobs WHERE org = $1 AND stream = $2 AND offsets = $3;",
-        )
-        .bind(org_id)
-        .bind(&stream_key)
-        .bind(offset)
-        .fetch_one(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(id)
+            .fetch_optional(&pool)
+            .await?
+            {
+                return Ok(id);
+            }
+            if attempt == 1 {
+                return Err(Error::Message(format!(
+                    "add_job_for_sweep row disappeared for {stream_key} offset={offset}"
+                )));
+            }
+        }
+        unreachable!()
     }
 
     async fn get_pending_jobs(
@@ -2626,63 +2751,145 @@ INSERT INTO {table} (account, org, stream, date, file, deleted, min_ts, max_ts, 
             return Err(e);
         }
 
+        // BTreeMap + per-date sort guarantees deterministic cross-partition lock order.
+        let mut by_date_id: BTreeMap<String, Vec<(i64, i64, i64)>> = BTreeMap::new();
+        let mut by_date_key: BTreeMap<String, Vec<(String, String, i64, i64)>> = BTreeMap::new();
+        let mut unparsed_id: Vec<&FileKey> = Vec::new();
+        let mut expected_deleted = 0usize;
         for file in files.iter().filter(|v| v.deleted) {
-            DB_QUERY_NUMS
-                .with_label_values(&["delete_id", "file_list"])
-                .inc();
-            let result = if file.id > 0 {
-                // `date` is the partition key: without it this probes every
-                // daily partition's id index (157 partitions, 1,181 buffers per
-                // call on prod, 2026-09-29). Keys that do not parse keep the
-                // unpruned statement — never a silent skip.
+            expected_deleted += 1;
+            if file.id > 0 {
                 match parse_file_key_columns(&file.key) {
                     Ok((_, date_key, _)) => {
-                        sqlx::query(
-                            r#"DELETE FROM file_list
-                               WHERE date = $1 AND id = $2 AND index_generation = $3 AND index_size = $4;"#,
-                        )
-                        .bind(date_key)
-                        .bind(file.id)
-                        .bind(file.meta.index_generation)
-                        .bind(file.meta.index_size)
-                        .execute(&mut *tx)
-                        .await?
+                        by_date_id.entry(date_key).or_default().push((
+                            file.id,
+                            file.meta.index_generation,
+                            file.meta.index_size,
+                        ));
                     }
-                    Err(_) => {
-                        sqlx::query(
-                            r#"DELETE FROM file_list
-                               WHERE id = $1 AND index_generation = $2 AND index_size = $3;"#,
-                        )
-                        .bind(file.id)
-                        .bind(file.meta.index_generation)
-                        .bind(file.meta.index_size)
-                        .execute(&mut *tx)
-                        .await?
-                    }
+                    Err(_) => unparsed_id.push(file),
                 }
             } else {
                 let (stream_key, date_key, file_name) =
                     parse_file_key_columns(&file.key).map_err(|e| Error::Message(e.to_string()))?;
-                sqlx::query(
+                by_date_key.entry(date_key).or_default().push((
+                    stream_key,
+                    file_name,
+                    file.meta.index_generation,
+                    file.meta.index_size,
+                ));
+            }
+        }
+        for rows in by_date_id.values_mut() {
+            rows.sort_unstable_by_key(|r| r.0);
+        }
+        for rows in by_date_key.values_mut() {
+            rows.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        }
+        unparsed_id.sort_unstable_by_key(|f| f.id);
+
+        let mut actual_deleted = 0usize;
+        for (date_key, rows) in &by_date_id {
+            for chunk in rows.chunks(UNNEST_BATCH_SIZE) {
+                let ids: Vec<i64> = chunk.iter().map(|r| r.0).collect();
+                let gens: Vec<i64> = chunk.iter().map(|r| r.1).collect();
+                let sizes: Vec<i64> = chunk.iter().map(|r| r.2).collect();
+                DB_QUERY_NUMS
+                    .with_label_values(&["delete_id", "file_list"])
+                    .inc();
+                let deleted = sqlx::query(
                     r#"DELETE FROM file_list
-                       WHERE stream = $1 AND date = $2 AND file = $3
-                         AND index_generation = $4 AND index_size = $5;"#,
+                       USING UNNEST($2::bigint[], $3::bigint[], $4::bigint[])
+                           AS v(id, index_generation, index_size)
+                       WHERE file_list.date = $1
+                         AND file_list.id = v.id
+                         AND file_list.index_generation = v.index_generation
+                         AND file_list.index_size = v.index_size;"#,
                 )
-                .bind(stream_key)
+                .persistent(false)
                 .bind(date_key)
-                .bind(file_name)
-                .bind(file.meta.index_generation)
-                .bind(file.meta.index_size)
+                .bind(&ids)
+                .bind(&gens)
+                .bind(&sizes)
                 .execute(&mut *tx)
                 .await?
-            };
-            if result.rows_affected() != 1 {
+                .rows_affected() as usize;
+                if deleted != chunk.len() {
+                    tx.rollback().await?;
+                    return Err(Error::FileGenerationConflict(format!(
+                        "delete lost metadata race for date={date_key}: expected {} rows but matched {deleted}",
+                        chunk.len()
+                    )));
+                }
+                actual_deleted += deleted;
+            }
+        }
+        for (date_key, rows) in &by_date_key {
+            for chunk in rows.chunks(UNNEST_BATCH_SIZE) {
+                let streams: Vec<&str> = chunk.iter().map(|r| r.0.as_str()).collect();
+                let file_names: Vec<&str> = chunk.iter().map(|r| r.1.as_str()).collect();
+                let gens: Vec<i64> = chunk.iter().map(|r| r.2).collect();
+                let sizes: Vec<i64> = chunk.iter().map(|r| r.3).collect();
+                DB_QUERY_NUMS
+                    .with_label_values(&["delete_id", "file_list"])
+                    .inc();
+                let deleted = sqlx::query(
+                    r#"DELETE FROM file_list
+                       USING UNNEST($2::text[], $3::text[], $4::bigint[], $5::bigint[])
+                           AS v(stream, file, index_generation, index_size)
+                       WHERE file_list.date = $1
+                         AND file_list.stream = v.stream
+                         AND file_list.file = v.file
+                         AND file_list.index_generation = v.index_generation
+                         AND file_list.index_size = v.index_size;"#,
+                )
+                .persistent(false)
+                .bind(date_key)
+                .bind(&streams)
+                .bind(&file_names)
+                .bind(&gens)
+                .bind(&sizes)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected() as usize;
+                if deleted != chunk.len() {
+                    tx.rollback().await?;
+                    return Err(Error::FileGenerationConflict(format!(
+                        "delete lost metadata race for date={date_key}: expected {} rows but matched {deleted}",
+                        chunk.len()
+                    )));
+                }
+                actual_deleted += deleted;
+            }
+        }
+        for file in unparsed_id {
+            DB_QUERY_NUMS
+                .with_label_values(&["delete_id", "file_list"])
+                .inc();
+            let deleted = sqlx::query(
+                r#"DELETE FROM file_list
+                   WHERE id = $1 AND index_generation = $2 AND index_size = $3;"#,
+            )
+            .bind(file.id)
+            .bind(file.meta.index_generation)
+            .bind(file.meta.index_size)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected() as usize;
+            if deleted != 1 {
                 tx.rollback().await?;
                 return Err(Error::FileGenerationConflict(format!(
                     "delete lost metadata race for {} at generation {} size {}",
                     file.key, file.meta.index_generation, file.meta.index_size
                 )));
             }
+            actual_deleted += deleted;
+        }
+        if actual_deleted != expected_deleted {
+            tx.rollback().await?;
+            return Err(Error::FileGenerationConflict(format!(
+                "delete lost metadata race: expected {expected_deleted} rows but matched {actual_deleted}"
+            )));
         }
 
         if let Err(e) = tx.commit().await {
@@ -2724,34 +2931,52 @@ pub(crate) async fn batch_add_with_tx(
     table: &str,
     rows: &[super::BatchAddRow<'_>],
 ) -> Result<()> {
-    for chunk in rows.chunks(100) {
+    let sql = match table {
+        "file_list" => INSERT_FILE_LIST_UNNEST_SQL,
+        "file_list_history" => INSERT_FILE_LIST_HISTORY_UNNEST_SQL,
+        other => {
+            return Err(Error::Message(format!(
+                "unsupported batch_add_with_tx table: {other}"
+            )));
+        }
+    };
+    for chunk in rows.chunks(UNNEST_BATCH_SIZE) {
         let now_ts = now_micros();
-        let mut query_builder: QueryBuilder<Postgres> = QueryBuilder::new(
-            format!("INSERT INTO {table} (account, org, stream, date, file, deleted, min_ts, max_ts, records, original_size, compressed_size, index_size, index_generation, bloom_ver, flattened, updated_at)").as_str()
-        );
-        query_builder.push_values(
-            chunk,
-            |mut b, (item, org_id, stream_key, date_key, file_name)| {
-                b.push_bind(&item.account)
-                    .push_bind(org_id)
-                    .push_bind(stream_key)
-                    .push_bind(date_key)
-                    .push_bind(file_name)
-                    .push_bind(false)
-                    .push_bind(item.meta.min_ts)
-                    .push_bind(item.meta.max_ts)
-                    .push_bind(item.meta.records)
-                    .push_bind(item.meta.original_size)
-                    .push_bind(item.meta.compressed_size)
-                    .push_bind(item.meta.index_size)
-                    .push_bind(item.meta.index_generation)
-                    .push_bind(item.meta.bloom_ver)
-                    .push_bind(item.meta.flattened)
-                    .push_bind(now_ts);
-            },
-        );
+        let accounts: Vec<&str> = chunk.iter().map(|(i, ..)| i.account.as_str()).collect();
+        let orgs: Vec<&str> = chunk.iter().map(|(_, o, ..)| o.as_str()).collect();
+        let streams: Vec<&str> = chunk.iter().map(|(_, _, s, ..)| s.as_str()).collect();
+        let dates: Vec<&str> = chunk.iter().map(|(_, _, _, d, _)| d.as_str()).collect();
+        let file_names: Vec<&str> = chunk.iter().map(|(_, _, _, _, f)| f.as_str()).collect();
+        let min_ts: Vec<i64> = chunk.iter().map(|(i, ..)| i.meta.min_ts).collect();
+        let max_ts: Vec<i64> = chunk.iter().map(|(i, ..)| i.meta.max_ts).collect();
+        let records: Vec<i64> = chunk.iter().map(|(i, ..)| i.meta.records).collect();
+        let original_size: Vec<i64> = chunk.iter().map(|(i, ..)| i.meta.original_size).collect();
+        let compressed_size: Vec<i64> =
+            chunk.iter().map(|(i, ..)| i.meta.compressed_size).collect();
+        let index_size: Vec<i64> = chunk.iter().map(|(i, ..)| i.meta.index_size).collect();
+        let index_generation: Vec<i64> =
+            chunk.iter().map(|(i, ..)| i.meta.index_generation).collect();
+        let bloom_ver: Vec<i64> = chunk.iter().map(|(i, ..)| i.meta.bloom_ver).collect();
+        let flattened: Vec<bool> = chunk.iter().map(|(i, ..)| i.meta.flattened).collect();
         DB_QUERY_NUMS.with_label_values(&["insert", table]).inc();
-        query_builder.build().execute(&mut **tx).await?;
+        sqlx::query(sql)
+            .bind(&accounts)
+            .bind(&orgs)
+            .bind(&streams)
+            .bind(&dates)
+            .bind(&file_names)
+            .bind(&min_ts)
+            .bind(&max_ts)
+            .bind(&records)
+            .bind(&original_size)
+            .bind(&compressed_size)
+            .bind(&index_size)
+            .bind(&index_generation)
+            .bind(&bloom_ver)
+            .bind(&flattened)
+            .bind(now_ts)
+            .execute(&mut **tx)
+            .await?;
     }
     Ok(())
 }

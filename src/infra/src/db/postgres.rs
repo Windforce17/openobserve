@@ -37,9 +37,62 @@ use super::{DBIndex, IndexStatement};
 use crate::errors::*;
 
 pub static CLIENT: Lazy<Pool<Postgres>> = Lazy::new(|| connect(false, false));
-pub static CLIENT_RO: Lazy<Pool<Postgres>> = Lazy::new(|| connect(true, false));
-pub static CLIENT_DDL: Lazy<Pool<Postgres>> = Lazy::new(|| connect(false, true));
+pub static CLIENT_RO: Lazy<Pool<Postgres>> = Lazy::new(|| {
+    if has_dedicated_ro_pool() {
+        connect(true, false)
+    } else {
+        CLIENT.clone()
+    }
+});
+pub static CLIENT_DDL: Lazy<Pool<Postgres>> = Lazy::new(|| {
+    if has_dedicated_ddl_pool() {
+        connect(false, true)
+    } else {
+        CLIENT.clone()
+    }
+});
 static INDICES: OnceCell<HashSet<DBIndex>> = OnceCell::const_new();
+
+/// Whether `CLIENT_RO` points to a distinct read-only DSN rather than sharing `CLIENT`.
+pub fn has_dedicated_ro_pool() -> bool {
+    let cfg = config::get_config();
+    !cfg.common.meta_postgres_ro_dsn.is_empty()
+        && cfg.common.meta_postgres_ro_dsn != cfg.common.meta_postgres_dsn
+}
+
+/// Whether `CLIENT_DDL` points to a distinct DDL DSN rather than sharing `CLIENT`.
+pub fn has_dedicated_ddl_pool() -> bool {
+    let cfg = config::get_config();
+    !cfg.common.meta_ddl_dsn.is_empty() && cfg.common.meta_ddl_dsn != cfg.common.meta_postgres_dsn
+}
+
+/// Build a PostgreSQL `application_name` (max 63 ASCII bytes) identifying this node/role and pool.
+fn build_application_name(role: &str, instance: &str, readonly: bool, ddl: bool) -> String {
+    let suffix = match (readonly, ddl) {
+        (true, false) => "-ro",
+        (_, true) => "-ddl",
+        (false, false) => "",
+    };
+    let role = if role.is_empty() { "node" } else { role };
+    let base = if instance.is_empty() {
+        format!("obs-{role}")
+    } else {
+        format!("obs-{role}-{instance}")
+    };
+    let max_base = 63usize.saturating_sub(suffix.len());
+    let mut truncated = String::with_capacity(63);
+    for ch in base.chars() {
+        if !ch.is_ascii() || ch.is_ascii_control() {
+            continue;
+        }
+        if truncated.len() + ch.len_utf8() > max_base {
+            break;
+        }
+        truncated.push(ch);
+    }
+    truncated.push_str(suffix);
+    truncated
+}
 
 fn connect(readonly: bool, ddl: bool) -> Pool<Postgres> {
     let cfg = config::get_config();
@@ -54,11 +107,31 @@ fn connect(readonly: bool, ddl: bool) -> Pool<Postgres> {
         // in config.rs to be  non-empty
         dsn = cfg.common.meta_postgres_dsn.clone();
     }
-    let db_opts = PgConnectOptions::from_str(&dsn).expect("postgres connect options create failed");
+    let mut db_opts =
+        PgConnectOptions::from_str(&dsn).expect("postgres connect options create failed");
+    if !dsn.contains("application_name=") {
+        let instance = if !cfg.common.instance_name.is_empty() {
+            cfg.common.instance_name.as_str()
+        } else {
+            config::cluster::LOCAL_NODE.name.as_str()
+        };
+        let app_name = build_application_name(&cfg.common.node_role, instance, readonly, ddl);
+        db_opts = db_opts.application_name(&app_name);
+    }
 
     let acquire_timeout = zero_or(cfg.limit.sql_db_connections_acquire_timeout, 30);
     let idle_timeout = zero_or(cfg.limit.sql_db_connections_idle_timeout, 600);
     let max_lifetime = zero_or(cfg.limit.sql_db_connections_max_lifetime, 1800);
+    let min_connections = if ddl {
+        0
+    } else {
+        cfg.limit.sql_db_connections_min
+    };
+    let max_connections = if ddl {
+        cfg.limit.sql_db_connections_max.clamp(1, 4)
+    } else {
+        cfg.limit.sql_db_connections_max
+    };
 
     // App-owned idle-in-transaction guard: a pod killed mid-transaction
     // leaves its session holding row/advisory locks until TCP timeout
@@ -68,8 +141,8 @@ fn connect(readonly: bool, ddl: bool) -> Pool<Postgres> {
     // it. Legitimate transactions here are ms-scale; 0 disables.
     let idle_txn_secs = cfg.limit.sql_db_idle_in_txn_timeout_secs;
     PgPoolOptions::new()
-        .min_connections(cfg.limit.sql_db_connections_min)
-        .max_connections(cfg.limit.sql_db_connections_max)
+        .min_connections(min_connections)
+        .max_connections(max_connections)
         .acquire_timeout(Duration::from_secs(acquire_timeout))
         .idle_timeout(Some(Duration::from_secs(idle_timeout)))
         .max_lifetime(Some(Duration::from_secs(max_lifetime)))
@@ -108,7 +181,11 @@ async fn cache_indices() -> HashSet<DBIndex> {
 }
 
 pub async fn shutdown_ddl_pool() -> Result<()> {
-    CLIENT_DDL.close().await;
+    // Only close CLIENT_DDL when it owns a dedicated connection pool; when
+    // ZO_META_DDL_DSN is unset or matches the primary DSN it aliases CLIENT.
+    if has_dedicated_ddl_pool() {
+        CLIENT_DDL.close().await;
+    }
     Ok(())
 }
 pub struct PostgresDb {}
@@ -181,52 +258,26 @@ impl super::Db for PostgresDb {
         let (module, key1, key2) = super::parse_key(key);
         let pool = CLIENT.clone();
         let local_start_dt = start_dt.unwrap_or_default();
-        let mut tx = pool.begin().await?;
+        let val_str = String::from_utf8(value.to_vec()).unwrap_or_default();
         DB_QUERY_NUMS.with_label_values(&["insert", "meta"]).inc();
         let start = std::time::Instant::now();
-        if let Err(e) = sqlx::query(
-            r#"INSERT INTO meta (module, key1, key2, start_dt, value) VALUES ($1, $2, $3, $4, '') ON CONFLICT DO NOTHING;"#
+        // Single-statement atomic upsert: avoids the legacy two-transaction
+        // (INSERT ON CONFLICT DO NOTHING + UPDATE) pattern and skips heap/TOAST
+        // rewrites when the stored value is already identical.
+        sqlx::query(
+            r#"INSERT INTO meta (module, key1, key2, start_dt, value)
+               VALUES ($1, $2, $3, $4, $5)
+               ON CONFLICT (module, key1, key2, start_dt)
+               DO UPDATE SET value = EXCLUDED.value
+               WHERE meta.value IS DISTINCT FROM EXCLUDED.value;"#,
         )
         .bind(&module)
         .bind(&key1)
         .bind(&key2)
         .bind(local_start_dt)
-        .execute(&mut *tx)
-        .await
-        {
-            if let Err(e) = tx.rollback().await {
-                log::error!("[POSTGRES] rollback put meta error: {e}");
-            }
-            return Err(e.into());
-        }
-        // need commit it first to avoid the deadlock of insert and update
-        if let Err(e) = tx.commit().await {
-            log::error!("[POSTGRES] commit put meta error: {e}");
-            return Err(e.into());
-        }
-
-        DB_QUERY_NUMS.with_label_values(&["update", "meta"]).inc();
-        let mut tx = pool.begin().await?;
-        if let Err(e) = sqlx::query(
-                r#"UPDATE meta SET value = $1 WHERE module = $2 AND key1 = $3 AND key2 = $4 AND start_dt = $5;"#
-            )
-            .bind(String::from_utf8(value.to_vec()).unwrap_or_default())
-            .bind(&module)
-            .bind(&key1)
-            .bind(&key2)
-            .bind(local_start_dt)
-            .execute(&mut *tx)
-            .await
-            {
-                if let Err(e) = tx.rollback().await {
-                    log::error!("[POSTGRES] rollback put meta error: {e}");
-                }
-                return Err(e.into());
-            }
-        if let Err(e) = tx.commit().await {
-            log::error!("[POSTGRES] commit put meta error: {e}");
-            return Err(e.into());
-        }
+        .bind(val_str)
+        .execute(&pool)
+        .await?;
         let time = start.elapsed().as_secs_f64();
 
         // event watch
@@ -1364,5 +1415,25 @@ mod tests {
             sql.starts_with("SELECT id, module, key1, key2, start_dt, value FROM meta WHERE 1=1"),
             "unexpected SQL start: {sql}"
         );
+    }
+
+    #[test]
+    fn test_build_application_name_formats_and_bounds_length() {
+        assert_eq!(
+            build_application_name("querier", "obs-querier-0", false, false),
+            "obs-querier-obs-querier-0"
+        );
+        assert_eq!(
+            build_application_name("compactor", "pod-1", true, false),
+            "obs-compactor-pod-1-ro"
+        );
+        assert_eq!(
+            build_application_name("ingester", "pod-1", false, true),
+            "obs-ingester-pod-1-ddl"
+        );
+        let long_instance = "a".repeat(120);
+        let app = build_application_name("compactor", &long_instance, false, true);
+        assert!(app.len() <= 63, "len={}", app.len());
+        assert!(app.ends_with("-ddl"));
     }
 }

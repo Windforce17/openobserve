@@ -1012,26 +1012,12 @@ pub async fn org_stats_by_account(org_id: &str, account: &str) -> Result<(i64, i
 }
 
 pub async fn local_cache_gc() -> Result<()> {
-    tokio::task::spawn(async move {
-        let cfg = get_config();
-        if cfg.common.local_mode {
-            return;
-        }
-
-        // gc every hour
-        loop {
-            if let Ok(min_update_at) = get_min_update_at().await
-                && min_update_at > 0
-            {
-                match LOCAL_CACHE.clean_by_min_update_at(min_update_at).await {
-                    Ok(_) => log::info!("[file_list] local cache gc done"),
-                    Err(e) => log::error!("[file_list] local cache gc failed: {e}"),
-                }
-            }
-            tokio::time::sleep(tokio::time::Duration::from_secs(3600)).await;
-        }
-    });
-
+    // In distributed mode (`!local_mode`), `LOCAL_CACHE` is backed by a
+    // byte-bounded in-memory `moka` cache (`CachedLocalFileList`) with active
+    // invalidation on broadcast/merge/delete. Comparing pod-local cache
+    // `inserted_at` timestamps against the global `MIN(updated_at)` across all
+    // `file_list` partitions never evicts entries while forcing every pod to
+    // scan all daily partitions every hour.
     Ok(())
 }
 

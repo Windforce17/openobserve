@@ -457,7 +457,7 @@ pub async fn run() -> Result<(), anyhow::Error> {
                 + std::time::Duration::from_secs(cfg.compact.interval.max(1));
             let mut idle_rounds = 0usize;
             loop {
-                if tokio::time::Instant::now() >= cycle_deadline {
+                if config::cluster::is_offline() || tokio::time::Instant::now() >= cycle_deadline {
                     break;
                 }
                 let mut made_progress = false;
@@ -516,6 +516,9 @@ pub async fn run() -> Result<(), anyhow::Error> {
                 }
 
                 if failed || !main_handle.has_active_lanes() {
+                    break;
+                }
+                if config::cluster::is_offline() {
                     break;
                 }
                 if main_handle.free_slots() == 0 {

@@ -417,19 +417,34 @@ pub async fn generate_merge_debt_job_by_stream(
     stream_type: StreamType,
     stream_name: &str,
 ) -> Result<usize, anyhow::Error> {
+    Ok(
+        generate_merge_debt_job_by_stream_checked(org_id, stream_type, stream_name)
+            .await?
+            .unwrap_or(0),
+    )
+}
+
+/// Like [`generate_merge_debt_job_by_stream`], but returns `Ok(None)` when the
+/// stream was skipped because another live compactor still owns its compact
+/// offset (so the caller does not mistakenly mark the stream as clean).
+pub(super) async fn generate_merge_debt_job_by_stream_checked(
+    org_id: &str,
+    stream_type: StreamType,
+    stream_name: &str,
+) -> Result<Option<usize>, anyhow::Error> {
     // ownership was already checked by the caller (consistent hash), but keep
     // the offset-node guard the other generators use so a ring shift never
     // has two nodes sweeping the same stream
     let (offset, node) = db::compact::files::get_offset(org_id, stream_type, stream_name).await;
     if !node.is_empty() && LOCAL_NODE.uuid.ne(&node) && get_node_by_uuid(&node).await.is_some() {
-        return Ok(0); // other node owns this stream
+        return Ok(None); // other node owns this stream
     }
     if offset == 0 {
         // no compact offset yet: fall back to the stream's creation stamp,
         // exactly like the current-lane generator
         let schema = infra::schema::get(org_id, stream_name, stream_type).await?;
         if unwrap_stream_created_at(&schema).unwrap_or_default() == 0 {
-            return Ok(0); // no data
+            return Ok(Some(0)); // no data
         }
     }
 
@@ -476,7 +491,7 @@ pub async fn generate_merge_debt_job_by_stream(
         stream_retention_days(&stream_settings),
     );
     if start_time >= end_time {
-        return Ok(0);
+        return Ok(Some(0));
     }
 
     let mut hours = infra_file_list::query_old_data_hours(
@@ -491,13 +506,13 @@ pub async fn generate_merge_debt_job_by_stream(
     )
     .await?;
     if hours.is_empty() {
-        return Ok(0);
+        return Ok(Some(0));
     }
     // oldest cohorts first (M13 aging): "YYYY/MM/DD/HH" sorts chronologically
     hours.sort_unstable();
     let count = hours.len();
     add_jobs_for_hours(org_id, stream_type, stream_name, &hours, "merge debt").await?;
-    Ok(count)
+    Ok(Some(count))
 }
 
 /// Generate downsampling job by stream and rule

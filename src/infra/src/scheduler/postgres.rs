@@ -637,6 +637,9 @@ INSERT INTO scheduled_jobs (org, module, module_key, is_realtime, is_silenced, s
 
     /// Keeps the trigger alive
     async fn keep_alive(&self, ids: &[i64], alert_timeout: i64, report_timeout: i64) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
         let now = now_micros();
         let report_max_time = now
             + Duration::try_seconds(report_timeout)
@@ -649,18 +652,14 @@ INSERT INTO scheduled_jobs (org, module, module_key, is_realtime, is_silenced, s
                 .num_microseconds()
                 .unwrap();
 
-        let sql = format!(
-            "UPDATE scheduled_jobs SET end_time = CASE WHEN module = $1 THEN $2 ELSE $3 END WHERE id IN ({});",
-            ids.iter()
-                .map(|id| id.to_string())
-                .collect::<Vec<_>>()
-                .join(",")
-        );
         let pool = CLIENT.clone();
-        sqlx::query(&sql)
+        sqlx::query(
+            "UPDATE scheduled_jobs SET end_time = CASE WHEN module = $1 THEN $2 ELSE $3 END WHERE id = ANY($4);",
+        )
             .bind(TriggerModule::Report)
             .bind(report_max_time)
             .bind(alert_max_time)
+            .bind(ids)
             .execute(&pool)
             .await?;
 

@@ -361,21 +361,21 @@ fn emit_direct_dict(
             }
         }
     } else if let Some(numbers) = NumericColumn::try_new(values.as_ref()) {
-        let mut text = String::new();
+        let mut token = Vec::with_capacity(64);
         for slot in 0..values.len() {
             let docs = &postings[offsets[slot]..offsets[slot + 1]];
             if docs.is_empty() {
                 continue;
             }
             assert!(
-                numbers.canonical_into(slot, &mut text),
+                numbers.write_tagged_token(slot, &mut token),
                 "variant={} field={} chunk={} phase=numeric_token present slot has no canonical value",
                 variant.label(),
                 field_name,
                 chunk
             );
             key_docs.extend_from_slice(docs);
-            if text.len() + 1 > writer.opts.max_raw_term_len {
+            if token.len() > writer.opts.max_raw_term_len {
                 let skipped = u64::try_from(docs.len()).unwrap_or(u64::MAX);
                 let counter = writer.oversize_skips.entry(field_name.clone()).or_default();
                 *counter = counter.checked_add(skipped).with_context(|| {
@@ -388,10 +388,7 @@ fn emit_direct_dict(
                 })?;
                 continue;
             }
-            let mut token = Vec::with_capacity(text.len() + 1);
-            token.push(NUMERIC_TERM_TAG);
-            token.extend_from_slice(text.as_bytes());
-            terms.entry(token).or_default().extend_from_slice(docs);
+            terms.entry(token.clone()).or_default().extend_from_slice(docs);
         }
     } else {
         bail!(
@@ -702,8 +699,7 @@ fn scan_csr(
             variant.label(),
             chunk_index
         );
-        writer.index_value_terms(&fallback_batch, first_doc);
-        writer.index_key_terms(&fallback_batch, first_doc);
+        writer.index_batch_terms(&fallback_batch, first_doc);
         writer.advance_index_only_cursor(chunk.rows());
         writer.maybe_auto_demote_bloom_only_early().with_context(|| {
             format!(

@@ -108,6 +108,64 @@ pub fn canonical_bool_text(value: bool) -> &'static str {
     if value { "true" } else { "false" }
 }
 
+/// Write `[NUMERIC_TERM_TAG]` + canonical bool text directly into `out` without allocating.
+#[inline]
+pub(crate) fn write_tagged_bool(value: bool, out: &mut Vec<u8>) {
+    out.clear();
+    out.push(NUMERIC_TERM_TAG);
+    out.extend_from_slice(canonical_bool_text(value).as_bytes());
+}
+
+/// Write `[NUMERIC_TERM_TAG]` + canonical `i64` decimal directly into `out` without allocating.
+#[inline]
+pub(crate) fn write_tagged_i64(value: i64, out: &mut Vec<u8>) {
+    let mut buf = itoa::Buffer::new();
+    let text = buf.format(value);
+    out.clear();
+    out.push(NUMERIC_TERM_TAG);
+    out.extend_from_slice(text.as_bytes());
+}
+
+/// Write `[NUMERIC_TERM_TAG]` + canonical `u64` decimal directly into `out` without allocating.
+#[inline]
+pub(crate) fn write_tagged_u64(value: u64, out: &mut Vec<u8>) {
+    let mut buf = itoa::Buffer::new();
+    let text = buf.format(value);
+    out.clear();
+    out.push(NUMERIC_TERM_TAG);
+    out.extend_from_slice(text.as_bytes());
+}
+
+/// Write `[NUMERIC_TERM_TAG]` + canonical finite `f64` ryu text into `out` without allocating.
+/// Returns `false` for NaN/±Inf (which emit no value term).
+#[inline]
+pub(crate) fn write_tagged_f64(value: f64, out: &mut Vec<u8>) -> bool {
+    if !value.is_finite() {
+        return false;
+    }
+    let mut buf = ryu::Buffer::new();
+    let text = buf.format_finite(value);
+    out.clear();
+    out.push(NUMERIC_TERM_TAG);
+    out.extend_from_slice(text.as_bytes());
+    true
+}
+
+/// Write `[NUMERIC_TERM_TAG]` + canonical finite `f32` text into `out` without allocating.
+/// Mirrors [`canonical_f32_text`] exactly (shortest f32 -> parse f64 -> shortest f64).
+#[inline]
+pub(crate) fn write_tagged_f32(value: f32, out: &mut Vec<u8>) -> bool {
+    if !value.is_finite() {
+        return false;
+    }
+    let mut narrow = ryu::Buffer::new();
+    let text = narrow.format_finite(value);
+    let widened: f64 = text
+        .parse()
+        .expect("shortest f32 form always parses as f64");
+    write_tagged_f64(widened, out)
+}
+
 /// Canonical text of a [`serde_json::Number`], classified by VALUE exactly
 /// like serde_json classifies number text: u64 first, then i64, then finite
 /// f64 (see the module docs). `None` when no classification applies (an

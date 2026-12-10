@@ -21,6 +21,7 @@ use crate::query::KEY_FIELD_ID;
 /// its process-global seed is sufficient for this single-tenant in-memory
 /// build state.
 type FastMap<K, V> = HashMap<K, V, GlobalState>;
+pub(crate) type FieldTermMap = FastMap<Vec<u8>, Vec<u32>>;
 
 // Approximate occupied bucket bytes: two Vec headers plus hash/control data.
 const HASH_SLOT_BYTES: usize = 56;
@@ -72,6 +73,20 @@ impl TermAccumulator {
         self.map(field_id).map_or(0, FastMap::len)
     }
 
+    /// Borrow the per-field value-term shards and the key-presence shard
+    /// simultaneously as disjoint mutable references so active columns can be
+    /// indexed in parallel without locking or cross-thread map merges.
+    pub(crate) fn split_mut(&mut self) -> (&mut [FieldTermMap], &mut FieldTermMap) {
+        (&mut self.fields, &mut self.key_terms)
+    }
+
+    /// Fold `(inserted_distinct_terms, added_bytes)` deltas produced by direct
+    /// per-shard updates back into the accumulator's aggregate counters.
+    pub(crate) fn add_accounting(&mut self, inserted: usize, bytes: usize) {
+        self.len += inserted;
+        self.estimated_bytes += bytes;
+    }
+
     /// Append one doc, avoiding key allocation and a second hash-table probe
     /// on the overwhelmingly common occupied-key path.
     pub(crate) fn push(&mut self, field_id: u16, token: &[u8], doc: u32) {
@@ -86,6 +101,7 @@ impl TermAccumulator {
 
     /// Append several already-ascending docs after one key lookup. Used by
     /// key-presence indexing, where one field contributes many rows at once.
+    #[cfg(test)]
     pub(crate) fn extend(
         &mut self,
         field_id: u16,
@@ -161,7 +177,11 @@ impl TermAccumulator {
     }
 }
 
-fn push_map(map: &mut FastMap<Vec<u8>, Vec<u32>>, token: &[u8], doc: u32) -> (bool, usize) {
+pub(crate) fn push_map(
+    map: &mut FastMap<Vec<u8>, Vec<u32>>,
+    token: &[u8],
+    doc: u32,
+) -> (bool, usize) {
     let before_map_capacity = map.capacity();
     if let Some(postings) = map.get_mut(token) {
         if postings.last() == Some(&doc) {
@@ -186,7 +206,7 @@ fn push_map(map: &mut FastMap<Vec<u8>, Vec<u32>>, token: &[u8], doc: u32) -> (bo
     )
 }
 
-fn extend_map(
+pub(crate) fn extend_map(
     map: &mut FastMap<Vec<u8>, Vec<u32>>,
     token: &[u8],
     docs: impl IntoIterator<Item = u32>,

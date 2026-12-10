@@ -88,7 +88,7 @@ use infra::{
     errors::{Error, Result},
     file_list::{FileId, FileIdWithFile},
     l0_provenance::{L0Provenance, parse_l0_provenance},
-    wal_segments::{self, SegmentMeta},
+    wal_segments::{self, SegmentMeta, SegmentPrefetchMeta},
 };
 
 use crate::service::search::{
@@ -333,6 +333,10 @@ fn segment_cache_type(metas: &[SegmentMeta]) -> file_data::CacheType {
     let total_size = metas.iter().fold(0usize, |total, meta| {
         total.saturating_add(usize::try_from(meta.size).unwrap_or(usize::MAX))
     });
+    segment_cache_type_for_size(total_size)
+}
+
+fn segment_cache_type_for_size(total_size: usize) -> file_data::CacheType {
     let cfg = get_config();
     choose_segment_cache_type(
         total_size,
@@ -698,26 +702,28 @@ async fn fetch_segment(
     meta: &SegmentMeta,
     cache_type: file_data::CacheType,
 ) -> Result<FetchedSegment> {
-    fetch_segment_inner(meta, cache_type, true).await
+    fetch_segment_inner(meta.id, &meta.object_key, meta.size, cache_type, true).await
 }
 
 async fn fetch_segment_inner(
-    meta: &SegmentMeta,
+    id: i64,
+    object_key: &str,
+    size: i64,
     cache_type: file_data::CacheType,
     foreground_hedge: bool,
 ) -> Result<FetchedSegment> {
-    let expected_size = usize::try_from(meta.size)
+    let expected_size = usize::try_from(size)
         .ok()
         .filter(|size| *size > 0)
         .ok_or_else(|| {
             Error::Message(format!(
                 "[SEGMENT:SCAN] segment object {} (id {}) has invalid expected size {}",
-                meta.object_key, meta.id, meta.size
+                object_key, id, size
             ))
         })?;
     let fetch_started = Instant::now();
     let cache_started = Instant::now();
-    if let Some((bytes, source)) = read_segment_cache(&meta.object_key, expected_size).await {
+    if let Some((bytes, source)) = read_segment_cache(object_key, expected_size).await {
         return Ok(FetchedSegment {
             bytes,
             source,
@@ -728,8 +734,14 @@ async fn fetch_segment_inner(
     }
     let cache_lookup = cache_started.elapsed();
 
-    let singleflight_fut =
-        fetch_segment_singleflight(meta, expected_size, cache_type, cache_lookup, fetch_started);
+    let singleflight_fut = fetch_segment_singleflight(
+        id,
+        object_key,
+        expected_size,
+        cache_type,
+        cache_lookup,
+        fetch_started,
+    );
     if !foreground_hedge {
         return singleflight_fut.await;
     }
@@ -740,14 +752,14 @@ async fn fetch_segment_inner(
     race_with_hedge(singleflight_fut, hedge_delay, || async {
         log::debug!(
             "[SEGMENT:SCAN] segment {} (id {}) fetch still pending after {} ms; launching hedged GET",
-            meta.object_key,
-            meta.id,
+            object_key,
+            id,
             hedge_delay.as_millis()
         );
         let hedge_started = Instant::now();
-        let bytes = download_segment_remote_once(&meta.object_key, expected_size).await?;
+        let bytes = download_segment_remote_once(object_key, expected_size).await?;
         let remote_fetch = hedge_started.elapsed();
-        schedule_segment_cache_fill(cache_type, meta.object_key.clone(), bytes.clone()).await;
+        schedule_segment_cache_fill(cache_type, object_key.to_string(), bytes.clone()).await;
         Ok(FetchedSegment {
             bytes,
             source: SegmentFetchSource::Remote,
@@ -798,13 +810,14 @@ where
 }
 
 async fn fetch_segment_singleflight(
-    meta: &SegmentMeta,
+    id: i64,
+    object_key: &str,
     expected_size: usize,
     cache_type: file_data::CacheType,
     cache_lookup: Duration,
     fetch_started: Instant,
 ) -> Result<FetchedSegment> {
-    let cell = match INFLIGHT_SEGMENT_FETCHES.entry(meta.object_key.clone()) {
+    let cell = match INFLIGHT_SEGMENT_FETCHES.entry(object_key.to_string()) {
         Entry::Occupied(entry) => Arc::clone(entry.get()),
         Entry::Vacant(entry) => {
             let cell = Arc::new(tokio::sync::OnceCell::new());
@@ -813,18 +826,18 @@ async fn fetch_segment_singleflight(
         }
     };
     let mut cleanup = InflightSegmentFetchCleanup {
-        key: meta.object_key.clone(),
+        key: object_key.to_string(),
         cell,
         armed: true,
     };
-    let object_key = meta.object_key.clone();
+    let object_key_owned = object_key.to_string();
     let shared = cleanup
         .cell
         .get_or_init(|| async {
             // A cache fill can win between the caller's first lookup and its
             // singleflight slot. Recheck before issuing the only remote GET.
             let recheck_started = Instant::now();
-            let rechecked = read_segment_cache(&object_key, expected_size).await;
+            let rechecked = read_segment_cache(&object_key_owned, expected_size).await;
             let recheck_lookup = recheck_started.elapsed();
             if let Some((bytes, source)) = rechecked {
                 return Ok(Arc::new(SharedSegmentFetch {
@@ -838,16 +851,16 @@ async fn fetch_segment_singleflight(
             }
 
             let remote_started = Instant::now();
-            let bytes = download_segment_remote_once(&object_key, expected_size)
+            let bytes = download_segment_remote_once(&object_key_owned, expected_size)
                 .await
                 .map_err(|e| {
                     Arc::<str>::from(format!(
-                        "fetch segment object {object_key} from storage failed: {e:#}"
+                        "fetch segment object {object_key_owned} from storage failed: {e:#}"
                     ))
                 })?;
             let remote_fetch = remote_started.elapsed();
             // Wake all coalesced readers immediately; disk writes run asynchronously.
-            schedule_segment_cache_fill(cache_type, object_key.clone(), bytes.clone()).await;
+            schedule_segment_cache_fill(cache_type, object_key_owned.clone(), bytes.clone()).await;
             Ok(Arc::new(SharedSegmentFetch {
                 bytes,
                 source: SegmentFetchSource::Remote,
@@ -867,7 +880,7 @@ async fn fetch_segment_singleflight(
     let shared = shared.map_err(|e| {
         Error::Message(format!(
             "[SEGMENT:SCAN] fetch segment object {} (id {}) failed: {e}",
-            meta.object_key, meta.id
+            object_key, id
         ))
     })?;
 
@@ -902,15 +915,16 @@ async fn fetch_segment_singleflight(
 /// a query that arrives during the download waits for it instead of issuing a
 /// second GET. Returns true when the object was read from object storage,
 /// false when it was already cached or the cache does not admit it.
-pub(super) async fn prefetch_segment(meta: &SegmentMeta) -> Result<bool> {
-    let cache_type = segment_cache_type(std::slice::from_ref(meta));
+pub(super) async fn prefetch_segment(meta: &SegmentPrefetchMeta) -> Result<bool> {
+    let total_size = usize::try_from(meta.size).unwrap_or(usize::MAX);
+    let cache_type = segment_cache_type_for_size(total_size);
     if cache_type == file_data::CacheType::None {
         return Ok(false);
     }
     // `fetch_segment_inner` schedules cache population once (inline for memory,
     // bounded background write for disk) inside singleflight without waking
     // waiters late or double-writing the same disk key.
-    let fetched = fetch_segment_inner(meta, cache_type, false).await?;
+    let fetched = fetch_segment_inner(meta.id, &meta.object_key, meta.size, cache_type, false).await?;
     Ok(fetched.source == SegmentFetchSource::Remote)
 }
 

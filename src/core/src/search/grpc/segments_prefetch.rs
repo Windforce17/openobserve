@@ -43,7 +43,7 @@ use config::{
 };
 use infra::{
     cluster,
-    wal_segments::{self, SegmentMeta},
+    wal_segments::{self, SegmentPrefetchMeta},
 };
 use tokio::sync::Semaphore;
 
@@ -127,7 +127,7 @@ async fn run() {
         let after_id = newest_id.saturating_sub(REREAD_IDS).max(0);
         summary.polls.fetch_add(1, Ordering::Relaxed);
         let mut page_full = false;
-        match wal_segments::list_unbuilt_after(after_id, PAGE_ROWS).await {
+        match wal_segments::list_unbuilt_prefetch_after(after_id, PAGE_ROWS).await {
             Ok(metas) => {
                 page_full = metas.len() == PAGE_ROWS;
                 let mut mine = Vec::new();
@@ -187,7 +187,7 @@ async fn run() {
 }
 
 fn dispatch_downloads(
-    metas: Vec<SegmentMeta>,
+    metas: Vec<SegmentPrefetchMeta>,
     permits: &Arc<Semaphore>,
     summary: &Arc<Summary>,
 ) {

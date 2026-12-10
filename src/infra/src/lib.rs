@@ -82,6 +82,11 @@ pub async fn init() -> Result<(), anyhow::Error> {
         && !config::cluster::LOCAL_NODE.is_querier()
         && !config::cluster::LOCAL_NODE.is_compactor()
     {
+        if config::get_config().common.meta_store.as_str() == "postgres"
+            && let Err(e) = crate::db::postgres::shutdown_ddl_pool().await
+        {
+            log::warn!("Failed to shutdown PostgreSQL DDL connection pool: {}", e);
+        }
         return Ok(());
     }
 

@@ -871,7 +871,16 @@ async fn process_bucket_locked(
             return Ok(());
         }
         let matched =
-            infra::file_list::update_bloom_ver(&expected, BLOOM_VER_NOT_APPLICABLE).await?;
+            infra::file_list::update_bloom_ver_from(
+                org_id,
+                stream_type,
+                stream_name,
+                date,
+                &expected,
+                0,
+                BLOOM_VER_NOT_APPLICABLE,
+            )
+            .await?;
         log::info!(
             "[COMPACTOR:BLOOM] {org_id}/{stream_type}/{stream_name}/{date}: no Bloom policy \
              enabled, {matched}/{} files marked not-applicable",
@@ -1032,7 +1041,16 @@ async fn process_bucket_locked(
     let unbuildable_matched = if unbuildable.is_empty() {
         0
     } else {
-        infra::file_list::update_bloom_ver(&unbuildable, BLOOM_VER_UNBUILDABLE).await?
+        infra::file_list::update_bloom_ver_from(
+            org_id,
+            stream_type,
+            stream_name,
+            date,
+            &unbuildable,
+            0,
+            BLOOM_VER_UNBUILDABLE,
+        )
+        .await?
     };
     // §5 old-file convergence: repack the oldest-layout sidecars within the
     // per-pass budget and publish them as new index generations. A repacked
@@ -1181,7 +1199,16 @@ async fn process_bucket_locked(
             .filter(|m| m.restamp_from.is_none())
             .map(|m| m.fence)
             .collect();
-        let mut matched = infra::file_list::update_bloom_ver(&pending_fences, bloom_ver).await?;
+        let mut matched = infra::file_list::update_bloom_ver_from(
+            org_id,
+            stream_type,
+            stream_name,
+            date,
+            &pending_fences,
+            0,
+            bloom_ver,
+        )
+        .await?;
         let mut by_old: HashMap<i64, Vec<BloomFence>> = HashMap::new();
         for m in chunk {
             if let Some(old) = m.restamp_from {
@@ -1235,7 +1262,16 @@ async fn process_bucket_locked(
     let not_applicable_matched = if not_applicable.is_empty() {
         0
     } else {
-        infra::file_list::update_bloom_ver(&not_applicable, BLOOM_VER_NOT_APPLICABLE).await?
+        infra::file_list::update_bloom_ver_from(
+            org_id,
+            stream_type,
+            stream_name,
+            date,
+            &not_applicable,
+            0,
+            BLOOM_VER_NOT_APPLICABLE,
+        )
+        .await?
     };
 
     // Superseded chunks whose rows all moved: deferred delete (never inline).

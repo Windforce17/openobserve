@@ -20,6 +20,14 @@ use config::{RwAHashMap, cluster::LOCAL_NODE, meta::stream::StreamType};
 use crate::service::db;
 
 static CACHES: Lazy<RwAHashMap<String, (i64, String)>> = Lazy::new(Default::default);
+/// Last `(offset, node)` already persisted to `meta` per stream key by this node,
+/// so `sync_cache_to_db` avoids re-writing unchanged offsets every cycle.
+static SYNCED_CACHES: Lazy<RwAHashMap<String, (i64, String)>> = Lazy::new(Default::default);
+/// Serializes DB-mutating offset transitions (`sync_cache_to_db`, lease release,
+/// `del_offset`, `reset_offset`) so an in-flight sync cannot overwrite a newer
+/// release/delete/reset or leave a ghost entry in `SYNCED_CACHES`.
+/// Lock acquisition order: `SYNC_LOCK` -> `CACHES` -> `SYNCED_CACHES`.
+static SYNC_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
 
 fn mk_key(org_id: &str, stream_type: StreamType, stream_name: &str) -> String {
     format!("/compact/files/{org_id}/{stream_type}/{stream_name}")
@@ -61,7 +69,12 @@ pub async fn get_offset(org_id: &str, stream_type: StreamType, stream_name: &str
     // only cache the value if it's empty or it's from this node
     if node.is_empty() || LOCAL_NODE.uuid.eq(&node) {
         let mut w = CACHES.write().await;
-        w.insert(key.clone(), (offset, node.clone()));
+        let mut sw = SYNCED_CACHES.write().await;
+        if !w.contains_key(&key) {
+            w.insert(key.clone(), (offset, node.clone()));
+            sw.insert(key, (offset, node.clone()));
+        }
+        drop(sw);
         drop(w);
     }
     (offset, node)
@@ -77,9 +90,13 @@ pub async fn set_offset(
     let key = mk_key(org_id, stream_type, stream_name);
     let Some(node) = node else {
         // release this key from this node
+        let _sync_guard = SYNC_LOCK.lock().await;
         db::put(&key, offset.to_string().into(), db::NO_NEED_WATCH, None).await?;
         let mut w = CACHES.write().await;
+        let mut sw = SYNCED_CACHES.write().await;
         w.remove(&key);
+        sw.remove(&key);
+        drop(sw);
         drop(w);
         return Ok(());
     };
@@ -97,8 +114,12 @@ pub async fn del_offset(
     stream_name: &str,
 ) -> Result<(), anyhow::Error> {
     let key = mk_key(org_id, stream_type, stream_name);
+    let _sync_guard = SYNC_LOCK.lock().await;
     let mut w = CACHES.write().await;
+    let mut sw = SYNCED_CACHES.write().await;
     w.remove(&key);
+    sw.remove(&key);
+    drop(sw);
     drop(w);
     db::delete_if_exists(&key, false, db::NO_NEED_WATCH)
         .await
@@ -106,6 +127,7 @@ pub async fn del_offset(
 }
 
 pub async fn reset_offset(time: i64, stream: Option<&str>) -> Result<u64, anyhow::Error> {
+    let _sync_guard = SYNC_LOCK.lock().await;
     let prefix = match stream {
         Some(s) => format!("/compact/files/{s}"),
         None => "/compact/files/".to_string(),
@@ -116,7 +138,10 @@ pub async fn reset_offset(time: i64, stream: Option<&str>) -> Result<u64, anyhow
         db::put(key, time.to_string().into(), db::NO_NEED_WATCH, None).await?;
     }
     let mut w = CACHES.write().await;
+    let mut sw = SYNCED_CACHES.write().await;
     w.clear();
+    sw.clear();
+    drop(sw);
     drop(w);
     Ok(count)
 }
@@ -140,15 +165,34 @@ pub async fn list_offset() -> Result<Vec<(String, i64)>, anyhow::Error> {
 }
 
 pub async fn sync_cache_to_db() -> Result<(), anyhow::Error> {
-    let r = CACHES.read().await;
-    for (key, (offset, node)) in r.iter() {
-        if *offset > 0 {
-            let val = if !node.is_empty() {
-                format!("{offset};{node}")
-            } else {
-                offset.to_string()
-            };
-            db::put(key, val.into(), db::NO_NEED_WATCH, None).await?;
+    let _sync_guard = SYNC_LOCK.lock().await;
+    // Snapshot dirty entries without holding locks across DB I/O.
+    let dirty: Vec<(String, i64, String)> = {
+        let r = CACHES.read().await;
+        let synced = SYNCED_CACHES.read().await;
+        r.iter()
+            .filter_map(|(key, (offset, node))| {
+                if *offset <= 0 {
+                    return None;
+                }
+                if synced.get(key) == Some(&(*offset, node.clone())) {
+                    return None;
+                }
+                Some((key.clone(), *offset, node.clone()))
+            })
+            .collect()
+    };
+    for (key, offset, node) in dirty {
+        let val = if !node.is_empty() {
+            format!("{offset};{node}")
+        } else {
+            offset.to_string()
+        };
+        db::put(&key, val.into(), db::NO_NEED_WATCH, None).await?;
+        let r = CACHES.read().await;
+        let mut sw = SYNCED_CACHES.write().await;
+        if r.contains_key(&key) {
+            sw.insert(key, (offset, node));
         }
     }
     Ok(())
@@ -191,5 +235,28 @@ mod tests {
             (OFFSET, "LOCAL".to_string())
         );
         assert!(!list_offset().await.unwrap().is_empty());
+        // Re-syncing unchanged value is a no-op and del_offset clears SYNCED_CACHES
+        // so re-inserting the same offset persists cleanly again.
+        sync_cache_to_db().await.unwrap();
+        del_offset("default", "logs".into(), "compact_file")
+            .await
+            .unwrap();
+        let key = mk_key("default", StreamType::Logs, "compact_file");
+        assert!(!SYNCED_CACHES.read().await.contains_key(&key));
+        set_offset(
+            "default",
+            "logs".into(),
+            "compact_file",
+            OFFSET,
+            Some("LOCAL"),
+        )
+        .await
+        .unwrap();
+        sync_cache_to_db().await.unwrap();
+        let raw = db::get(&key).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&raw), format!("{OFFSET};LOCAL"));
+        del_offset("default", "logs".into(), "compact_file")
+            .await
+            .unwrap();
     }
 }

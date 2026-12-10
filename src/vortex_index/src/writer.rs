@@ -77,15 +77,15 @@ use crate::{
     error::{Result, VixError},
     merge::{self, DocIdMap},
     numeric::{
-        NUMERIC_TERM_TAG, canonical_bool_text, canonical_f32_text, canonical_f64_text,
-        canonical_i64_text, canonical_number_text, canonical_u64_text,
+        canonical_bool_text, canonical_number_text, write_tagged_bool, write_tagged_f32,
+        write_tagged_f64, write_tagged_i64, write_tagged_u64,
     },
     postings,
     query::{KEY_FIELD_ID, MAX_REAL_FIELD_ID, write_composite},
     reader::{RAW_VALUE_TERMS_DISJOINT_PROPERTY, VixReader},
     spill,
     stats::{ColumnStatsFolder, SpliceableStats},
-    term_accumulator::{SortedTermShard, TermAccumulator},
+    term_accumulator::{FieldTermMap, SortedTermShard, TermAccumulator, extend_map, push_map},
     tokenizer::o2_tokenize,
 };
 
@@ -1048,6 +1048,13 @@ pub struct VixWriter {
     /// share a schema, so the by-name resolution runs once instead of once
     /// per field per batch.
     term_field_columns: Option<(SchemaRef, Arc<[Option<usize>]>)>,
+    /// Cached non-internal `(batch_col_index, field_name)` list for key-presence
+    /// indexing while consecutive batches share the schema.
+    key_term_columns: Option<(SchemaRef, Arc<[(usize, String)]>)>,
+    /// Precomputed per-`field_id` index policy flags (`TERM_FLAG_*`) so hot
+    /// batch indexing replaces 3 `HashSet<String>` probes per column with one
+    /// O(1) byte load.
+    term_field_flags: Vec<u8>,
     /// Term-indexed fields that also emit full-text tokens.
     fts_fields: FastHashSet<String>,
     /// Term fields with non-string (canonical tagged) value terms — kept out
@@ -1255,6 +1262,14 @@ struct RawValueIncidence {
     disjoint: bool,
 }
 
+const TERM_FLAG_SKIP: u8 = 1 << 0;
+const TERM_FLAG_FTS: u8 = 1 << 1;
+const TERM_FLAG_BLOOM_ONLY: u8 = 1 << 2;
+
+/// Minimum estimated cell-work units before spawning scoped worker threads for
+/// `index_batch_terms`. Keeps tiny batches strictly single-threaded.
+const PARALLEL_INDEX_MIN_WORK: usize = 16_384;
+
 impl RawValueIncidence {
     fn new(fields: usize) -> Self {
         Self {
@@ -1268,12 +1283,38 @@ impl RawValueIncidence {
         if !self.disjoint {
             return;
         }
-        let last = &mut self.last_docs[usize::from(field_id)];
+        Self::observe_slot(
+            &mut self.last_docs[usize::from(field_id)],
+            doc,
+            &mut self.disjoint,
+        );
+    }
+
+    #[inline]
+    fn observe_slot(last: &mut u32, doc: u32, disjoint: &mut bool) {
+        if !*disjoint {
+            return;
+        }
         if *last != u32::MAX && doc <= *last {
-            self.disjoint = false;
+            *disjoint = false;
         } else {
             *last = doc;
         }
+    }
+
+    #[inline]
+    fn is_disjoint(&self) -> bool {
+        self.disjoint
+    }
+
+    #[inline]
+    fn last_docs_mut(&mut self) -> &mut [u32] {
+        &mut self.last_docs
+    }
+
+    #[inline]
+    fn mark_non_disjoint(&mut self) {
+        self.disjoint = false;
     }
 
     fn certifies_rows(&self, row_count: u64) -> bool {
@@ -1469,6 +1510,23 @@ impl VixWriter {
         }
         let docs_schema = Arc::new(Schema::new(docs_fields));
         let term_field_count = term_fields.len();
+        let term_field_flags: Vec<u8> = term_fields
+            .iter()
+            .enumerate()
+            .map(|(fid, name)| {
+                let mut f = 0u8;
+                if value_index_excluded_fields.contains(name) {
+                    f |= TERM_FLAG_SKIP;
+                }
+                if fts_fields.contains(name) {
+                    f |= TERM_FLAG_FTS;
+                }
+                if bloom_only.contains_key(&(fid as u16)) {
+                    f |= TERM_FLAG_BLOOM_ONLY;
+                }
+                f
+            })
+            .collect();
 
         Self {
             opts,
@@ -1503,6 +1561,8 @@ impl VixWriter {
             demoted_fields: BTreeSet::new(),
             value_index_excluded_fields,
             term_field_columns: None,
+            key_term_columns: None,
+            term_field_flags,
             skip_ts_guard: false,
             bloom_sections: Vec::new(),
             bloomed_fields: BTreeSet::new(),
@@ -1944,6 +2004,9 @@ impl VixWriter {
                 "vix merge: field {name:?} carried without term capability in an input; \
                  demoting it in the merged fields table (filter-back until a rebuild)"
             );
+            if let Some(&fid) = self.term_field_ids.get(&name) {
+                self.term_field_flags[usize::from(fid)] |= TERM_FLAG_SKIP;
+            }
             self.demoted_fields.insert(name);
         }
         // Registry type widening: an input that stores a term-planned field
@@ -1986,6 +2049,9 @@ impl VixWriter {
                     flip.stored,
                     flip.target
                 );
+                if let Some(&fid) = self.term_field_ids.get(&flip.name) {
+                    self.term_field_flags[usize::from(fid)] |= TERM_FLAG_SKIP;
+                }
                 self.demoted_fields.insert(flip.name);
             }
         }
@@ -2555,8 +2621,7 @@ impl VixWriter {
         }
 
         if self.opts.index_enabled {
-            self.index_value_terms(batch, first_doc);
-            self.index_key_terms(batch, first_doc);
+            self.index_batch_terms(batch, first_doc);
         }
 
         if mode.stores() {
@@ -3068,6 +3133,7 @@ impl VixWriter {
             }
             self.scratch = scratch;
             self.bloom_only.insert(fid, (name, hashes));
+            self.term_field_flags[usize::from(fid)] |= TERM_FLAG_BLOOM_ONLY;
         }
         selected_count
     }
@@ -3365,173 +3431,346 @@ impl VixWriter {
         columns
     }
 
-    /// Emit the value terms of `batch`: tokens for fts fields, the raw whole
-    /// value (empty strings included) for every other string field, and
-    /// tagged canonical value terms for numeric/bool columns (see
-    /// [`crate::numeric`]).
-    fn index_value_terms(&mut self, batch: &RecordBatch, first_doc: u64) {
-        let num_rows = batch.num_rows();
-        let columns = self.term_field_columns(batch.schema_ref());
-        for (field_id, field_name) in self.term_fields.iter().enumerate() {
-            if self.demoted_fields.contains(field_name)
-                || self.value_index_excluded_fields.contains(field_name)
-            {
-                continue;
-            }
-            let Some(column) = columns[field_id].map(|index| batch.column(index)) else {
-                // Tolerate a column missing from this batch: all-null.
-                continue;
-            };
-            // A planned column can be physically present in the batch schema
-            // while every row is null (common for wide sparse streams).
-            // Nothing in this column emits a value term, and its physical
-            // type is irrelevant until a non-null value exists.
-            if column.null_count() == num_rows {
-                continue;
-            }
-            let field_id = field_id as u16;
-            let is_fts = self.fts_fields.contains(field_name);
-            if let Some(strings) = StringColumn::try_new(column.as_ref()) {
-                if is_fts {
-                    // fts fields: tokens only, never the raw whole value (an
-                    // empty value simply yields no tokens). The whole value's
-                    // LENGTH is irrelevant — tokens are byte-bounded by the
-                    // tokenizer's own max, so `max_raw_term_len` (a RAW-term
-                    // bound) never applies and no value is ever skipped: an
-                    // oversize log line still contributes every token, and
-                    // the field never degrades to `partial_fields` (which
-                    // would cost whole-file match_all filter-backs — the
-                    // live regression this fixed).
-                    strings.for_each_present(|row, value| {
-                        let doc = (first_doc + row as u64) as u32;
-                        for token in
-                            o2_tokenize(value, self.opts.min_token_len, self.opts.max_token_len)
-                        {
-                            self.terms.push(field_id, token.as_bytes(), doc);
-                        }
-                    });
-                } else if self.bloom_only.contains_key(&field_id) {
-                    // #52 bloom-only: values hash into the composite key
-                    // form, no dictionary entries. Oversize inherits #41.
-                    let mut scratch = std::mem::take(&mut self.scratch);
-                    let mut oversize = 0u64;
-                    let (name, hashes) = self.bloom_only.get_mut(&field_id).expect("checked");
-                    strings.for_each_present(|_row, value| {
-                        if value.len() > self.opts.max_raw_term_len {
-                            oversize += 1;
-                            return;
-                        }
-                        if let Some(k) =
-                            crate::bloom::composite_value_key(name, value.as_bytes(), &mut scratch)
-                        {
-                            hashes.insert(crate::sbbf::hash_value(k));
-                        }
-                    });
-                    self.scratch = scratch;
-                    if oversize > 0 {
-                        *self.oversize_skips.entry(field_name.clone()).or_default() += oversize;
-                    }
-                } else {
-                    strings.for_each_present(|row, value| {
-                        if value.len() > self.opts.max_raw_term_len {
-                            // Oversize raw value: skipped from the term index
-                            // WITHOUT degrading the field (owner call
-                            // 2026-08-12, performance-first). The index stays
-                            // authoritative — an equality probe for THIS
-                            // literal silently misses this row; every other
-                            // value keeps exact index answers. The row's key
-                            // term still lands (IS [NOT] NULL stays exact).
-                            *self.oversize_skips.entry(field_name.clone()).or_default() += 1;
-                            return;
-                        }
-                        let doc = (first_doc + row as u64) as u32;
-                        // the empty string included: `""` is a value
-                        // (distinct from null) and its fid-only composite key
-                        // is valid, so `field = ''` answers from the index
-                        self.raw_value_incidence.observe(field_id, doc);
-                        self.terms.push(field_id, value.as_bytes(), doc);
-                    });
-                }
-            } else if let Some(numbers) = NumericColumn::try_new(column.as_ref()) {
-                if is_fts {
-                    // numbers/bools have no tokens — exactly what the
-                    // source-driven path does for non-string values under an
-                    // fts field (no terms, no partial mark)
-                    continue;
-                }
-                let mut text = String::new();
-                for_each_present_row(column.as_ref(), |row| {
-                    if !numbers.canonical_into(row, &mut text) {
-                        return; // non-finite float (== null in _source)
-                    }
-                    if text.len() + 1 > self.opts.max_raw_term_len {
-                        // canonical texts are ≤ ~25 bytes; guard kept for
-                        // uniformity with the raw-term path (skip + count,
-                        // no field degrade — same policy)
-                        *self.oversize_skips.entry(field_name.clone()).or_default() += 1;
-                        return;
-                    }
-                    let doc = (first_doc + row as u64) as u32;
-                    self.raw_value_incidence.observe(field_id, doc);
-                    push_numeric_term(&mut self.terms, &mut self.tag_scratch, &text, field_id, doc);
-                });
-            } else {
-                // The batch stores this term field under a type with no term
-                // derivation (per-batch schema drift to e.g. Timestamp): its
-                // values cannot be term-indexed, so per-field lookups could
-                // silently miss these rows — mark the field partial (scan
-                // fallback), like any other unindexable value.
-                self.partial_fields.insert(field_name.clone());
-            }
+    /// Cached non-internal `(batch_col_index, field_name)` pairs for
+    /// key-presence indexing while consecutive batches share `schema`.
+    fn key_term_columns(&mut self, schema: &SchemaRef) -> Arc<[(usize, String)]> {
+        if let Some((cached, columns)) = &self.key_term_columns
+            && Arc::ptr_eq(cached, schema)
+        {
+            return Arc::clone(columns);
         }
+        let columns: Arc<[(usize, String)]> = schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, field)| {
+                let name = field.name().as_str();
+                if NON_INDEXED_COLS.contains(&name) || name == SOURCE_COL_NAME {
+                    None
+                } else {
+                    Some((index, field.name().clone()))
+                }
+            })
+            .collect();
+        self.key_term_columns = Some((Arc::clone(schema), Arc::clone(&columns)));
+        columns
     }
 
-    /// Emit one key term (`{path}\x00\xFF\xFF`) per doc per
-    /// non-internal batch column with a non-null value in that row. Columns
-    /// of any arrow type participate; an empty string is a value, a null is
-    /// not — and a **non-finite float** (NaN/±Inf) is treated as null:
-    /// `_source` is authoritative, and arrow-json serializes those as the
-    /// JSON literal `null`, so the source-driven writer (compaction rebuild)
-    /// sees them as absent. Keying them here would make the two derivations
-    /// disagree on `IS NOT NULL`. Key terms bypass field-id assignment
-    /// entirely, so fields beyond the real-field-id cap still get them.
-    fn index_key_terms(&mut self, batch: &RecordBatch, first_doc: u64) {
+    /// Emit value terms (FTS tokens, raw strings, bloom-only hashes, tagged
+    /// canonical numerics) and key-presence terms for `batch`.
+    ///
+    /// Because `TermAccumulator` already shards value terms by `field_id` and
+    /// stores key-presence terms in a disjoint map, wide batches with multiple
+    /// active columns run in parallel across up to `encode_threads` scoped
+    /// workers with zero locking, zero cross-thread map merges, and bit-exact
+    /// parity with single-threaded indexing.
+    fn index_batch_terms(&mut self, batch: &RecordBatch, first_doc: u64) {
         let num_rows = batch.num_rows();
-        for (index, field) in batch.schema_ref().fields().iter().enumerate() {
-            let name = field.name().as_str();
-            if NON_INDEXED_COLS.contains(&name) || name == SOURCE_COL_NAME {
+        let columns = self.term_field_columns(batch.schema_ref());
+        let key_columns = self.key_term_columns(batch.schema_ref());
+
+        let mut active: Vec<(usize, usize, usize)> = Vec::new();
+        let mut total_weight = 0usize;
+        for (field_id, &flags) in self.term_field_flags.iter().enumerate() {
+            if flags & TERM_FLAG_SKIP != 0 {
                 continue;
             }
-            let column = batch.column(index);
-            if column.null_count() == num_rows {
-                // no row holds a value: no key term, whatever the type
+            let Some(col_idx) = columns[field_id] else {
+                continue;
+            };
+            let present = num_rows.saturating_sub(batch.column(col_idx).null_count());
+            if present == 0 {
                 continue;
             }
-            // `Some(mask)` for float columns: `mask[row]` = valid AND finite.
-            let finite = finite_float_mask(column.as_ref());
-            match &finite {
-                Some(mask) => self.terms.extend(
-                    KEY_FIELD_ID,
-                    name.as_bytes(),
-                    mask.iter()
-                        .enumerate()
-                        .filter_map(|(row, &keep)| keep.then_some((first_doc + row as u64) as u32)),
-                ),
-                None if column.null_count() == 0 => self.terms.extend(
-                    KEY_FIELD_ID,
-                    name.as_bytes(),
-                    (0..num_rows).map(|row| (first_doc + row as u64) as u32),
-                ),
-                None => self.terms.extend(
-                    KEY_FIELD_ID,
-                    name.as_bytes(),
-                    column.nulls().into_iter().flat_map(|nulls| {
-                        nulls
-                            .valid_indices()
-                            .map(|row| (first_doc + row as u64) as u32)
-                    }),
-                ),
+            let weight = if flags & TERM_FLAG_FTS != 0 {
+                present.saturating_mul(10)
+            } else {
+                present
+            };
+            total_weight = total_weight.saturating_add(weight);
+            active.push((field_id, col_idx, weight));
+        }
+
+        let max_threads = if self.opts.encode_threads == 0 {
+            std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1)
+                .min(8)
+        } else {
+            self.opts.encode_threads
+        };
+        let workers = if max_threads > 1
+            && total_weight >= PARALLEL_INDEX_MIN_WORK
+            && active.len() >= 2
+        {
+            max_threads.min(active.len())
+        } else {
+            1
+        };
+
+        let min_token_len = self.opts.min_token_len;
+        let max_token_len = self.opts.max_token_len;
+        let max_raw_term_len = self.opts.max_raw_term_len;
+        let check_disjoint = self.raw_value_incidence.is_disjoint();
+
+        if workers <= 1 {
+            let mut scratch = std::mem::take(&mut self.scratch);
+            let mut tag_scratch = std::mem::take(&mut self.tag_scratch);
+            let mut total_inserted = 0usize;
+            let mut total_bytes = 0usize;
+            let mut disjoint = check_disjoint;
+            let (field_maps, key_map) = self.terms.split_mut();
+            let last_docs = self.raw_value_incidence.last_docs_mut();
+            for &(field_id, col_idx, _) in &active {
+                let flags = self.term_field_flags[field_id];
+                let field_name = &self.term_fields[field_id];
+                let column = batch.column(col_idx).as_ref();
+                let bloom_entry = if flags & TERM_FLAG_BLOOM_ONLY != 0 {
+                    self.bloom_only.get_mut(&(field_id as u16))
+                } else {
+                    None
+                };
+                let outcome = index_one_value_field(
+                    field_id as u16,
+                    flags,
+                    column,
+                    first_doc,
+                    min_token_len,
+                    max_token_len,
+                    max_raw_term_len,
+                    &mut field_maps[field_id],
+                    &mut last_docs[field_id],
+                    &mut disjoint,
+                    bloom_entry,
+                    &mut scratch,
+                    &mut tag_scratch,
+                );
+                total_inserted += outcome.inserted;
+                total_bytes += outcome.bytes;
+                if outcome.oversize > 0 {
+                    *self.oversize_skips.entry(field_name.clone()).or_default() += outcome.oversize;
+                }
+                if outcome.is_partial {
+                    self.partial_fields.insert(field_name.clone());
+                }
             }
+            let (k_ins, k_bytes) = index_key_terms_into(key_map, batch, &key_columns, first_doc);
+            total_inserted += k_ins;
+            total_bytes += k_bytes;
+            self.scratch = scratch;
+            self.tag_scratch = tag_scratch;
+            self.terms.add_accounting(total_inserted, total_bytes);
+            if !disjoint {
+                self.raw_value_incidence.mark_non_disjoint();
+            }
+            return;
+        }
+
+        // Cache-friendly two-tier partitioning across `workers` buckets:
+        // 1. Pre-credit bucket 0 with `index_key_terms_into`'s estimated weight
+        //    so key-presence indexing is balanced into the schedule instead of
+        //    stacked on top of an already-full bucket.
+        // 2. Heavy columns (> 1/4 of a bucket target) are assigned via greedy LPT.
+        // 3. Remaining sparse/light columns stay in ascending `field_id` order
+        //    and fill each bucket in contiguous `field_id` runs, eliminating
+        //    cross-core false sharing on adjacent `field_maps` and `last_docs`
+        //    cache lines.
+        let key_bucket = 0usize;
+        let key_weight = (total_weight / 5).max(1);
+        let total_scheduled = total_weight.saturating_add(key_weight);
+        let target_per_bucket = (total_scheduled / workers).max(1);
+        let heavy_threshold = (target_per_bucket / 4).max(1);
+
+        let mut bucket_loads = vec![0usize; workers];
+        bucket_loads[key_bucket] = key_weight;
+        let mut bucket_of: Vec<Option<(usize, usize)>> = vec![None; self.term_fields.len()];
+
+        let mut heavy: Vec<(usize, usize, usize)> = Vec::new();
+        let mut light: Vec<(usize, usize, usize)> = Vec::new();
+        for &(field_id, col_idx, weight) in &active {
+            if (self.term_field_flags[field_id] & TERM_FLAG_FTS != 0) || weight >= heavy_threshold {
+                heavy.push((field_id, col_idx, weight));
+            } else {
+                light.push((field_id, col_idx, weight));
+            }
+        }
+        heavy.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+        for &(field_id, col_idx, weight) in &heavy {
+            let lightest = bucket_loads
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, &load)| load)
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            bucket_loads[lightest] = bucket_loads[lightest].saturating_add(weight);
+            bucket_of[field_id] = Some((lightest, col_idx));
+        }
+        // Fill contiguous `field_id` runs into buckets in order, giving each
+        // bucket its remaining headroom up to `target_per_bucket`.
+        let mut cur_bucket = 0usize;
+        while cur_bucket + 1 < workers && bucket_loads[cur_bucket] >= target_per_bucket {
+            cur_bucket += 1;
+        }
+        for &(field_id, col_idx, weight) in &light {
+            while cur_bucket + 1 < workers && bucket_loads[cur_bucket] >= target_per_bucket {
+                cur_bucket += 1;
+            }
+            bucket_loads[cur_bucket] = bucket_loads[cur_bucket].saturating_add(weight);
+            bucket_of[field_id] = Some((cur_bucket, col_idx));
+        }
+
+        struct FieldWork<'a> {
+            field_id: u16,
+            col_idx: usize,
+            flags: u8,
+            map: &'a mut FieldTermMap,
+            last_doc: &'a mut u32,
+            bloom_entry: Option<(String, FastHashSet<u64>)>,
+        }
+        struct BucketResult {
+            inserted: usize,
+            bytes: usize,
+            disjoint: bool,
+            oversize: Vec<(u16, u64)>,
+            partials: Vec<u16>,
+            bloom_returns: Vec<(u16, (String, FastHashSet<u64>))>,
+        }
+
+        let (field_maps, key_map) = self.terms.split_mut();
+        let last_docs = self.raw_value_incidence.last_docs_mut();
+        let mut buckets: Vec<Vec<FieldWork<'_>>> = (0..workers).map(|_| Vec::new()).collect();
+        for (fid, (map, last_doc)) in field_maps
+            .iter_mut()
+            .zip(last_docs.iter_mut())
+            .enumerate()
+        {
+            let Some((bucket_idx, col_idx)) = bucket_of[fid] else {
+                continue;
+            };
+            let flags = self.term_field_flags[fid];
+            let bloom_entry = if flags & TERM_FLAG_BLOOM_ONLY != 0 {
+                self.bloom_only.remove(&(fid as u16))
+            } else {
+                None
+            };
+            buckets[bucket_idx].push(FieldWork {
+                field_id: fid as u16,
+                col_idx,
+                flags,
+                map,
+                last_doc,
+                bloom_entry,
+            });
+        }
+
+        let run_bucket = |mut work: Vec<FieldWork<'_>>,
+                          key_slot: Option<&mut FieldTermMap>|
+         -> BucketResult {
+            let mut scratch = Vec::with_capacity(128);
+            let mut tag_scratch = Vec::with_capacity(64);
+            let mut inserted = 0usize;
+            let mut bytes = 0usize;
+            let mut disjoint = check_disjoint;
+            let mut oversize = Vec::new();
+            let mut partials = Vec::new();
+            let mut bloom_returns = Vec::new();
+            for item in &mut work {
+                let column = batch.column(item.col_idx).as_ref();
+                let outcome = index_one_value_field(
+                    item.field_id,
+                    item.flags,
+                    column,
+                    first_doc,
+                    min_token_len,
+                    max_token_len,
+                    max_raw_term_len,
+                    item.map,
+                    item.last_doc,
+                    &mut disjoint,
+                    item.bloom_entry.as_mut(),
+                    &mut scratch,
+                    &mut tag_scratch,
+                );
+                inserted += outcome.inserted;
+                bytes += outcome.bytes;
+                if outcome.oversize > 0 {
+                    oversize.push((item.field_id, outcome.oversize));
+                }
+                if outcome.is_partial {
+                    partials.push(item.field_id);
+                }
+                if let Some(entry) = item.bloom_entry.take() {
+                    bloom_returns.push((item.field_id, entry));
+                }
+            }
+            if let Some(km) = key_slot {
+                let (k_ins, k_bytes) = index_key_terms_into(km, batch, &key_columns, first_doc);
+                inserted += k_ins;
+                bytes += k_bytes;
+            }
+            BucketResult {
+                inserted,
+                bytes,
+                disjoint,
+                oversize,
+                partials,
+                bloom_returns,
+            }
+        };
+
+        let mut key_map_opt = Some(key_map);
+        let results: Vec<BucketResult> = std::thread::scope(|scope| {
+            let mut iter = buckets.into_iter().enumerate();
+            let first = iter.next();
+            let handles: Vec<_> = iter
+                .map(|(idx, work)| {
+                    let km = if idx == key_bucket {
+                        key_map_opt.take()
+                    } else {
+                        None
+                    };
+                    scope.spawn(move || run_bucket(work, km))
+                })
+                .collect();
+            let mut out = Vec::with_capacity(workers);
+            if let Some((idx, work)) = first {
+                let km = if idx == key_bucket {
+                    key_map_opt.take()
+                } else {
+                    None
+                };
+                out.push(run_bucket(work, km));
+            }
+            for h in handles {
+                out.push(h.join().expect("index_batch_terms worker panicked"));
+            }
+            out
+        });
+
+        let mut total_inserted = 0usize;
+        let mut total_bytes = 0usize;
+        let mut all_disjoint = check_disjoint;
+        for res in results {
+            total_inserted += res.inserted;
+            total_bytes += res.bytes;
+            all_disjoint &= res.disjoint;
+            for (fid, count) in res.oversize {
+                *self
+                    .oversize_skips
+                    .entry(self.term_fields[usize::from(fid)].clone())
+                    .or_default() += count;
+            }
+            for fid in res.partials {
+                self.partial_fields
+                    .insert(self.term_fields[usize::from(fid)].clone());
+            }
+            for (fid, entry) in res.bloom_returns {
+                self.bloom_only.insert(fid, entry);
+            }
+        }
+        self.terms.add_accounting(total_inserted, total_bytes);
+        if !all_disjoint {
+            self.raw_value_incidence.mark_non_disjoint();
         }
     }
 
@@ -5237,8 +5476,9 @@ fn for_each_present_row(column: &dyn Array, mut visit: impl FnMut(usize)) {
 
 /// For float-typed columns, the per-row "emits a key term" mask: valid AND
 /// finite (NaN/±Inf are treated as null — see
-/// [`VixWriter::index_key_terms`]). `None` for every other type: plain
+/// [`index_key_terms_into`]). `None` for every other type: plain
 /// validity applies.
+#[cfg(test)]
 fn finite_float_mask(column: &dyn Array) -> Option<Vec<bool>> {
     use arrow::array::{Float16Array, Float32Array, Float64Array};
     match column.data_type() {
@@ -5283,9 +5523,240 @@ fn push_numeric_term(
 ) {
     tag_scratch.clear();
     tag_scratch.reserve(canonical.len() + 1);
-    tag_scratch.push(NUMERIC_TERM_TAG);
+    tag_scratch.push(crate::numeric::NUMERIC_TERM_TAG);
     tag_scratch.extend_from_slice(canonical.as_bytes());
     terms.push(field_id, tag_scratch, doc);
+}
+
+struct FieldIndexOutcome {
+    inserted: usize,
+    bytes: usize,
+    oversize: u64,
+    is_partial: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn index_one_value_field(
+    _field_id: u16,
+    flags: u8,
+    column: &dyn Array,
+    first_doc: u64,
+    min_token_len: usize,
+    max_token_len: usize,
+    max_raw_term_len: usize,
+    field_map: &mut FieldTermMap,
+    last_doc: &mut u32,
+    disjoint: &mut bool,
+    bloom_entry: Option<&mut (String, FastHashSet<u64>)>,
+    scratch: &mut Vec<u8>,
+    tag_scratch: &mut Vec<u8>,
+) -> FieldIndexOutcome {
+    let is_fts = flags & TERM_FLAG_FTS != 0;
+    let mut inserted = 0usize;
+    let mut bytes = 0usize;
+    let mut oversize = 0u64;
+    let mut is_partial = false;
+    let mut local_last = *last_doc;
+    let mut local_disjoint = *disjoint;
+
+    if let Some(strings) = StringColumn::try_new(column) {
+        if is_fts {
+            strings.for_each_present(|row, value| {
+                let doc = (first_doc + row as u64) as u32;
+                for token in o2_tokenize(value, min_token_len, max_token_len) {
+                    let (ins, b) = push_map(field_map, token.as_bytes(), doc);
+                    inserted += usize::from(ins);
+                    bytes += b;
+                }
+            });
+        } else if let Some((name, hashes)) = bloom_entry {
+            strings.for_each_present(|_row, value| {
+                if value.len() > max_raw_term_len {
+                    oversize += 1;
+                    return;
+                }
+                if let Some(k) = crate::bloom::composite_value_key(name, value.as_bytes(), scratch)
+                {
+                    hashes.insert(crate::sbbf::hash_value(k));
+                }
+            });
+        } else {
+            strings.for_each_present(|row, value| {
+                if value.len() > max_raw_term_len {
+                    oversize += 1;
+                    return;
+                }
+                let doc = (first_doc + row as u64) as u32;
+                RawValueIncidence::observe_slot(&mut local_last, doc, &mut local_disjoint);
+                let (ins, b) = push_map(field_map, value.as_bytes(), doc);
+                inserted += usize::from(ins);
+                bytes += b;
+            });
+        }
+    } else if let Some(numbers) = NumericColumn::try_new(column) {
+        if !is_fts {
+            for_each_present_row(column, |row| {
+                if !numbers.write_tagged_token(row, tag_scratch) {
+                    return; // non-finite float (== null in _source)
+                }
+                if tag_scratch.len() > max_raw_term_len {
+                    oversize += 1;
+                    return;
+                }
+                let doc = (first_doc + row as u64) as u32;
+                RawValueIncidence::observe_slot(&mut local_last, doc, &mut local_disjoint);
+                let (ins, b) = push_map(field_map, tag_scratch, doc);
+                inserted += usize::from(ins);
+                bytes += b;
+            });
+        }
+    } else {
+        is_partial = true;
+    }
+    *last_doc = local_last;
+    *disjoint = local_disjoint;
+
+    FieldIndexOutcome {
+        inserted,
+        bytes,
+        oversize,
+        is_partial,
+    }
+}
+
+/// Emit one key term (`{path}\x00\xFF\xFF`) per doc per non-internal batch
+/// column with a non-null finite value in that row, writing directly into the
+/// key-presence map without per-column `Vec<bool>` allocations for floats.
+fn index_key_terms_into(
+    key_map: &mut FieldTermMap,
+    batch: &RecordBatch,
+    key_columns: &[(usize, String)],
+    first_doc: u64,
+) -> (usize, usize) {
+    use arrow::array::{Float16Array, Float32Array, Float64Array};
+    let num_rows = batch.num_rows();
+    let mut total_inserted = 0usize;
+    let mut total_bytes = 0usize;
+    for (index, name) in key_columns {
+        let column = batch.column(*index);
+        if column.null_count() == num_rows {
+            continue;
+        }
+        let (ins, b) = match column.data_type() {
+            DataType::Float16 => {
+                let array = column
+                    .as_any()
+                    .downcast_ref::<Float16Array>()
+                    .expect("Float16");
+                if array.null_count() == 0 {
+                    extend_map(
+                        key_map,
+                        name.as_bytes(),
+                        (0..num_rows).filter_map(|row| {
+                            array
+                                .value(row)
+                                .to_f32()
+                                .is_finite()
+                                .then_some((first_doc + row as u64) as u32)
+                        }),
+                    )
+                } else {
+                    extend_map(
+                        key_map,
+                        name.as_bytes(),
+                        array.nulls().into_iter().flat_map(|nulls| {
+                            nulls.valid_indices().filter_map(|row| {
+                                array
+                                    .value(row)
+                                    .to_f32()
+                                    .is_finite()
+                                    .then_some((first_doc + row as u64) as u32)
+                            })
+                        }),
+                    )
+                }
+            }
+            DataType::Float32 => {
+                let array = column
+                    .as_any()
+                    .downcast_ref::<Float32Array>()
+                    .expect("Float32");
+                if array.null_count() == 0 {
+                    extend_map(
+                        key_map,
+                        name.as_bytes(),
+                        (0..num_rows).filter_map(|row| {
+                            array
+                                .value(row)
+                                .is_finite()
+                                .then_some((first_doc + row as u64) as u32)
+                        }),
+                    )
+                } else {
+                    extend_map(
+                        key_map,
+                        name.as_bytes(),
+                        array.nulls().into_iter().flat_map(|nulls| {
+                            nulls.valid_indices().filter_map(|row| {
+                                array
+                                    .value(row)
+                                    .is_finite()
+                                    .then_some((first_doc + row as u64) as u32)
+                            })
+                        }),
+                    )
+                }
+            }
+            DataType::Float64 => {
+                let array = column
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .expect("Float64");
+                if array.null_count() == 0 {
+                    extend_map(
+                        key_map,
+                        name.as_bytes(),
+                        (0..num_rows).filter_map(|row| {
+                            array
+                                .value(row)
+                                .is_finite()
+                                .then_some((first_doc + row as u64) as u32)
+                        }),
+                    )
+                } else {
+                    extend_map(
+                        key_map,
+                        name.as_bytes(),
+                        array.nulls().into_iter().flat_map(|nulls| {
+                            nulls.valid_indices().filter_map(|row| {
+                                array
+                                    .value(row)
+                                    .is_finite()
+                                    .then_some((first_doc + row as u64) as u32)
+                            })
+                        }),
+                    )
+                }
+            }
+            _ if column.null_count() == 0 => extend_map(
+                key_map,
+                name.as_bytes(),
+                (0..num_rows).map(|row| (first_doc + row as u64) as u32),
+            ),
+            _ => extend_map(
+                key_map,
+                name.as_bytes(),
+                column.nulls().into_iter().flat_map(|nulls| {
+                    nulls
+                        .valid_indices()
+                        .map(|row| (first_doc + row as u64) as u32)
+                }),
+            ),
+        };
+        total_inserted += usize::from(ins);
+        total_bytes += b;
+    }
+    (total_inserted, total_bytes)
 }
 
 /// Fetch the batch column backing `field`, casting where needed
@@ -6217,16 +6688,19 @@ fn rebase_pointer_cells(
 /// the canonical text of `f32 as f64` (shortest-form semantics, see
 /// [`crate::numeric::canonical_f32_text`]); `Float16` widens exactly to
 /// `f32`, mirroring arrow-json's encoder.
-enum NumericColumn {
-    Bool(BooleanArray),
-    Int(Int64Array),
-    UInt(UInt64Array),
-    F32(Float32Array),
-    F64(Float64Array),
+enum NumericColumn<'a> {
+    Bool(&'a BooleanArray),
+    Int(&'a Int64Array),
+    IntOwned(Int64Array),
+    UInt(&'a UInt64Array),
+    UIntOwned(UInt64Array),
+    F32(&'a Float32Array),
+    F32Owned(Float32Array),
+    F64(&'a Float64Array),
 }
 
-impl NumericColumn {
-    fn try_new(column: &dyn Array) -> Option<Self> {
+impl<'a> NumericColumn<'a> {
+    fn try_new(column: &'a dyn Array) -> Option<Self> {
         fn cast_to<T: Array + Clone + 'static>(column: &dyn Array, ty: &DataType) -> Option<T> {
             let column = cast(column, ty).ok()?;
             column.as_any().downcast_ref::<T>().cloned()
@@ -6235,74 +6709,72 @@ impl NumericColumn {
             DataType::Boolean => column
                 .as_any()
                 .downcast_ref::<BooleanArray>()
-                .cloned()
                 .map(Self::Bool),
-            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
-                cast_to::<Int64Array>(column, &DataType::Int64).map(Self::Int)
+            DataType::Int64 => column
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .map(Self::Int),
+            DataType::Int8 | DataType::Int16 | DataType::Int32 => {
+                cast_to::<Int64Array>(column, &DataType::Int64).map(Self::IntOwned)
             }
-            DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
-                cast_to::<UInt64Array>(column, &DataType::UInt64).map(Self::UInt)
+            DataType::UInt64 => column
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .map(Self::UInt),
+            DataType::UInt8 | DataType::UInt16 | DataType::UInt32 => {
+                cast_to::<UInt64Array>(column, &DataType::UInt64).map(Self::UIntOwned)
             }
             // f16 -> f32 is exact; arrow-json encodes Float16 through f32 too
-            DataType::Float16 => cast_to::<Float32Array>(column, &DataType::Float32).map(Self::F32),
+            DataType::Float16 => {
+                cast_to::<Float32Array>(column, &DataType::Float32).map(Self::F32Owned)
+            }
             DataType::Float32 => column
                 .as_any()
                 .downcast_ref::<Float32Array>()
-                .cloned()
                 .map(Self::F32),
             DataType::Float64 => column
                 .as_any()
                 .downcast_ref::<Float64Array>()
-                .cloned()
                 .map(Self::F64),
             _ => None,
         }
     }
 
-    /// Write the canonical text of the value at `row` into `out`; `false`
+    /// Write the tagged canonical token (`\x01` + text) of the value at `row`
+    /// directly into `out` without intermediate heap allocations; returns `false`
     /// when the slot emits no value term (null, or a non-finite float — the
     /// arrow-json `_source` image of those is the literal `null`).
-    fn canonical_into(&self, row: usize, out: &mut String) -> bool {
-        out.clear();
+    #[inline]
+    fn write_tagged_token(&self, row: usize, out: &mut Vec<u8>) -> bool {
         match self {
             Self::Bool(array) => {
                 if !array.is_valid(row) {
                     return false;
                 }
-                out.push_str(canonical_bool_text(array.value(row)));
+                write_tagged_bool(array.value(row), out);
+                true
             }
             Self::Int(array) => {
-                if !array.is_valid(row) {
-                    return false;
-                }
-                out.push_str(&canonical_i64_text(array.value(row)));
+                array.is_valid(row).then(|| write_tagged_i64(array.value(row), out)).is_some()
+            }
+            Self::IntOwned(array) => {
+                array.is_valid(row).then(|| write_tagged_i64(array.value(row), out)).is_some()
             }
             Self::UInt(array) => {
-                if !array.is_valid(row) {
-                    return false;
-                }
-                out.push_str(&canonical_u64_text(array.value(row)));
+                array.is_valid(row).then(|| write_tagged_u64(array.value(row), out)).is_some()
             }
-            Self::F32(array) => {
-                if !array.is_valid(row) {
-                    return false;
-                }
-                let Some(text) = canonical_f32_text(array.value(row)) else {
-                    return false;
-                };
-                out.push_str(&text);
+            Self::UIntOwned(array) => {
+                array.is_valid(row).then(|| write_tagged_u64(array.value(row), out)).is_some()
             }
+            Self::F32(array) => array.is_valid(row) && write_tagged_f32(array.value(row), out),
+            Self::F32Owned(array) => array.is_valid(row) && write_tagged_f32(array.value(row), out),
             Self::F64(array) => {
                 if !array.is_valid(row) {
                     return false;
                 }
-                let Some(text) = canonical_f64_text(array.value(row)) else {
-                    return false;
-                };
-                out.push_str(&text);
+                write_tagged_f64(array.value(row), out)
             }
         }
-        true
     }
 }
 
@@ -6719,6 +7191,466 @@ mod plist_sink_tests {
             decoded[4].2.is_empty(),
             "dense term must keep its empty cell"
         );
+    }
+
+    /// Build a wide multi-type dataset exercising every branch of
+    /// `index_batch_terms`: FTS, raw strings (including empty + oversize),
+    /// explicit bloom-only, AUTO early-demotion candidates, excluded value
+    /// index, signed/unsigned ints, floats with NaN/±Inf/nulls, booleans,
+    /// unindexable types (`partial_fields`), all-null columns, and sparse cols.
+    fn build_wide_parity_fixture(
+        batches: usize,
+        rows_per_batch: usize,
+        extra_sparse_cols: usize,
+    ) -> (SchemaRef, Vec<(RecordBatch, Vec<String>)>) {
+        use arrow::array::{
+            BooleanBuilder, Float32Builder, Float64Builder, Int64Builder, StringBuilder,
+            TimestampMicrosecondBuilder, UInt64Builder,
+        };
+        use arrow::datatypes::TimeUnit;
+
+        let mut fields = vec![
+            Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
+            Field::new("body", DataType::Utf8, true),
+            Field::new("message", DataType::Utf8, true),
+            Field::new("log_detail", DataType::Utf8, true),
+            Field::new("error_stack", DataType::Utf8, true),
+            Field::new("service", DataType::Utf8, true),
+            Field::new("trace_id", DataType::Utf8, true),
+            Field::new("request_id", DataType::Utf8, true),
+            Field::new("excluded_col", DataType::Utf8, true),
+            Field::new("oversize_col", DataType::Utf8, true),
+            Field::new("status_code", DataType::Int64, true),
+            Field::new("bytes_sent", DataType::UInt64, true),
+            Field::new("latency_f32", DataType::Float32, true),
+            Field::new("score_f64", DataType::Float64, true),
+            Field::new("ok_flag", DataType::Boolean, true),
+            Field::new(
+                "unindexable_ts",
+                DataType::Timestamp(TimeUnit::Microsecond, None),
+                true,
+            ),
+            Field::new("all_null_str", DataType::Utf8, true),
+        ];
+        for i in 0..extra_sparse_cols {
+            let dt = match i % 4 {
+                0 | 1 => DataType::Utf8,
+                2 => DataType::Int64,
+                _ => DataType::Float64,
+            };
+            fields.push(Field::new(format!("attr_{i:04}"), dt, true));
+        }
+        let schema = Arc::new(Schema::new(fields));
+        let oversize_val = "x".repeat(300);
+        let mut out = Vec::with_capacity(batches);
+        for b in 0..batches {
+            let base = b * rows_per_batch;
+            let mut cols: Vec<ArrowArrayRef> = Vec::with_capacity(schema.fields().len());
+            let mut ts = Int64Builder::with_capacity(rows_per_batch);
+            let mut body = StringBuilder::new();
+            let mut message = StringBuilder::new();
+            let mut log_detail = StringBuilder::new();
+            let mut error_stack = StringBuilder::new();
+            let mut service = StringBuilder::new();
+            let mut trace_id = StringBuilder::new();
+            let mut request_id = StringBuilder::new();
+            let mut excluded = StringBuilder::new();
+            let mut oversize = StringBuilder::new();
+            let mut status = Int64Builder::with_capacity(rows_per_batch);
+            let mut bytes = UInt64Builder::with_capacity(rows_per_batch);
+            let mut lat32 = Float32Builder::with_capacity(rows_per_batch);
+            let mut score64 = Float64Builder::with_capacity(rows_per_batch);
+            let mut ok = BooleanBuilder::with_capacity(rows_per_batch);
+            let mut unidx_ts = TimestampMicrosecondBuilder::with_capacity(rows_per_batch);
+            let mut all_null = StringBuilder::new();
+            let mut sources = Vec::with_capacity(rows_per_batch);
+
+            for r in 0..rows_per_batch {
+                let doc = base + r;
+                ts.append_value(1_700_000_000_000_000 - doc as i64 * 10);
+                if doc % 7 == 0 {
+                    body.append_null();
+                } else {
+                    body.append_value(format!(
+                        "GET /api/v2/orders/{} status={} region=us-east-{} latency_ms={}",
+                        doc % 97,
+                        if doc % 11 == 0 { 500 } else { 200 },
+                        doc % 4,
+                        doc % 50
+                    ));
+                }
+                message.append_value(format!(
+                    "compactor merge batch={} worker={} token_{} completed cleanly",
+                    b,
+                    doc % 8,
+                    doc % 251
+                ));
+                if doc % 3 == 0 {
+                    log_detail.append_value(format!("detail key_{} val_{}", doc % 31, doc % 17));
+                } else {
+                    log_detail.append_null();
+                }
+                if doc % 13 == 0 {
+                    error_stack.append_value(format!("panic at frame_{} retry_{}", doc % 19, doc % 5));
+                } else {
+                    error_stack.append_null();
+                }
+                if doc % 19 == 0 {
+                    service.append_value("");
+                } else if doc % 23 == 0 {
+                    service.append_null();
+                } else {
+                    service.append_value(format!("svc-{}", doc % 12));
+                }
+                // High-cardinality ID fields for explicit bloom_only & AUTO demotion
+                trace_id.append_value(format!("tr-{doc:08x}-{}", doc.wrapping_mul(2654435761)));
+                request_id.append_value(format!("req-{doc:08x}-{}", doc ^ 0x5a5a_5a5a));
+                excluded.append_value(format!("excl-{}", doc % 5));
+                if doc % 17 == 0 {
+                    oversize.append_value(&oversize_val);
+                } else if doc % 5 == 0 {
+                    oversize.append_null();
+                } else {
+                    oversize.append_value(format!("ok-{}", doc % 9));
+                }
+                if doc % 6 == 0 {
+                    status.append_null();
+                } else {
+                    status.append_value(match doc % 4 {
+                        0 => 200,
+                        1 => 201,
+                        2 => 404,
+                        _ => -1,
+                    });
+                }
+                bytes.append_value((doc as u64 % 64) * 128);
+                match doc % 9 {
+                    0 => lat32.append_null(),
+                    1 => lat32.append_value(f32::NAN),
+                    2 => lat32.append_value(f32::INFINITY),
+                    3 => lat32.append_value(f32::NEG_INFINITY),
+                    4 => lat32.append_value(-0.0),
+                    n => lat32.append_value(n as f32 * 1.25),
+                }
+                match doc % 10 {
+                    0 => score64.append_null(),
+                    1 => score64.append_value(f64::NAN),
+                    2 => score64.append_value(f64::INFINITY),
+                    3 => score64.append_value(f64::NEG_INFINITY),
+                    n => score64.append_value(n as f64 * 0.5),
+                }
+                if doc % 5 == 0 {
+                    ok.append_null();
+                } else {
+                    ok.append_value(doc % 2 == 0);
+                }
+                if doc % 8 == 0 {
+                    unidx_ts.append_value(1_700_000_000_000_000 + doc as i64);
+                } else {
+                    unidx_ts.append_null();
+                }
+                all_null.append_null();
+                sources.push(format!(r#"{{"_timestamp":{},"doc":{doc}}}"#, 1_700_000_000_000_000 - doc as i64 * 10));
+            }
+
+            cols.push(Arc::new(ts.finish()));
+            cols.push(Arc::new(body.finish()));
+            cols.push(Arc::new(message.finish()));
+            cols.push(Arc::new(log_detail.finish()));
+            cols.push(Arc::new(error_stack.finish()));
+            cols.push(Arc::new(service.finish()));
+            cols.push(Arc::new(trace_id.finish()));
+            cols.push(Arc::new(request_id.finish()));
+            cols.push(Arc::new(excluded.finish()));
+            cols.push(Arc::new(oversize.finish()));
+            cols.push(Arc::new(status.finish()));
+            cols.push(Arc::new(bytes.finish()));
+            cols.push(Arc::new(lat32.finish()));
+            cols.push(Arc::new(score64.finish()));
+            cols.push(Arc::new(ok.finish()));
+            cols.push(Arc::new(unidx_ts.finish()));
+            cols.push(Arc::new(all_null.finish()));
+
+            for i in 0..extra_sparse_cols {
+                match i % 4 {
+                    0 | 1 => {
+                        let mut sb = StringBuilder::new();
+                        for r in 0..rows_per_batch {
+                            let doc = base + r;
+                            // ~3% density on sparse string columns, deterministic per (i, doc)
+                            if (doc.wrapping_mul(31).wrapping_add(i * 17)) % 33 == 0 {
+                                sb.append_value(format!("v{}_{}", i % 16, doc % 23));
+                            } else {
+                                sb.append_null();
+                            }
+                        }
+                        cols.push(Arc::new(sb.finish()));
+                    }
+                    2 => {
+                        let mut ib = Int64Builder::with_capacity(rows_per_batch);
+                        for r in 0..rows_per_batch {
+                            let doc = base + r;
+                            if (doc.wrapping_mul(13).wrapping_add(i * 29)) % 41 == 0 {
+                                ib.append_value(((doc + i) % 100) as i64);
+                            } else {
+                                ib.append_null();
+                            }
+                        }
+                        cols.push(Arc::new(ib.finish()));
+                    }
+                    _ => {
+                        let mut fb = Float64Builder::with_capacity(rows_per_batch);
+                        for r in 0..rows_per_batch {
+                            let doc = base + r;
+                            if (doc.wrapping_mul(19).wrapping_add(i * 37)) % 47 == 0 {
+                                if doc % 3 == 0 {
+                                    fb.append_value(f64::NAN);
+                                } else {
+                                    fb.append_value(((doc + i) % 50) as f64 * 0.25);
+                                }
+                            } else {
+                                fb.append_null();
+                            }
+                        }
+                        cols.push(Arc::new(fb.finish()));
+                    }
+                }
+            }
+
+            let batch = RecordBatch::try_new(schema.clone(), cols).expect("valid parity batch");
+            out.push((batch, sources));
+        }
+        (schema, out)
+    }
+
+    #[test]
+    fn parallel_index_batch_terms_matches_serial_bit_exact() {
+        let (schema, batches) = build_wide_parity_fixture(4, 512, 64);
+
+        let run_case = |encode_threads: usize, spill_dir: Option<std::path::PathBuf>| {
+            let mut opts = VixWriterOptions::default();
+            opts.fts_field_names = vec![
+                "body".into(),
+                "message".into(),
+                "log_detail".into(),
+                "error_stack".into(),
+            ];
+            opts.bloom_only_field_names = vec!["trace_id".into()];
+            opts.bloom_field_names = vec!["trace_id".into(), "service".into()];
+            opts.bloom_composite = true;
+            opts.bloom_auto_min_distinct = 16;
+            opts.bloom_only_auto_ratio = 0.5;
+            opts.bloom_only_min_distinct = 128;
+            opts.value_index_excluded_field_names = vec!["excluded_col".into()];
+            opts.max_raw_term_len = 128;
+            opts.encode_threads = encode_threads;
+            opts.merge_kway_threads = encode_threads;
+            opts.sidecar_tail_zstd = true;
+            opts.sidecar_meta_fb = true;
+            opts.vxi_v2 = true;
+            opts.postings_plist_min_docs = 64;
+            if let Some(dir) = spill_dir {
+                opts.term_spill_dir = Some(dir);
+                opts.term_spill_bytes = 64 * 1024;
+            }
+            let mut writer = VixWriter::new(&schema, opts, false);
+            for (batch, sources) in &batches {
+                let src_arr = StringArray::from(sources.clone());
+                writer
+                    .push_batch_with_source(batch, &src_arr, None)
+                    .expect("push_batch_with_source");
+            }
+            writer.finish_with_stats().expect("finish_with_stats")
+        };
+
+        // 1. In-memory path (includes AUTO early demotion on request_id).
+        let (vix_1, vxi_1, stats_1) = run_case(1, None);
+        let (vix_4, vxi_4, stats_4) = run_case(4, None);
+        assert_eq!(stats_1.row_count, 2048);
+        assert_eq!(stats_1.row_count, stats_4.row_count);
+        assert_eq!(stats_1.term_count, stats_4.term_count);
+        assert_eq!(stats_1.oversize_skipped, stats_4.oversize_skipped);
+        assert!(stats_1.oversize_skipped > 0, "must exercise oversize skips");
+        assert_eq!(stats_1.index_size, stats_4.index_size);
+        assert_eq!(vix_1, vix_4, ".vix bytes must be bit-identical (1 vs 4 threads)");
+        assert_eq!(vxi_1, vxi_4, ".vxi bytes must be bit-identical (1 vs 4 threads)");
+
+        // 2. Spilled term-map path (forces multi-run spill + k-way merge).
+        let spill_a = tempfile::tempdir().expect("spill dir a");
+        let spill_b = tempfile::tempdir().expect("spill dir b");
+        let (svix_1, svxi_1, sstats_1) = run_case(1, Some(spill_a.path().to_path_buf()));
+        let (svix_4, svxi_4, sstats_4) = run_case(4, Some(spill_b.path().to_path_buf()));
+        assert_eq!(sstats_1.term_count, sstats_4.term_count);
+        assert_eq!(sstats_1.oversize_skipped, sstats_4.oversize_skipped);
+        assert_eq!(
+            svix_1, svix_4,
+            "spilled .vix bytes must be bit-identical (1 vs 4 threads)"
+        );
+        assert_eq!(
+            svxi_1, svxi_4,
+            "spilled .vxi bytes must be bit-identical (1 vs 4 threads)"
+        );
+        // Also verify spilled output matches unspilled output when AUTO demotion doesn't differ
+        assert_eq!(stats_1.oversize_skipped, sstats_1.oversize_skipped);
+    }
+
+    /// Reproducible 4,500-column wide-schema benchmark measuring `index_batch_terms`
+    /// scaling across `encode_threads = 1, 2, 4, 8`.
+    /// Run with:
+    /// `cargo test --release -p vortex_index bench_wide_4500_index_batch_terms -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_wide_4500_index_batch_terms() {
+        let batches_n = 8usize;
+        let rows_per_batch = 4096usize;
+        let extra_cols = 4483usize; // total 4,500 columns
+        let t_build = std::time::Instant::now();
+        let (schema, batches) = build_wide_parity_fixture(batches_n, rows_per_batch, extra_cols);
+        eprintln!(
+            "[BENCH] built fixture cols={} batches={} rows={} in {:.2}s",
+            schema.fields().len(),
+            batches_n,
+            batches_n * rows_per_batch,
+            t_build.elapsed().as_secs_f64()
+        );
+
+        let run_index_only = |threads: usize| -> (std::time::Duration, usize, usize, u64) {
+            let mut opts = VixWriterOptions::default();
+            opts.fts_field_names = vec![
+                "body".into(),
+                "message".into(),
+                "log_detail".into(),
+                "error_stack".into(),
+            ];
+            opts.bloom_only_field_names = vec!["trace_id".into()];
+            opts.bloom_field_names = vec!["trace_id".into(), "service".into()];
+            opts.bloom_composite = true;
+            opts.bloom_only_auto_ratio = 0.8;
+            opts.bloom_only_min_distinct = 10_000;
+            opts.value_index_excluded_field_names = vec!["excluded_col".into()];
+            opts.max_raw_term_len = 256;
+            opts.encode_threads = threads;
+            opts.merge_kway_threads = threads;
+            opts.vxi_v2 = true;
+            let mut writer = VixWriter::new(&schema, opts, false);
+            let start = std::time::Instant::now();
+            let mut first_doc = 0u64;
+            for (batch, _) in &batches {
+                writer.index_batch_terms(batch, first_doc);
+                first_doc += batch.num_rows() as u64;
+            }
+            let elapsed = start.elapsed();
+            (
+                elapsed,
+                writer.terms.len(),
+                writer.terms.estimated_bytes(),
+                writer.oversize_skips.values().copied().sum(),
+            )
+        };
+
+        // Warm up once
+        let _ = run_index_only(1);
+        // Breakdown single-thread cost: value_terms vs key_terms vs individual top columns
+        {
+            let mut opts = VixWriterOptions::default();
+            opts.fts_field_names = vec![
+                "body".into(),
+                "message".into(),
+                "log_detail".into(),
+                "error_stack".into(),
+            ];
+            opts.bloom_only_field_names = vec!["trace_id".into()];
+            opts.bloom_field_names = vec!["trace_id".into(), "service".into()];
+            opts.bloom_composite = true;
+            opts.value_index_excluded_field_names = vec!["excluded_col".into()];
+            opts.max_raw_term_len = 256;
+            opts.encode_threads = 1;
+            let mut w = VixWriter::new(&schema, opts, false);
+            let key_cols = w.key_term_columns(batches[0].0.schema_ref());
+            let mut t_key = std::time::Duration::ZERO;
+            let mut t_fts = std::time::Duration::ZERO;
+            let mut t_dense = std::time::Duration::ZERO;
+            let mut t_sparse = std::time::Duration::ZERO;
+            let mut first_doc = 0u64;
+            let mut scratch = Vec::new();
+            let mut tag_scratch = Vec::new();
+            let mut disjoint = true;
+            for (batch, _) in &batches {
+                let columns = w.term_field_columns(batch.schema_ref());
+                let (field_maps, key_map) = w.terms.split_mut();
+                let last_docs = w.raw_value_incidence.last_docs_mut();
+                for (fid, &flags) in w.term_field_flags.iter().enumerate() {
+                    if flags & TERM_FLAG_SKIP != 0 {
+                        continue;
+                    }
+                    let Some(col_idx) = columns[fid] else { continue };
+                    let t0 = std::time::Instant::now();
+                    let bloom_entry = if flags & TERM_FLAG_BLOOM_ONLY != 0 {
+                        w.bloom_only.get_mut(&(fid as u16))
+                    } else {
+                        None
+                    };
+                    let _ = index_one_value_field(
+                        fid as u16,
+                        flags,
+                        batch.column(col_idx).as_ref(),
+                        first_doc,
+                        w.opts.min_token_len,
+                        w.opts.max_token_len,
+                        w.opts.max_raw_term_len,
+                        &mut field_maps[fid],
+                        &mut last_docs[fid],
+                        &mut disjoint,
+                        bloom_entry,
+                        &mut scratch,
+                        &mut tag_scratch,
+                    );
+                    let dt = t0.elapsed();
+                    if flags & TERM_FLAG_FTS != 0 {
+                        t_fts += dt;
+                    } else if fid < 16 {
+                        t_dense += dt;
+                    } else {
+                        t_sparse += dt;
+                    }
+                }
+                let tk0 = std::time::Instant::now();
+                let _ = index_key_terms_into(key_map, batch, &key_cols, first_doc);
+                t_key += tk0.elapsed();
+                first_doc += batch.num_rows() as u64;
+            }
+            eprintln!(
+                "[BENCH BREAKDOWN 1T] fts={:.1}ms dense={:.1}ms sparse_4483={:.1}ms key_terms={:.1}ms sum={:.1}ms",
+                t_fts.as_secs_f64() * 1000.0,
+                t_dense.as_secs_f64() * 1000.0,
+                t_sparse.as_secs_f64() * 1000.0,
+                t_key.as_secs_f64() * 1000.0,
+                (t_fts + t_dense + t_sparse + t_key).as_secs_f64() * 1000.0,
+            );
+        }
+        let mut base_ms = 0.0f64;
+        let mut base_terms = 0usize;
+        let mut base_bytes = 0usize;
+        let mut base_oversize = 0u64;
+        for &threads in &[1usize, 2, 4, 8] {
+            let (dur, terms, est_bytes, oversize) = run_index_only(threads);
+            let ms = dur.as_secs_f64() * 1000.0;
+            if threads == 1 {
+                base_ms = ms;
+                base_terms = terms;
+                base_bytes = est_bytes;
+                base_oversize = oversize;
+            } else {
+                assert_eq!(terms, base_terms, "distinct term count mismatch at threads={threads}");
+                assert_eq!(oversize, base_oversize, "oversize count mismatch at threads={threads}");
+                assert_eq!(est_bytes, base_bytes, "estimated_bytes mismatch at threads={threads}");
+            }
+            eprintln!(
+                "[BENCH] encode_threads={threads} index_batch_terms={ms:.1}ms speedup={:.2}x distinct_terms={terms} est_bytes={:.1}MiB oversize={oversize}",
+                base_ms / ms,
+                est_bytes as f64 / (1024.0 * 1024.0),
+            );
+        }
     }
 }
 
