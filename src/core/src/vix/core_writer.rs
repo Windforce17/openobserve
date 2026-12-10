@@ -4401,6 +4401,12 @@ impl NullArrayCache {
                 .or_insert_with(|| arrow::array::new_null_array(data_type, rows)),
         )
     }
+
+    fn clear_if_large(&mut self, max_entries: usize) {
+        if self.0.len() > max_entries {
+            self.0.clear();
+        }
+    }
 }
 
 /// M23b: rows per deep-copied CHUNK within a gated unit (a quarter unit).
@@ -4523,6 +4529,9 @@ fn normalize_merge_column(
     column: &ArrayRef,
     target_type: &DataType,
 ) -> Result<ArrayRef, arrow_schema::ArrowError> {
+    if column.data_type() == target_type {
+        return Ok(Arc::clone(column));
+    }
     cast(column, target_type)
 }
 
@@ -4631,17 +4640,24 @@ fn stream_input_chunks(
         return Ok(());
     }
     let scan = build_merge_scan_plan(docs.schema(), docs.column_presence(), plan);
-    docs.scan_docs(Some(&scan.projection), None, None, &mut |batch| {
+    let mut null_cache = NullArrayCache::default();
+    docs.scan_docs_for_merge(Some(&scan.projection), &mut |batch| {
         plan.check_cancel_context("decode unit", key)?;
         if batch.num_rows() == 0 {
             return Ok(());
         }
+        null_cache.clear_if_large(32);
         for part in split_batch_by_bytes(&batch, plan.caps, false) {
-            let chunk = normalize_merge_chunk(key, plan, &scan, &part)?;
+            let mut chunk = normalize_merge_chunk(key, plan, &scan, &part)?;
             if chunk.rows() == 0 {
                 // every row of the part was cleansed away: nothing to stage
                 // (the merge order skipped the same rows)
                 continue;
+            }
+            for column in &mut chunk.cs {
+                if column.null_count() == column.len() {
+                    *column = null_cache.get(column.data_type(), column.len());
+                }
             }
             if tx.send(Ok(chunk)).is_err() {
                 // consumer gone (finished or failed): abort the scan quietly
@@ -4665,6 +4681,19 @@ fn stream_input_chunks(
 fn deep_copy_array(array: &dyn Array) -> Result<ArrayRef, anyhow::Error> {
     let indices = arrow::array::UInt32Array::from_iter_values(0..array.len() as u32);
     Ok(arrow::compute::take(array, &indices, None)?)
+}
+
+/// Decouple `array` from any decoded backing batch buffers, sharing an O(1)
+/// cached null array when every row in the slice is null (avoiding both
+/// `arrow::compute::take` CPU and duplicate null offset buffers on wide logs).
+fn deep_copy_or_null(
+    array: &ArrayRef,
+    null_cache: &mut NullArrayCache,
+) -> Result<ArrayRef, anyhow::Error> {
+    if array.null_count() == array.len() {
+        return Ok(null_cache.get(array.data_type(), array.len()));
+    }
+    deep_copy_array(array.as_ref())
 }
 
 /// M23b: spawn one input's GATED row-range decode thread — the bounded
@@ -4712,6 +4741,110 @@ fn stream_input_row_ranges(
     }
     let scan = build_merge_scan_plan(docs.schema(), docs.column_presence(), plan);
     let max_unit_rows = ranged_unit_rows(plan.caps);
+    if let Some(v4) = docs.as_v4() {
+        // v4 pages are independently encoded <=8,192-row units. Scanning wide
+        // v4 files via ~400-row `scan_docs_row_range` windows re-resolves all
+        // column page tables and re-decodes every page 16–20x. Stream each v4
+        // page ONCE (1-page wave, single inline thread, Utf8 directly), parking
+        // on `gate` BEFORE each page fetch/decode so a parked producer holds
+        // zero decoded page buffers.
+        let proj_refs: Vec<&str> = scan.projection.iter().map(String::as_str).collect();
+        let v4_opts = vortex_index::v4::VixV4ScanOptions {
+            decode_threads: 1,
+            io_wave_pages: 1,
+            max_wave_pages: 1,
+            utf8_as_view: false,
+            ..Default::default()
+        };
+        let sent_units = std::cell::Cell::new(0u64);
+        let stop_early = std::cell::Cell::new(false);
+        let mut null_cache = NullArrayCache::default();
+        let scan_res = v4.scan_page_range_gated(
+            0..v4.page_count(),
+            &proj_refs,
+            &v4_opts,
+            &mut || {
+                let unit = sent_units.get();
+                plan.check_cancel_context(
+                    "decode unit",
+                    format_args!("{key} unit {unit}"),
+                )
+                .map_err(vortex_index::VixError::Callback)?;
+                if !gate.await_grant(unit + 1) {
+                    stop_early.set(true);
+                    return Err(vortex_index::VixError::Callback(anyhow::anyhow!(
+                        "merge staging stopped"
+                    )));
+                }
+                Ok(())
+            },
+            &mut |batch| {
+                let unit = sent_units.get();
+                plan.check_cancel_context(
+                    "decode batch",
+                    format_args!("{key} unit {unit}"),
+                )
+                .map_err(vortex_index::VixError::Callback)?;
+                let batch_rows = batch.num_rows();
+                if batch_rows == 0 {
+                    return Ok(());
+                }
+                let part_caps = BatchCaps {
+                    rows: ranged_part_rows_for(batch_rows.min(max_unit_rows)),
+                    ..plan.caps
+                };
+                null_cache.clear_if_large(32);
+                let mut chunks: Vec<MergeChunk> = Vec::new();
+                for part in split_batch_by_bytes(&batch, part_caps, false) {
+                    let mut chunk = normalize_merge_chunk(key, plan, &scan, &part)
+                        .map_err(vortex_index::VixError::Callback)?;
+                    if chunk.rows() == 0 {
+                        continue;
+                    }
+                    chunk.timestamps = as_int64_array(
+                        &deep_copy_array(&chunk.timestamps)
+                            .map_err(vortex_index::VixError::Callback)?,
+                    )
+                    .map_err(vortex_index::VixError::Callback)?;
+                    chunk.source = as_string_array(
+                        &deep_copy_array(&chunk.source)
+                            .map_err(vortex_index::VixError::Callback)?,
+                    )
+                    .map_err(vortex_index::VixError::Callback)?;
+                    let orig_ref: ArrayRef = Arc::new(chunk.original);
+                    chunk.original = as_string_array(
+                        &deep_copy_or_null(&orig_ref, &mut null_cache)
+                            .map_err(vortex_index::VixError::Callback)?,
+                    )
+                    .map_err(vortex_index::VixError::Callback)?;
+                    for column in &mut chunk.cs {
+                        *column = deep_copy_or_null(column, &mut null_cache)
+                            .map_err(vortex_index::VixError::Callback)?;
+                    }
+                    chunks.push(chunk);
+                }
+                // Drop the decoded page batch before potentially blocking on `tx.send`.
+                drop(batch);
+                if let Some(last) = chunks.last_mut() {
+                    last.last_in_unit = true;
+                    sent_units.set(unit + 1);
+                }
+                for chunk in chunks {
+                    if tx.send(Ok(chunk)).is_err() {
+                        stop_early.set(true);
+                        return Err(vortex_index::VixError::Callback(anyhow::anyhow!(
+                            "merge staging stopped"
+                        )));
+                    }
+                }
+                Ok(())
+            },
+        );
+        if stop_early.get() {
+            return Err(anyhow::anyhow!("merge staging stopped"));
+        }
+        return scan_res.map_err(|e| anyhow::anyhow!("stream core file {key}: {e}"));
+    }
     // M25: width-aware unit sizing — the resident cost of a unit is its
     // ARROW bytes (per-column offset/validity slots of the DECODED columns;
     // synthesized nulls are shared and near-free), so size units by bytes:
@@ -4726,6 +4859,7 @@ fn stream_input_row_ranges(
     // the grant bookkeeping either (see DecodeGate's deadlock notes)
     let mut sent_units = 0u64;
     let mut start = 0u64;
+    let mut null_cache = NullArrayCache::default();
     while start < rows {
         plan.check_cancel_context("decode unit", format_args!("{key} rows {start}"))?;
         // park BEFORE decoding — a parked producer holds no decoded data
@@ -4742,6 +4876,7 @@ fn stream_input_row_ranges(
         };
         let end = rows.min(start + unit_rows);
         let mut chunks: Vec<MergeChunk> = Vec::new();
+        null_cache.clear_if_large(32);
         docs.scan_docs_row_range(Some(&scan.projection), start..end, &mut |batch| {
             plan.check_cancel_context("decode batch", format_args!("{key} rows {start}..{end}"))?;
             if batch.num_rows() == 0 {
@@ -4756,9 +4891,11 @@ fn stream_input_row_ranges(
                 // All entries in `chunk.cs` are physically present decoded columns.
                 chunk.timestamps = as_int64_array(&deep_copy_array(&chunk.timestamps)?)?;
                 chunk.source = as_string_array(&deep_copy_array(&chunk.source)?)?;
-                chunk.original = as_string_array(&deep_copy_array(&chunk.original)?)?;
+                let orig_ref: ArrayRef = Arc::new(chunk.original);
+                chunk.original =
+                    as_string_array(&deep_copy_or_null(&orig_ref, &mut null_cache)?)?;
                 for column in &mut chunk.cs {
-                    *column = deep_copy_array(column.as_ref())?;
+                    *column = deep_copy_or_null(column, &mut null_cache)?;
                 }
                 chunks.push(chunk);
             }
@@ -6368,33 +6505,20 @@ fn merge_core_files_v4(
         );
     }
     let interleave_maps = interleave_sorted.then(|| merge_order(&clean_timestamps));
-    let merged_idx_writer: Option<VixWriter> = if can_index_merge {
-        let readers = readers_opt.expect("can_index_merge requires readers");
-        let mut iw = VixWriter::new(&plan.writer_schema, plan.opts.clone(), false);
-        let doc_maps: Vec<DocIdMap> = if let Some(ref maps) = interleave_maps {
-            maps.iter().map(|m| DocIdMap::Table(m.clone())).collect()
-        } else {
-            let offsets = concat_doc_id_offsets(&input_order, &clean_timestamps)?;
-            offsets.into_iter().map(DocIdMap::Offset).collect()
-        };
-        if let Err(err) = iw.merge_input_indexes(readers, &doc_maps, merge_threads()) {
-            if defer_on_rebuild {
-                log::warn!(
-                    "merge_core_files_v4: index merge failed, falling back to rebuild: {err:#}"
-                );
-                return Ok(None);
-            }
-            return Err(err.into());
-        }
-        for (i, (key, data, _)) in inputs.iter().enumerate() {
-            let fields = bloom_scan_fields_for_input(&iw, readers[i]);
-            if !fields.is_empty() {
-                let mut hasher = iw.bloom_only_hasher(&fields);
-                let _ = scan_bloom_coverage(key, Arc::clone(data), &mut hasher)?;
-                iw.absorb_bloom_only_hashes(hasher);
-            }
-        }
-        Some(iw)
+    // Gate heavy non-passthrough decode+reencode merges (e.g., 4-8 GB v4 format
+    // upgrades / dictionary merges) through REBUILD_GATE so a compactor never
+    // stacks multiple multi-GB decode+reencode writers alongside active rebuilds.
+    // Small files still use the fast RSS-gated small lane automatically.
+    let _decode_permit = if !passthrough_qualified {
+        let est_original_bytes: usize = inputs
+            .iter()
+            .map(|(_, data, _)| usize::try_from(data.len()).unwrap_or(usize::MAX))
+            .fold(0usize, usize::saturating_add)
+            .saturating_mul(4);
+        Some(REBUILD_GATE.acquire_for_size_with_cancellation(
+            plan.cancellation.as_ref(),
+            est_original_bytes,
+        )?)
     } else {
         None
     };
@@ -6438,7 +6562,7 @@ fn merge_core_files_v4(
         )?;
         docs_passthrough_inputs = ordered_v4.len();
 
-        let rebuilt = if plan.opts.index_enabled && merged_idx_writer.is_none() {
+        let rebuilt = if plan.opts.index_enabled && !can_index_merge {
             let mut idx_opts = plan.opts.clone();
             idx_opts.docs_passthrough = true;
             let mut iw = VixWriter::new(&plan.writer_schema, idx_opts, false);
@@ -6449,7 +6573,7 @@ fn merge_core_files_v4(
                 let (key, _, _) = &inputs[idx];
                 plan.check_cancel_context("v4 passthrough term index", key)?;
                 let docs = &opened_docs[idx];
-                docs.scan_docs(None, None, None, &mut |batch| {
+                docs.scan_docs_for_merge(None, &mut |batch| {
                     if batch.num_rows() == 0 {
                         return Ok(());
                     }
@@ -6477,7 +6601,7 @@ fn merge_core_files_v4(
             ..Default::default()
         };
         let mut v4_writer = VixV4Writer::new(&plan.writer_schema, v4_opts, false)?;
-        let mut rebuilt = if plan.opts.index_enabled && merged_idx_writer.is_none() {
+        let mut rebuilt = if plan.opts.index_enabled && !can_index_merge {
             let mut idx_opts = plan.opts.clone();
             idx_opts.docs_passthrough = true;
             let mut iw = VixWriter::new(&plan.writer_schema, idx_opts, false);
@@ -6490,19 +6614,28 @@ fn merge_core_files_v4(
         };
         if let Some(ref maps) = interleave_maps {
             let inverse = merge_order_inverse(maps);
+            let mut null_cache = NullArrayCache::default();
             let mut push = |ts: &Int64Array,
                             cs: &[(String, ArrayRef)],
                             source: &StringArray,
                             _original: Option<&StringArray>| {
+                let n = ts.len();
+                null_cache.clear_if_large(32);
+                let cs_map: FastHashMap<&str, &ArrayRef> =
+                    cs.iter().map(|(name, col)| (name.as_str(), col)).collect();
                 let mut arrays: Vec<ArrayRef> =
                     Vec::with_capacity(plan.writer_schema.fields().len());
                 for f in plan.writer_schema.fields() {
                     if f.name() == TIMESTAMP_COL_NAME {
                         arrays.push(Arc::new(ts.clone()) as ArrayRef);
-                    } else if let Some((_, col)) = cs.iter().find(|(n, _)| n == f.name()) {
-                        arrays.push(Arc::clone(col));
+                    } else if let Some(&col) = cs_map.get(f.name().as_str()) {
+                        if n > 0 && f.is_nullable() && col.null_count() == n {
+                            arrays.push(null_cache.get(f.data_type(), n));
+                        } else {
+                            arrays.push(Arc::clone(col));
+                        }
                     } else {
-                        arrays.push(arrow::array::new_null_array(f.data_type(), ts.len()));
+                        arrays.push(null_cache.get(f.data_type(), n));
                     }
                 }
                 let batch = RecordBatch::try_new(Arc::clone(&plan.writer_schema), arrays)?;
@@ -6512,43 +6645,73 @@ fn merge_core_files_v4(
             };
             stream_merge_windows(inputs, plan, &inverse, &mut push)?;
         } else {
-        for &idx in &input_order {
-            let (key, _, _) = &inputs[idx];
-            plan.check_cancel_context("v4 compact scan", key)?;
-            let docs = &opened_docs[idx];
-            docs.scan_docs(None, None, None, &mut |batch| {
-                if batch.num_rows() == 0 {
-                    return Ok(());
-                }
-                let ts_arr = as_int64_array(
-                    batch
-                        .column_by_name(TIMESTAMP_COL_NAME)
-                        .ok_or_else(|| anyhow::anyhow!("v4 merge input missing _timestamp"))?,
-                )?;
-                let batch = match cleanse_degenerate_ts_rows(&batch, &ts_arr)? {
-                    Some((cleansed, _)) => cleansed,
-                    None => batch,
-                };
-                if batch.num_rows() == 0 {
-                    return Ok(());
-                }
-                let src_idx = batch.schema().index_of(SOURCE_COL_NAME)?;
-                let src_arr = as_string_array(batch.column(src_idx))?;
-                let widened = widen_batch_to_schema(&batch, &plan.writer_schema)?;
-                if let Some(iw) = rebuilt.as_mut() {
-                    iw.push_batch_with_source_index_only(&widened, &src_arr, None)?;
-                }
-                v4_writer.push_batch_with_source_array(widened, &src_arr, None)?;
-                docs_batches += 1;
-                Ok(())
-            })?;
-        }
+            for &idx in &input_order {
+                let (key, _, _) = &inputs[idx];
+                plan.check_cancel_context("v4 compact scan", key)?;
+                let docs = &opened_docs[idx];
+                docs.scan_docs_for_merge(None, &mut |batch| {
+                    if batch.num_rows() == 0 {
+                        return Ok(());
+                    }
+                    let ts_arr = as_int64_array(
+                        batch
+                            .column_by_name(TIMESTAMP_COL_NAME)
+                            .ok_or_else(|| anyhow::anyhow!("v4 merge input missing _timestamp"))?,
+                    )?;
+                    let batch = match cleanse_degenerate_ts_rows(&batch, &ts_arr)? {
+                        Some((cleansed, _)) => cleansed,
+                        None => batch,
+                    };
+                    if batch.num_rows() == 0 {
+                        return Ok(());
+                    }
+                    let src_idx = batch.schema().index_of(SOURCE_COL_NAME)?;
+                    let src_arr = as_string_array(batch.column(src_idx))?;
+                    let widened = widen_batch_to_schema(&batch, &plan.writer_schema)?;
+                    if let Some(iw) = rebuilt.as_mut() {
+                        iw.push_batch_with_source_index_only(&widened, &src_arr, None)?;
+                    }
+                    v4_writer.push_batch_with_source_array(widened, &src_arr, None)?;
+                    docs_batches += 1;
+                    Ok(())
+                })?;
+            }
         }
         (v4_writer.finish()?, rebuilt)
     };
 
+    // Release all opened input readers and the completed `VixV4Writer` BEFORE
+    // running `VixWriter::merge_input_indexes`, so docs re-encoding and sidecar
+    // postings merge never overlap in peak heap memory.
+    drop(opened_docs);
+
     let data_len = v4_fin.output.len();
-    let (index, stats) = if let Some(mut iw) = merged_idx_writer {
+    let (index, stats) = if can_index_merge {
+        let readers = readers_opt.expect("can_index_merge requires readers");
+        let mut iw = VixWriter::new(&plan.writer_schema, plan.opts.clone(), false);
+        let doc_maps: Vec<DocIdMap> = if let Some(ref maps) = interleave_maps {
+            maps.iter().map(|m| DocIdMap::Table(m.clone())).collect()
+        } else {
+            let offsets = concat_doc_id_offsets(&input_order, &clean_timestamps)?;
+            offsets.into_iter().map(DocIdMap::Offset).collect()
+        };
+        if let Err(err) = iw.merge_input_indexes(readers, &doc_maps, merge_threads()) {
+            if defer_on_rebuild {
+                log::warn!(
+                    "merge_core_files_v4: index merge failed, falling back to rebuild: {err:#}"
+                );
+                return Ok(None);
+            }
+            return Err(err.into());
+        }
+        for (i, (key, data, _)) in inputs.iter().enumerate() {
+            let fields = bloom_scan_fields_for_input(&iw, readers[i]);
+            if !fields.is_empty() {
+                let mut hasher = iw.bloom_only_hasher(&fields);
+                let _ = scan_bloom_coverage(key, Arc::clone(data), &mut hasher)?;
+                iw.absorb_bloom_only_hashes(hasher);
+            }
+        }
         iw.set_data_footer(v4_fin.footer_payload);
         iw.set_data_object_bytes(data_len);
         let (idx_bytes, mut stats) = iw.finish_merged_index_sidecar(total_rows)?;
@@ -6638,15 +6801,25 @@ fn widen_batch_to_schema(
     target_schema: &SchemaRef,
 ) -> Result<RecordBatch, anyhow::Error> {
     let n = batch.num_rows();
+    let batch_schema = batch.schema();
+    let field_indices: FastHashMap<&str, usize> = batch_schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(idx, f)| (f.name().as_str(), idx))
+        .collect();
+    let mut null_cache = NullArrayCache::default();
     let mut cols: Vec<ArrayRef> = Vec::with_capacity(target_schema.fields().len());
     let cast_opts = arrow::compute::CastOptions {
         safe: true,
         ..Default::default()
     };
     for f in target_schema.fields() {
-        if let Ok(idx) = batch.schema().index_of(f.name()) {
+        if let Some(&idx) = field_indices.get(f.name().as_str()) {
             let col = batch.column(idx);
-            if col.data_type() == f.data_type() {
+            if n > 0 && f.is_nullable() && col.null_count() == n {
+                cols.push(null_cache.get(f.data_type(), n));
+            } else if col.data_type() == f.data_type() {
                 cols.push(Arc::clone(col));
             } else {
                 cols.push(arrow::compute::cast_with_options(
@@ -6656,7 +6829,7 @@ fn widen_batch_to_schema(
                 )?);
             }
         } else {
-            cols.push(arrow::array::new_null_array(f.data_type(), n));
+            cols.push(null_cache.get(f.data_type(), n));
         }
     }
     Ok(RecordBatch::try_new(Arc::clone(target_schema), cols)?)
@@ -19473,5 +19646,206 @@ mod tests {
                 "single-contributor mismatch on {dt:?}"
             );
         }
+    }
+
+    #[test]
+    fn v4_wide_scattered_10way_single_pass_and_upgrade_index_merge() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct ByteCountingSource {
+            data: bytes::Bytes,
+            bytes_read: Arc<AtomicU64>,
+            fetch_calls: Arc<AtomicU64>,
+        }
+        impl vortex_index::VixRangeSource for ByteCountingSource {
+            fn len(&self) -> u64 {
+                self.data.len() as u64
+            }
+            fn fetch(
+                &self,
+                range: std::ops::Range<u64>,
+            ) -> futures::future::BoxFuture<'static, anyhow::Result<bytes::Bytes>> {
+                use futures::FutureExt;
+                self.fetch_calls.fetch_add(1, Ordering::Relaxed);
+                self.bytes_read
+                    .fetch_add(range.end.saturating_sub(range.start), Ordering::Relaxed);
+                futures::future::ready(Ok(self
+                    .data
+                    .slice(range.start as usize..range.end as usize)))
+                .boxed()
+            }
+            fn fetch_many_sparse(
+                &self,
+                ranges: Vec<std::ops::Range<u64>>,
+                _max_gap: u64,
+            ) -> futures::future::BoxFuture<'static, anyhow::Result<Vec<bytes::Bytes>>> {
+                use futures::FutureExt;
+                self.fetch_calls.fetch_add(1, Ordering::Relaxed);
+                let total: u64 = ranges
+                    .iter()
+                    .map(|r| r.end.saturating_sub(r.start))
+                    .sum();
+                self.bytes_read.fetch_add(total, Ordering::Relaxed);
+                let out: Vec<bytes::Bytes> = ranges
+                    .into_iter()
+                    .map(|r| self.data.slice(r.start as usize..r.end as usize))
+                    .collect();
+                futures::future::ready(Ok(out)).boxed()
+            }
+        }
+
+        let _pin = pin_test_format(Some(4), Some(2));
+        let fts = vec!["log".to_string()];
+        let wide_cols = 180usize;
+        let mut schema_fields = vec![
+            Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
+            Field::new("log", DataType::Utf8, true),
+        ];
+        for c in 0..wide_cols {
+            schema_fields.push(Field::new(format!("attr_{c:03}"), DataType::Utf8, true));
+        }
+        let latest_schema = Schema::new(schema_fields.clone());
+
+        // Part A: 10 scattered wide v4 inputs, 2 full v4 pages (10,000 rows) each = 100,000 rows.
+        // Before the v4 page-streaming fix, `scan_docs_row_range` re-decoded each 8,192-row page
+        // up to 16-20x; after the fix, total bytes read per file must stay ~1x file size.
+        assert!(MERGE_SCATTERED_INPUTS_MIN <= 10);
+        let ways = 10usize;
+        let rows_per_way = 10_000usize;
+        let mut pairs: Vec<(String, BuiltPair)> = Vec::with_capacity(ways);
+        for part in 0..ways {
+            let ts: Vec<i64> = (0..rows_per_way)
+                .map(|i| 2_000_000_000 - (i * ways + part) as i64)
+                .collect();
+            let logs: Vec<String> = ts
+                .iter()
+                .map(|t| format!("wide-event tok{} part{}", t % 31, part))
+                .collect();
+            let mut cols: Vec<ArrayRef> = vec![
+                Arc::new(Int64Array::from(ts)),
+                Arc::new(StringArray::from(logs)),
+            ];
+            for c in 0..wide_cols {
+                if c % 20 == part % 10 {
+                    let vals: Vec<Option<String>> = (0..rows_per_way)
+                        .map(|i| (i % 7 == 0).then(|| format!("v{c}_{i}")))
+                        .collect();
+                    cols.push(Arc::new(StringArray::from(vals)));
+                } else {
+                    cols.push(arrow::array::new_null_array(&DataType::Utf8, rows_per_way));
+                }
+            }
+            let pair = build_core_file(schema_fields.clone(), cols, &fts, None);
+            pairs.push((format!("wide-10way-{part}.vix"), pair));
+        }
+
+        let mut counters = Vec::with_capacity(ways);
+        let mut counted_inputs: Vec<MergeInput> = Vec::with_capacity(ways);
+        for (key, pair) in &pairs {
+            let counter = Arc::new(AtomicU64::new(0));
+            let fetches = Arc::new(AtomicU64::new(0));
+            let wrapped = Arc::new(ByteCountingSource {
+                data: pair.0.clone(),
+                bytes_read: Arc::clone(&counter),
+                fetch_calls: Arc::clone(&fetches),
+            }) as Arc<dyn vortex_index::VixRangeSource>;
+            counters.push((pair.0.len() as u64, counter, fetches));
+            counted_inputs.push((key.clone(), wrapped, None));
+        }
+
+        let merged = merge_core_files_rebuild_with_caps(
+            StreamType::Logs,
+            &counted_inputs,
+            &latest_schema,
+            &fts,
+            &[],
+            BatchCaps {
+                force_decode: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(merged.stats.row_count, (ways * rows_per_way) as u64);
+        // Two eager fat-tail opens (`MergeSource` + `stream_input_row_ranges`) each read up to
+        // `min(file_len, 768 KiB)`, plus ONE single-pass scan of the 2 v4 pages (<= file_len).
+        for (idx, (file_len, counter, fetches)) in counters.iter().enumerate() {
+            let read = counter.load(Ordering::Relaxed);
+            let calls = fetches.load(Ordering::Relaxed);
+            let max_single_pass_bytes = *file_len + 2 * (*file_len).min(768 * 1024);
+            assert!(
+                read <= max_single_pass_bytes,
+                "input {idx} read amplification too high: read={read} > single-pass bound {max_single_pass_bytes} (file_len={file_len}, fetches={calls})"
+            );
+            assert!(
+                calls <= 16,
+                "input {idx} fetch count too high (expected single-pass 2-page scan): calls={calls}, read={read}, file_len={file_len}"
+            );
+        }
+        let reader = open_merged(&merged);
+        let out_ts = read_i64(&reader, TIMESTAMP_COL_NAME);
+        assert_eq!(out_ts.len(), ways * rows_per_way);
+        assert!(
+            out_ts.windows(2).all(|w| w[0] > w[1]),
+            "10-way scattered v4 rebuild must preserve strict DESC timestamp order"
+        );
+        let hit_count = reader
+            .count(&VixQuery::TokenAnyField {
+                token: b"tok7".to_vec(),
+            })
+            .unwrap();
+        assert!(hit_count > 0, "rebuilt sidecar must index FTS terms");
+
+        // Part B: v3+index -> v4+index upgrade via `merge_core_files_v4` (`can_index_merge = true`,
+        // `passthrough_qualified = false`) exercises reordered v4_writer -> drop -> merged_idx_writer,
+        // REBUILD_GATE admission, and shared-null `widen_batch_to_schema`.
+        let v3_pair = {
+            let _v3 = pin_test_format(Some(3), Some(1));
+            let narrow_fields = vec![
+                Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
+                Field::new("log", DataType::Utf8, true),
+                Field::new("attr_000", DataType::Utf8, true),
+            ];
+            let n = 2_000usize;
+            let ts: Vec<i64> = (0..n).map(|i| 3_000_000_000 - i as i64).collect();
+            let logs: Vec<String> = (0..n)
+                .map(|i| format!("upgrade-row alpha{} beta{}", i % 19, i % 7))
+                .collect();
+            let a0: Vec<Option<String>> = (0..n)
+                .map(|i| (i % 5 == 0).then(|| format!("k{i}")))
+                .collect();
+            build_core_file(
+                narrow_fields,
+                vec![
+                    Arc::new(Int64Array::from(ts)),
+                    Arc::new(StringArray::from(logs)),
+                    Arc::new(StringArray::from(a0)),
+                ],
+                &fts,
+                None,
+            )
+        };
+        let v3_inputs = vec![("upgrade-src.vix".to_string(), v3_pair)];
+        let upgraded = merge_core_files_with_caps(
+            StreamType::Logs,
+            &as_inputs(&v3_inputs),
+            &latest_schema,
+            &fts,
+            &[],
+            BatchCaps::default(),
+        )
+        .unwrap();
+        assert!(upgraded.used_index_merge, "v3->v4 upgrade should keep merged sidecar index");
+        assert_eq!(upgraded.docs_passthrough_inputs, 0);
+        assert_eq!(upgraded.stats.row_count, 2_000);
+        let up_reader = open_merged(&upgraded);
+        let up_hits = up_reader
+            .count(&VixQuery::TokenAnyField {
+                token: b"alpha11".to_vec(),
+            })
+            .unwrap();
+        assert_eq!(
+            up_hits as usize,
+            (0..2_000).filter(|i| i % 19 == 11).count()
+        );
     }
 }

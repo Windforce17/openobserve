@@ -2917,3 +2917,128 @@ fn v4_review_fixes_dedup_sel_two_phase_agg_and_step5b_byte_cap() {
         max_w as f64 / (1024.0 * 1024.0)
     );
 }
+
+#[test]
+fn v4_scan_page_range_gated_and_shared_all_null_arrays() {
+    let page_rows = 1_024usize;
+    let total_rows = page_rows * 3; // 3 full v4 pages
+    let mut fields = vec![
+        Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
+        Field::new("msg", DataType::Utf8, true),
+    ];
+    for i in 0..32 {
+        fields.push(Field::new(format!("null_s_{i}"), DataType::Utf8, true));
+        fields.push(Field::new(format!("null_i_{i}"), DataType::Int64, true));
+    }
+    let schema = Arc::new(Schema::new(fields));
+    let ts: Vec<i64> = (0..total_rows).map(|i| 10_000_000 - i as i64).collect();
+    let msgs: Vec<String> = (0..total_rows).map(|i| format!("row-{i}")).collect();
+    let mut cols: Vec<Arc<dyn Array>> = vec![
+        Arc::new(Int64Array::from(ts)),
+        Arc::new(StringArray::from(msgs)),
+    ];
+    for _ in 0..32 {
+        cols.push(arrow::array::new_null_array(&DataType::Utf8, total_rows));
+        cols.push(arrow::array::new_null_array(&DataType::Int64, total_rows));
+    }
+    let batch = RecordBatch::try_new(Arc::clone(&schema), cols).unwrap();
+    let sources: Vec<String> = (0..total_rows)
+        .map(|i| format!("{{\"msg\":\"row-{i}\"}}"))
+        .collect();
+
+    let mut writer = VixV4Writer::new(
+        &schema,
+        VixV4WriteOptions {
+            page_rows,
+            stripe_pages: 2,
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap();
+    writer.push_batch(batch, sources, None).unwrap();
+    let bytes = Bytes::from(writer.finish().unwrap().output.to_bytes().unwrap());
+    let reader = VixDocsV4::open(bytes).unwrap();
+    assert_eq!(reader.page_count(), 3);
+
+    let mut proj: Vec<String> = vec![
+        TIMESTAMP_COL_NAME.to_string(),
+        SOURCE_COL_NAME.to_string(),
+        "msg".to_string(),
+    ];
+    for i in 0..32 {
+        proj.push(format!("null_s_{i}"));
+        proj.push(format!("null_i_{i}"));
+    }
+    let proj_refs: Vec<&str> = proj.iter().map(String::as_str).collect();
+    let opts = VixV4ScanOptions {
+        decode_threads: 1,
+        io_wave_pages: 1,
+        max_wave_pages: 1,
+        utf8_as_view: false,
+        ..Default::default()
+    };
+
+    let before_calls = AtomicUsize::new(0);
+    let batches_seen = AtomicUsize::new(0);
+    let mut total_seen = 0usize;
+    reader
+        .scan_page_range_gated(
+            0..reader.page_count(),
+            &proj_refs,
+            &opts,
+            &mut || {
+                let prev_before = before_calls.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(
+                    prev_before,
+                    batches_seen.load(Ordering::Relaxed),
+                    "on_before_wave must run strictly once before each 1-page decode"
+                );
+                Ok(())
+            },
+            &mut |b| {
+                batches_seen.fetch_add(1, Ordering::Relaxed);
+                total_seen += b.num_rows();
+                assert_eq!(b.column(1).data_type(), &DataType::Utf8);
+                assert_eq!(b.column(2).data_type(), &DataType::Utf8);
+                let first_null_s = b.column(3);
+                let first_null_i = b.column(4);
+                for i in 1..32 {
+                    assert!(
+                        Arc::ptr_eq(first_null_s, b.column(3 + i * 2)),
+                        "AllNull Utf8 columns in a page should share one Arc"
+                    );
+                    assert!(
+                        Arc::ptr_eq(first_null_i, b.column(4 + i * 2)),
+                        "AllNull Int64 columns in a page should share one Arc"
+                    );
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(before_calls.load(Ordering::Relaxed), 3);
+    assert_eq!(batches_seen.load(Ordering::Relaxed), 3);
+    assert_eq!(total_seen, total_rows);
+
+    let stopped_batches = AtomicUsize::new(0);
+    let err = reader
+        .scan_page_range_gated(
+            0..reader.page_count(),
+            &proj_refs,
+            &opts,
+            &mut || {
+                if stopped_batches.load(Ordering::Relaxed) >= 1 {
+                    return Err(VixError::Callback(anyhow::anyhow!("stop at page 1")));
+                }
+                Ok(())
+            },
+            &mut |_| {
+                stopped_batches.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert_eq!(stopped_batches.load(Ordering::Relaxed), 1);
+    assert!(err.to_string().contains("stop at page 1"));
+}

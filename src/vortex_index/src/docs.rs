@@ -2023,6 +2023,59 @@ impl VixDocs {
         self.scan_docs_opts(projection, rows, ts_range, &[], None, 0, on_batch)
     }
 
+    /// Bounded-memory streaming full scan for compaction merges: on v4 inputs,
+    /// streams one page per wave inline (`decode_threads = 1`, `io_wave_pages = 1`,
+    /// `max_wave_pages = 1`) and decodes string columns directly as `DataType::Utf8`
+    /// (avoiding both 32-page wide-schema wave buffering and `Utf8View -> Utf8` casts).
+    /// Falls back to [`Self::scan_docs`] on v3 inputs.
+    pub fn scan_docs_for_merge(
+        &self,
+        projection: Option<&[String]>,
+        on_batch: &mut dyn FnMut(RecordBatch) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        if let Some(v4) = &self.v4 {
+            let all_names: Vec<String> = if projection.is_none() {
+                self.schema()
+                    .fields()
+                    .iter()
+                    .map(|f| f.name().clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let proj_refs: Vec<&str> = match projection {
+                Some(cols) => cols.iter().map(String::as_str).collect(),
+                None => all_names.iter().map(String::as_str).collect(),
+            };
+            if let Some(cols) = projection {
+                for name in cols {
+                    if self.field_by_name(name).is_none() {
+                        return Err(VixError::ColumnNotFound(name.clone()).into());
+                    }
+                }
+            }
+            let opts = crate::v4::VixV4ScanOptions {
+                decode_threads: 1,
+                io_wave_pages: 1,
+                max_wave_pages: 1,
+                utf8_as_view: false,
+                ..Default::default()
+            };
+            v4.scan_page_range(
+                0..v4.page_count(),
+                &proj_refs,
+                None,
+                None,
+                &[],
+                &[],
+                &opts,
+                &mut |batch| on_batch(batch).map_err(VixError::Callback),
+            )?;
+            return Ok(());
+        }
+        self.scan_docs(projection, None, None, on_batch)
+    }
+
     /// [`Self::scan_docs`] with the full pushdown surface:
     /// - `bounds`: numeric column ranges pushed into the vortex scan as filter conjuncts — vortex
     ///   prunes chunks by its per-chunk stats BEFORE decode (and, on ranged sources, before FETCH).

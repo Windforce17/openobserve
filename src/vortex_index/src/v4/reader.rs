@@ -2042,6 +2042,33 @@ impl VixDocsV4 {
             column_bounds,
             str_predicates,
             opts,
+            None,
+            on_batch,
+        )
+    }
+
+    /// Stream `page_range` wave-by-wave while invoking `on_before_wave` BEFORE
+    /// fetching or decoding each wave (so callers such as k-way merge cursors
+    /// can park on a decode gate while holding zero decoded page buffers, yet
+    /// resolve column schemas/page tables and decode every v4 page only once).
+    pub fn scan_page_range_gated(
+        &self,
+        page_range: Range<usize>,
+        projection: &[&str],
+        opts: &VixV4ScanOptions,
+        on_before_wave: &mut dyn FnMut() -> Result<()>,
+        on_batch: &mut dyn FnMut(RecordBatch) -> Result<()>,
+    ) -> Result<()> {
+        self.scan_page_range_inner(
+            page_range,
+            projection,
+            None,
+            None,
+            None,
+            &[],
+            &[],
+            opts,
+            Some(on_before_wave),
             on_batch,
         )
     }
@@ -2057,6 +2084,7 @@ impl VixDocsV4 {
         column_bounds: &[ColumnBound],
         str_predicates: &[VixV4StrPredicate],
         opts: &VixV4ScanOptions,
+        mut on_before_wave: Option<&mut dyn FnMut() -> Result<()>>,
         on_batch: &mut dyn FnMut(RecordBatch) -> Result<()>,
     ) -> Result<()> {
         if self.shared.meta.row_count == 0 || projection.is_empty() {
@@ -2505,6 +2533,7 @@ impl VixDocsV4 {
             && opts.limit.is_none()
             && !progressive_str_waves
             && str_filter_cols.is_empty()
+            && on_before_wave.is_none()
             // Under high multi-file DataFusion concurrency (> 8 active file scans), each partition
             // already drives concurrent async S3/block-cache IO directly on its own scan thread;
             // funneling 50 partitions through the shared prefetch FIFO queue adds head-of-line delay.
@@ -2525,6 +2554,9 @@ impl VixDocsV4 {
         let mut emitted_rows = 0usize;
         let mut wave_pos = 0usize;
         while wave_pos < active_pages.len() {
+            if let Some(before) = on_before_wave.as_mut() {
+                before()?;
+            }
             let wave_end = (wave_pos + cur_wave_pages).min(active_pages.len());
             let wave = &active_pages[wave_pos..wave_end];
             wave_pos = wave_end;
@@ -3079,6 +3111,19 @@ impl VixDocsV4 {
                     RowExtract::Take(idx) => idx.len(),
                 };
 
+                // Share one Arrow null array per DataType across all AllNull/absent columns
+                // in this page. Wide logs routinely have >2,500 AllNull columns per page, so
+                // sharing cuts per-page Arrow null allocation by >1,000x.
+                let mut page_nulls: HashMap<DataType, ArrayRef> = HashMap::new();
+                let mut shared_null = |dt: &DataType| -> ArrayRef {
+                    if let Some(arr) = page_nulls.get(dt) {
+                        Arc::clone(arr)
+                    } else {
+                        let arr = new_null_array(dt, out_len);
+                        page_nulls.insert(dt.clone(), Arc::clone(&arr));
+                        arr
+                    }
+                };
                 let mut cols: Vec<ArrayRef> = Vec::with_capacity(projection.len());
                 for (pi, &col_name) in projection.iter().enumerate() {
                     if col_name == SOURCE_COL_NAME {
@@ -3134,65 +3179,69 @@ impl VixDocsV4 {
                         } else {
                             let pm = &pt[p];
                             let codec = PageCodec::from_u8(pm.codec)?;
-                            let raw = page_bytes[wi][pi].as_deref().unwrap_or(&[]);
-                            match &extract {
-                                RowExtract::Full(_) => decode_column_page_with_options(
-                                    raw,
-                                    pm.raw_len,
-                                    codec,
-                                    *dtype,
-                                    row_count,
-                                    opts.utf8_as_view,
-                                    None,
-                                    dec,
-                                    scratch,
-                                )?,
-                                RowExtract::Slice(off, len) => {
-                                    if *len > 0 && len.saturating_mul(4) <= row_count {
-                                        let sel: Vec<u32> =
-                                            (*off as u32..(*off + *len) as u32).collect();
-                                        decode_column_page_with_options(
-                                            raw,
-                                            pm.raw_len,
-                                            codec,
-                                            *dtype,
-                                            row_count,
-                                            opts.utf8_as_view,
-                                            Some(&sel),
-                                            dec,
-                                            scratch,
-                                        )?
-                                    } else {
-                                        let full = decode_column_page_with_options(
-                                            raw,
-                                            pm.raw_len,
-                                            codec,
-                                            *dtype,
-                                            row_count,
-                                            opts.utf8_as_view,
-                                            None,
-                                            dec,
-                                            scratch,
-                                        )?;
-                                        full.slice(*off, *len)
+                            if codec == PageCodec::AllNull {
+                                shared_null(out_schema.field(pi).data_type())
+                            } else {
+                                let raw = page_bytes[wi][pi].as_deref().unwrap_or(&[]);
+                                match &extract {
+                                    RowExtract::Full(_) => decode_column_page_with_options(
+                                        raw,
+                                        pm.raw_len,
+                                        codec,
+                                        *dtype,
+                                        row_count,
+                                        opts.utf8_as_view,
+                                        None,
+                                        dec,
+                                        scratch,
+                                    )?,
+                                    RowExtract::Slice(off, len) => {
+                                        if *len > 0 && len.saturating_mul(4) <= row_count {
+                                            let sel: Vec<u32> =
+                                                (*off as u32..(*off + *len) as u32).collect();
+                                            decode_column_page_with_options(
+                                                raw,
+                                                pm.raw_len,
+                                                codec,
+                                                *dtype,
+                                                row_count,
+                                                opts.utf8_as_view,
+                                                Some(&sel),
+                                                dec,
+                                                scratch,
+                                            )?
+                                        } else {
+                                            let full = decode_column_page_with_options(
+                                                raw,
+                                                pm.raw_len,
+                                                codec,
+                                                *dtype,
+                                                row_count,
+                                                opts.utf8_as_view,
+                                                None,
+                                                dec,
+                                                scratch,
+                                            )?;
+                                            full.slice(*off, *len)
+                                        }
                                     }
+                                    RowExtract::Take(sel) => decode_column_page_with_options(
+                                        raw,
+                                        pm.raw_len,
+                                        codec,
+                                        *dtype,
+                                        row_count,
+                                        opts.utf8_as_view,
+                                        Some(sel),
+                                        dec,
+                                        scratch,
+                                    )?,
                                 }
-                                RowExtract::Take(sel) => decode_column_page_with_options(
-                                    raw,
-                                    pm.raw_len,
-                                    codec,
-                                    *dtype,
-                                    row_count,
-                                    opts.utf8_as_view,
-                                    Some(sel),
-                                    dec,
-                                    scratch,
-                                )?,
                             }
                         };
                         cols.push(col_arr);
                     } else {
-                        cols.push(new_null_array(out_schema.field(pi).data_type(), out_len));
+                        cols.push(shared_null(out_schema.field(pi).data_type()));
                     }
                 }
                 RecordBatch::try_new(Arc::clone(&out_schema), cols)
@@ -3695,6 +3744,7 @@ impl VixDocsV4 {
             column_bounds,
             str_predicates,
             opts,
+            None,
             on_batch,
         )
     }
