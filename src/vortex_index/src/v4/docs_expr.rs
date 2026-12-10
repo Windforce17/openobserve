@@ -218,10 +218,16 @@ fn str_prefix_can_prune(non_null: u64, min: Option<&StatScalar>, max: Option<&St
 fn compile_expr(v4: &VixDocsV4, expr: &VixV4DocsExpr) -> Option<CompiledExpr> {
     let meta = &v4.shared.meta;
     let total_rows = meta.row_count;
+    let absent_const = |col: &str, result: CompiledExpr| -> Option<CompiledExpr> {
+        if super::is_reserved_non_col(col) {
+            return None;
+        }
+        meta.columns_complete.then_some(result)
+    };
     match expr {
         VixV4DocsExpr::StrEq { column, value } => {
             let Some((col_idx, entry)) = meta.find_column(column) else {
-                return meta.columns_complete.then_some(CompiledExpr::ConstFalse);
+                return absent_const(column, CompiledExpr::ConstFalse);
             };
             if entry.dtype != ColDType::Utf8 {
                 return None;
@@ -250,7 +256,7 @@ fn compile_expr(v4: &VixDocsV4, expr: &VixV4DocsExpr) -> Option<CompiledExpr> {
         }
         VixV4DocsExpr::StrNotEq { column, value } => {
             let Some((col_idx, entry)) = meta.find_column(column) else {
-                return meta.columns_complete.then_some(CompiledExpr::ConstFalse);
+                return absent_const(column, CompiledExpr::ConstFalse);
             };
             if entry.dtype != ColDType::Utf8 {
                 return None;
@@ -295,7 +301,7 @@ fn compile_expr(v4: &VixDocsV4, expr: &VixV4DocsExpr) -> Option<CompiledExpr> {
             negated,
         } => {
             let Some((col_idx, entry)) = meta.find_column(column) else {
-                return meta.columns_complete.then_some(CompiledExpr::ConstFalse);
+                return absent_const(column, CompiledExpr::ConstFalse);
             };
             if entry.dtype != ColDType::Utf8 {
                 return None;
@@ -382,7 +388,7 @@ fn compile_expr(v4: &VixDocsV4, expr: &VixV4DocsExpr) -> Option<CompiledExpr> {
         }
         VixV4DocsExpr::StrPrefix { column, prefix } => {
             let Some((col_idx, entry)) = meta.find_column(column) else {
-                return meta.columns_complete.then_some(CompiledExpr::ConstFalse);
+                return absent_const(column, CompiledExpr::ConstFalse);
             };
             if entry.dtype != ColDType::Utf8 {
                 return None;
@@ -412,7 +418,7 @@ fn compile_expr(v4: &VixDocsV4, expr: &VixV4DocsExpr) -> Option<CompiledExpr> {
         }
         VixV4DocsExpr::StrPred(pred) => {
             let Some((col_idx, entry)) = meta.find_column(&pred.column) else {
-                return meta.columns_complete.then_some(CompiledExpr::ConstFalse);
+                return absent_const(&pred.column, CompiledExpr::ConstFalse);
             };
             if entry.dtype != ColDType::Utf8 {
                 return None;
@@ -441,7 +447,7 @@ fn compile_expr(v4: &VixDocsV4, expr: &VixV4DocsExpr) -> Option<CompiledExpr> {
         }
         VixV4DocsExpr::IsNull { column } => {
             let Some((col_idx, entry)) = meta.find_column(column) else {
-                return meta.columns_complete.then_some(CompiledExpr::ConstTrue);
+                return absent_const(column, CompiledExpr::ConstTrue);
             };
             if entry.non_null_count == 0 {
                 return Some(CompiledExpr::ConstTrue);
@@ -457,7 +463,7 @@ fn compile_expr(v4: &VixDocsV4, expr: &VixV4DocsExpr) -> Option<CompiledExpr> {
         }
         VixV4DocsExpr::IsNotNull { column } => {
             let Some((col_idx, entry)) = meta.find_column(column) else {
-                return meta.columns_complete.then_some(CompiledExpr::ConstFalse);
+                return absent_const(column, CompiledExpr::ConstFalse);
             };
             if entry.non_null_count == 0 {
                 return Some(CompiledExpr::ConstFalse);
@@ -478,7 +484,7 @@ fn compile_expr(v4: &VixDocsV4, expr: &VixV4DocsExpr) -> Option<CompiledExpr> {
             negated,
         } => {
             let Some((col_idx, entry)) = meta.find_column(column) else {
-                return meta.columns_complete.then_some(CompiledExpr::ConstFalse);
+                return absent_const(column, CompiledExpr::ConstFalse);
             };
             if !matches!(
                 entry.dtype,
@@ -563,7 +569,7 @@ fn compile_expr(v4: &VixDocsV4, expr: &VixV4DocsExpr) -> Option<CompiledExpr> {
             negated,
         } => {
             let Some((col_idx, entry)) = meta.find_column(column) else {
-                return meta.columns_complete.then_some(CompiledExpr::ConstFalse);
+                return absent_const(column, CompiledExpr::ConstFalse);
             };
             // Only match native Float64 directly; Float32 widening (`f64::from(0.1f32) != 0.1f64`)
             // must fall back to DataFusion so literal coercion remains 100% exact.
@@ -625,7 +631,7 @@ fn compile_expr(v4: &VixDocsV4, expr: &VixV4DocsExpr) -> Option<CompiledExpr> {
             negated,
         } => {
             let Some((col_idx, entry)) = meta.find_column(column) else {
-                return meta.columns_complete.then_some(CompiledExpr::ConstFalse);
+                return absent_const(column, CompiledExpr::ConstFalse);
             };
             if entry.dtype != ColDType::Boolean {
                 return None;

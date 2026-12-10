@@ -799,7 +799,7 @@ fn late_source_sparse_selection_and_expression_budget() {
     let mut oversized: Arc<dyn PhysicalExpr> = Arc::new(
         datafusion::physical_plan::expressions::IsNullExpr::new(Arc::new(Column::new("body", 1))),
     );
-    for _ in 0..128 {
+    for _ in 0..super::late_source::MAX_EXPRESSION_NODES {
         oversized = Arc::new(datafusion::physical_plan::expressions::NotExpr::new(
             oversized,
         ));
@@ -1196,7 +1196,9 @@ async fn late_source_sql_predicates_match_the_plain_scan() {
         ("_timestamp <= 201", "streaming"),
         // A predicate on the record itself never takes the pass.
         ("_source LIKE '%ENOSPC second%'", "none"),
-        ("body LIKE '%ENOSPC%' AND _source LIKE '%needle%'", "none"),
+        // Top-level AND conjuncts that do not touch `_source` are extracted while
+        // `FilterExec` still evaluates `_source LIKE '%needle%'` on surviving rows.
+        ("body LIKE '%ENOSPC%' AND _source LIKE '%needle%'", "selected"),
         ("_source IS NULL", "none"),
     ];
     // Without a completeness proof `ghost` can hide in `_source`.
@@ -1357,10 +1359,12 @@ async fn late_source_str_match_matches_the_plain_scan() {
         ),
         // The record itself, and anything but a plain column, keep the scan.
         ("str_match(_source, 'ENOSPC second')", 1, "none"),
+        // Top-level AND extracts `str_match(body, 'needle')`; `FilterExec` still
+        // enforces `str_match(_source, 'ENOSPC')` on surviving rows.
         (
             "str_match(body, 'needle') AND str_match(_source, 'ENOSPC')",
             10,
-            "none",
+            "selected",
         ),
         ("str_match(coalesce(body, ''), 'needle')", 10, "none"),
         ("str_match(lower(body), 'needle')", 10, "none"),
@@ -1537,5 +1541,241 @@ async fn late_source_str_match_refused_reservation_sql_matches_the_streaming_sca
     );
     println!(
         "late-source str_match sql admissions={admissions} fell_back={fell_back} failed={failed}"
+    );
+}
+
+fn fixture_v4(complete: bool) -> (bytes::Bytes, SchemaRef) {
+    use vortex_index::{VixV4WriteOptions, VixV4Writer};
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
+        Field::new("app", DataType::Utf8, true),
+        Field::new("body", DataType::Utf8, true),
+        Field::new("message", DataType::Utf8, true),
+    ]));
+    let mut writer = VixV4Writer::new(
+        &schema,
+        VixV4WriteOptions {
+            page_rows: 1_000,
+            stripe_pages: 4,
+            source_block_rows: 64,
+            columns_complete: complete,
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap();
+    let mut state = 0x1234_5678_9abc_def0u64;
+    for base in (0..10_000usize).step_by(1_000) {
+        let mut timestamps = Vec::with_capacity(1_000);
+        let mut apps = Vec::with_capacity(1_000);
+        let mut bodies = Vec::with_capacity(1_000);
+        let mut messages = Vec::with_capacity(1_000);
+        let mut sources = Vec::with_capacity(1_000);
+        for row in base..base + 1_000 {
+            let timestamp = (10_000 - row) as i64;
+            let app = if row < 1_500 { "broad_app" } else { "other" };
+            let body = match row {
+                2_123 => Some("alpha_hit_token"),
+                7_456 => Some("omega_hit_token"),
+                _ => Some("ordinary_log_line"),
+            };
+            let message = (row == 2_123 || row == 5_000).then_some("msg_special_key");
+            let padding: String = (0..1_024)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (b'a' + (state % 26) as u8) as char
+                })
+                .collect();
+            timestamps.push(timestamp);
+            apps.push(app);
+            bodies.push(body);
+            messages.push(message);
+            sources.push(
+                serde_json::json!({
+                    "_timestamp": timestamp,
+                    "app": app,
+                    "body": body,
+                    "message": message,
+                    "padding": padding,
+                    "ghost": if complete { None } else { Some("hidden_v4") }
+                })
+                .to_string(),
+            );
+        }
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(timestamps)),
+                Arc::new(StringArray::from(apps)),
+                Arc::new(StringArray::from(bodies)),
+                Arc::new(StringArray::from(messages)),
+            ],
+        )
+        .unwrap();
+        writer
+            .push_batch_with_source_array(batch, &StringArray::from(sources), None)
+            .unwrap();
+    }
+    let mut fields = schema.fields().to_vec();
+    fields.push(Arc::new(Field::new(SOURCE_COL_NAME, DataType::Utf8, true)));
+    fields.push(Arc::new(Field::new("ghost", DataType::Utf8, true)));
+    (
+        bytes::Bytes::from(writer.finish().unwrap().output.to_bytes().unwrap()),
+        Arc::new(Schema::new(fields)),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v4_wave_late_source_large_or_chain_broad_match_and_memory_refusal_e2e() {
+    let (data, schema) = fixture_v4(true);
+    let schema = fulltext_schema(&schema);
+
+    // 1. Large (> 128 AST nodes) str_match_ignore_case OR chain across `body` and `message`:
+    //    wave-level VixV4PageFilter must fire and dramatically cut `_source` bytes read.
+    let mut arms = Vec::new();
+    for i in 0..25 {
+        arms.push(format!("str_match_ignore_case(body, 'miss_token_{i}')"));
+        arms.push(format!("str_match_ignore_case(message, 'miss_msg_{i}')"));
+    }
+    arms.push("str_match_ignore_case(body, 'ALPHA_HIT')".to_string());
+    arms.push("str_match_ignore_case(body, 'OMEGA_HIT')".to_string());
+    let big_or_sql = format!(
+        "SELECT _timestamp, _source FROM t WHERE {}",
+        arms.join(" OR ")
+    );
+    let (ctx_off, store_off) = context(data.clone(), schema.clone()).await;
+    let (old_batches, old_metrics) = try_run(&ctx_off, &big_or_sql, false, false).await.unwrap();
+    let bytes_off = store_off.bytes.load(Ordering::Relaxed);
+    assert!(old_metrics.is_empty());
+
+    let (ctx_on, store_on) = context(data.clone(), schema.clone()).await;
+    let (new_batches, metrics) = try_run(&ctx_on, &big_or_sql, false, true).await.unwrap();
+    let bytes_on = store_on.bytes.load(Ordering::Relaxed);
+    assert_eq!(rows(&old_batches), rows(&new_batches));
+    assert_eq!(rows(&new_batches).len(), 2);
+    assert_eq!(metrics.get("vix_late_source_selected_files"), Some(&1));
+    assert_eq!(metrics.get("vix_late_source_selected_rows"), Some(&2));
+    assert!(
+        bytes_on * 3 < bytes_off,
+        "v4 wave-level page filter must skip non-matching `_source` pages: on={bytes_on} off={bytes_off}"
+    );
+
+    // 2. Broad (> 2%) hit rate (15% of rows in pages 0..2): v4 wave-level filter has NO
+    //    2% broad cutoff and still prunes pages 2..10 without reading their `_source`.
+    let broad_sql = "SELECT _timestamp, _source FROM t WHERE str_match(app, 'broad_app') OR str_match(body, 'omega_hit')";
+    let (ctx_broad_off, store_broad_off) = context(data.clone(), schema.clone()).await;
+    let (broad_old, _) = try_run(&ctx_broad_off, broad_sql, false, false)
+        .await
+        .unwrap();
+    let broad_bytes_off = store_broad_off.bytes.load(Ordering::Relaxed);
+
+    let (ctx_broad_on, store_broad_on) = context(data.clone(), schema.clone()).await;
+    let (broad_new, broad_metrics) = try_run(&ctx_broad_on, broad_sql, false, true)
+        .await
+        .unwrap();
+    let broad_bytes_on = store_broad_on.bytes.load(Ordering::Relaxed);
+    assert_eq!(rows(&broad_old), rows(&broad_new));
+    assert_eq!(rows(&broad_new).len(), 1_501);
+    assert_eq!(
+        broad_metrics.get("vix_late_source_selected_files"),
+        Some(&1)
+    );
+    assert_eq!(
+        broad_metrics.get("vix_late_source_selected_rows"),
+        Some(&1_501)
+    );
+    assert!(
+        broad_bytes_on * 2 < broad_bytes_off,
+        "v4 wave filter must still prune `_source` at 15% selectivity: on={broad_bytes_on} off={broad_bytes_off}"
+    );
+
+    // 3. Mixed AND where extracted non-`_source` conjunct matches more rows than the final
+    //    `_source` predicate: `FilterExec` remains authoritative and produces exact rows.
+    //    Also guards against v4 misclassifying `_source LIKE ...` as an absent `cols_v4` column!
+    let src_like_sql = "SELECT _timestamp, _source FROM t WHERE _source LIKE '%alpha_hit_token%'";
+    let (ctx_src, _) = context(data.clone(), schema.clone()).await;
+    let (src_old, _) = try_run(&ctx_src, src_like_sql, false, false).await.unwrap();
+    let (src_new, _) = try_run(&ctx_src, src_like_sql, false, true).await.unwrap();
+    assert_eq!(rows(&src_old), rows(&src_new));
+    assert_eq!(rows(&src_new).len(), 1);
+
+    let src_and_sql =
+        "SELECT _timestamp, _source FROM t WHERE str_match(app, 'broad_app') AND _source LIKE '%\"_timestamp\":9999%'";
+    let (src_and_old, _) = try_run(&ctx_src, src_and_sql, false, false).await.unwrap();
+    let (src_and_new, src_and_metrics) = try_run(&ctx_src, src_and_sql, false, true).await.unwrap();
+    assert_eq!(rows(&src_and_old), rows(&src_and_new));
+    assert_eq!(rows(&src_and_new).len(), 1);
+    assert_eq!(
+        src_and_metrics.get("vix_late_source_selected_files"),
+        Some(&1)
+    );
+    assert_eq!(
+        src_and_metrics.get("vix_late_source_selected_rows"),
+        Some(&1_500)
+    );
+
+    let mixed_sql = "SELECT _timestamp, _source FROM t WHERE str_match(app, 'broad_app') AND _source LIKE '%\"r\":%'";
+    let (ctx_mix, _) = context(data.clone(), schema.clone()).await;
+    let (mix_old, _) = try_run(&ctx_mix, mixed_sql, false, false).await.unwrap();
+    let (mix_new, mix_metrics) = try_run(&ctx_mix, mixed_sql, false, true).await.unwrap();
+    assert_eq!(rows(&mix_old), rows(&mix_new));
+    assert!(rows(&mix_new).is_empty());
+    assert_eq!(mix_metrics.get("vix_late_source_selected_files"), Some(&1));
+    assert_eq!(
+        mix_metrics.get("vix_late_source_selected_rows"),
+        Some(&1_500)
+    );
+
+    // 4. Memory pool refusal during v4 `eval_page_batch` must fail open cleanly on the page
+    //    (record `vix_late_source_memory_refused_files` and preserve exact rows) and release pool.
+    let probe = ProbePool::new(0);
+    let (ctx_p, _) = context_pool(data.clone(), schema.clone(), false, Some(probe.clone())).await;
+    let (p_batches, p_metrics) = try_run(&ctx_p, &big_or_sql, false, true).await.unwrap();
+    assert_eq!(rows(&p_batches), rows(&old_batches));
+    assert_eq!(p_metrics.get("vix_late_source_selected_files"), Some(&1));
+    let admissions = probe.admissions.load(Ordering::Relaxed);
+    let mut fell_back = 0usize;
+    for refuse in 1..=admissions {
+        let probe = ProbePool::new(refuse);
+        let pool: Arc<dyn MemoryPool> = probe.clone();
+        let (ctx_r, _) =
+            context_pool(data.clone(), schema.clone(), false, Some(pool.clone())).await;
+        match try_run(&ctx_r, &big_or_sql, false, true).await {
+            Ok((batches, metrics)) => {
+                assert_eq!(rows(&batches), rows(&old_batches), "v4 admission {refuse}");
+                if metrics.get("vix_late_source_memory_refused_files") == Some(&1) {
+                    assert_eq!(metrics.get("vix_late_source_selected_files"), None);
+                    fell_back += 1;
+                }
+            }
+            Err(error) => {
+                assert!(
+                    matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)),
+                    "v4 admission {refuse}: {error}"
+                );
+            }
+        }
+        wait_released(&pool).await;
+    }
+    assert!(
+        fell_back >= 1,
+        "v4 eval_page_batch refusal should trigger fail-open at least once (admissions={admissions})"
+    );
+
+    // 5. Incomplete v4 file (`columns_complete = false`) referencing absent column `ghost`
+    //    must fall back to streaming (`SourceDependent`) and still return the hidden rows.
+    let (inc_data, inc_schema) = fixture_v4(false);
+    let inc_schema = fulltext_schema(&inc_schema);
+    let ghost_sql = "SELECT _timestamp, _source FROM t WHERE ghost LIKE '%hidden_v4%'";
+    let (ctx_inc, _) = context(inc_data, inc_schema).await;
+    let (inc_old, _) = try_run(&ctx_inc, ghost_sql, false, false).await.unwrap();
+    let (inc_new, inc_metrics) = try_run(&ctx_inc, ghost_sql, false, true).await.unwrap();
+    assert_eq!(rows(&inc_old), rows(&inc_new));
+    assert_eq!(rows(&inc_new).len(), 10_000);
+    assert_eq!(
+        inc_metrics.get("vix_late_source_streaming_files"),
+        Some(&1)
     );
 }

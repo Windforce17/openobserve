@@ -438,14 +438,14 @@ impl V4DocsHandleCache {
 
 static V4_DOCS_CACHE: std::sync::LazyLock<V4DocsHandleCache> = std::sync::LazyLock::new(|| {
     // `vix_reader_cache_max_size` is already normalized to bytes in `config::init()`.
-    // Share up to 2 GiB (bounded by the configured reader cache budget) so 7-day wide
-    // streams (~1,500+ files/querier after column-name interning + lazy schema) stay 100%
-    // resident instead of thrashing at the old 256 MiB ceiling.
+    // Cap the untracked v4 metadata cache at `min(reader_budget / 4, 512 MiB)` so it
+    // stays a bounded fraction of the querier's pod memory alongside the 4 GiB reader cache
+    // and DataFusion execution pool while still keeping hot wide-stream footers resident.
     let reader_budget_bytes = config::get_config().limit.vix_reader_cache_max_size;
     let cap_bytes = if reader_budget_bytes == 0 {
         0
     } else {
-        reader_budget_bytes.min(2048 * 1024 * 1024)
+        (reader_budget_bytes / 4).min(512 * 1024 * 1024)
     };
     V4DocsHandleCache::new(cap_bytes)
 });
@@ -1669,7 +1669,9 @@ impl VixCoreOpener {
             let equality_prepass = selective_source_range_prepass
                 && predicate == vortex_index::NativePredicateStrategy::BoundedPrepass
                 && has_string_equality(&column_bounds);
-            let late_source_predicate = late_source_predicate.filter(|_| selection.is_none());
+            // Note: do NOT drop `late_source_predicate` when `selection.is_some()` here;
+            // v4 native scans refine even a superset `selection` wave-by-wave before reading
+            // `_source`, while the legacy whole-file prepass below still requires `selection.is_none()`.
             // Match the disk downloader's perf5 boundary. Range reads still
             // probe existing whole-file memory/disk copies before the block tier.
             // Listing locations include request/account prefixes, not just the key.
@@ -1861,30 +1863,12 @@ impl VixCoreOpener {
                         if let Some(slice) = v4_slice.as_ref() {
                             effective_str_preds.extend(slice.str_predicates.iter().cloned());
                         }
-                        let v4_handles_str_late =
-                            docs.as_v4().is_some() && !effective_str_preds.is_empty();
-                        let late_selection = if v4_handles_str_late
-                            || (predicate == vortex_index::NativePredicateStrategy::BoundedPrepass
-                            && has_string_equality(&column_bounds)
-                            && (!emit_ts_desc || docs.row_order().is_ts_desc()))
-                        {
-                            None
-                        } else {
-                            // The pass reserves what it holds as it goes; a
-                            // refusal keeps the streaming scan below.
-                            late_source_predicate.as_ref()
-                                .map(|predicate| predicate.select(&docs, Some(operation.as_ref())))
-                                .transpose()?
-                                .and_then(|decision| decision.record(&operation))
-                        };
-                        let selection = selection.as_deref()
-                            .or(late_selection.as_ref().map(|late| &late.rows));
-                        if selection.is_some_and(RowIdBitmap::is_empty) {
-                            return Ok(());
-                        }
                         if let Some(v4) = docs.as_v4().cloned()
                             && (!emit_ts_desc || v4.row_order().is_ts_desc())
                         {
+                            if selection.as_deref().is_some_and(RowIdBitmap::is_empty) {
+                                return Ok(());
+                            }
                             let page_range = v4_slice
                                 .as_ref()
                                 .and_then(|s| s.page_range.clone())
@@ -1911,6 +1895,7 @@ impl VixCoreOpener {
                                 .map(String::as_str)
                                 .collect();
                             let sel_vec: Option<Vec<u64>> = selection
+                                .as_deref()
                                 .map(|bits| bits.to_roaring_treemap().iter().collect());
                             let scan_opts = vortex_index::VixV4ScanOptions {
                                 decode_threads: config::get_config()
@@ -1921,6 +1906,18 @@ impl VixCoreOpener {
                             };
                             let op_mem = Some(&operation)
                                 .filter(|op| op.reservation.lock().is_some());
+                            // Wave-level predicate-first filtering on v4: evaluate
+                            // `late_source_predicate` on narrow filter columns per wave BEFORE
+                            // decoding non-filter columns and `_source` (no whole-file prepass,
+                            // no 2% broad-match cutoff, and respects `v4_slice.page_range` +
+                            // downstream `LIMIT` early-stop).
+                            let v4_pred_plan = match late_source_predicate.as_ref() {
+                                Some(pred) => pred.prepare_v4_filter(&docs, utf8_as_view)?,
+                                None => None,
+                            };
+                            let v4_late_active = v4_pred_plan.is_some();
+                            let mut v4_late_rows: usize = 0;
+                            let mut v4_late_memory_refused = false;
                             let mut send = |batch: RecordBatch| {
                                 let started = Instant::now();
                                 let result = tx
@@ -1967,39 +1964,120 @@ impl VixCoreOpener {
                                     emit_bounded_batch(merged, batch_size, send)
                                         .map_err(vortex_index::VixError::Callback)
                                 };
-                            v4.scan_page_range(
-                                page_range,
-                                &phys_refs,
-                                sel_vec.as_deref(),
-                                timestamp_filter,
-                                &column_bounds,
-                                &effective_str_preds,
-                                &scan_opts,
-                                &mut |batch| {
-                                    let projected = match op_mem {
-                                        Some(op) => op
-                                            .own_projected_batch(&plan, batch)
-                                            .map_err(vortex_index::VixError::Callback)?,
-                                        None => plan
-                                            .project(&batch)
-                                            .map_err(vortex_index::VixError::Callback)?,
+                            {
+                                let late_rows_ref = &mut v4_late_rows;
+                                let late_refused_ref = &mut v4_late_memory_refused;
+                                let op_ref = operation.as_ref();
+                                let v4_pf_cols = v4_pred_plan
+                                    .as_ref()
+                                    .map(|p| p.physical_projection.clone());
+                                let mut v4_pf_eval = |batch: &RecordBatch| {
+                                    if *late_refused_ref {
+                                        return Ok(vortex_index::VixV4PageFilterDecision::Disable);
+                                    }
+                                    let (Some(late_pred), Some(pred_plan)) = (
+                                        late_source_predicate.as_ref(),
+                                        v4_pred_plan.as_ref(),
+                                    ) else {
+                                        return Ok(vortex_index::VixV4PageFilterDecision::Disable);
                                     };
-                                    if coalesce_small && projected.num_rows() < small_threshold {
-                                        small_rows += projected.num_rows();
-                                        small_buf.push(projected);
-                                        if small_rows >= batch_size {
+                                    match late_pred.eval_page_batch(
+                                        pred_plan,
+                                        batch,
+                                        Some(op_ref),
+                                    ) {
+                                        Ok(Some(kept)) => {
+                                            *late_rows_ref =
+                                                late_rows_ref.saturating_add(kept.len());
+                                            Ok(vortex_index::VixV4PageFilterDecision::Keep(kept))
+                                        }
+                                        Ok(None) => {
+                                            *late_refused_ref = true;
+                                            Ok(vortex_index::VixV4PageFilterDecision::Disable)
+                                        }
+                                        Err(err) => Err(vortex_index::VixError::Callback(err)),
+                                    }
+                                };
+                                let mut v4_page_filter = v4_pf_cols.map(|columns| {
+                                    vortex_index::VixV4PageFilter {
+                                        columns,
+                                        eval: &mut v4_pf_eval,
+                                    }
+                                });
+                                v4.scan_page_range_with_filter(
+                                    page_range,
+                                    &phys_refs,
+                                    sel_vec.as_deref(),
+                                    timestamp_filter,
+                                    &column_bounds,
+                                    &effective_str_preds,
+                                    v4_page_filter.as_mut(),
+                                    &scan_opts,
+                                    &mut |batch| {
+                                        let projected = match op_mem {
+                                            Some(op) => op
+                                                .own_projected_batch(&plan, batch)
+                                                .map_err(vortex_index::VixError::Callback)?,
+                                            None => plan
+                                                .project(&batch)
+                                                .map_err(vortex_index::VixError::Callback)?,
+                                        };
+                                        if coalesce_small && projected.num_rows() < small_threshold {
+                                            small_rows += projected.num_rows();
+                                            small_buf.push(projected);
+                                            if small_rows >= batch_size {
+                                                flush_small(&mut small_buf, &mut small_rows, &mut send)?;
+                                            }
+                                            return Ok(());
+                                        }
+                                        if !small_buf.is_empty() {
                                             flush_small(&mut small_buf, &mut small_rows, &mut send)?;
                                         }
-                                        return Ok(());
-                                    }
-                                    if !small_buf.is_empty() {
-                                        flush_small(&mut small_buf, &mut small_rows, &mut send)?;
-                                    }
-                                    emit_bounded_batch(projected, batch_size, &mut send)
-                                        .map_err(vortex_index::VixError::Callback)
-                                },
-                            )?;
+                                        emit_bounded_batch(projected, batch_size, &mut send)
+                                            .map_err(vortex_index::VixError::Callback)
+                                    },
+                                )?;
+                            }
+                            if late_source_predicate.is_some() {
+                                let count = |name: &'static str, value: usize| {
+                                    MetricBuilder::new(&operation.metrics)
+                                        .counter(name, operation.partition)
+                                        .add(value);
+                                };
+                                if v4_late_memory_refused {
+                                    count("vix_late_source_memory_refused_files", 1);
+                                } else if v4_late_active {
+                                    count("vix_late_source_selected_files", 1);
+                                    count("vix_late_source_selected_rows", v4_late_rows);
+                                } else {
+                                    count("vix_late_source_streaming_files", 1);
+                                }
+                            }
                             flush_small(&mut small_buf, &mut small_rows, &mut send)?;
+                            return Ok(());
+                        }
+                        let v4_handles_str_late =
+                            docs.as_v4().is_some() && !effective_str_preds.is_empty();
+                        let late_selection = if selection.is_some()
+                            || v4_handles_str_late
+                            || (predicate == vortex_index::NativePredicateStrategy::BoundedPrepass
+                                && has_string_equality(&column_bounds)
+                                && (!emit_ts_desc || docs.row_order().is_ts_desc()))
+                        {
+                            None
+                        } else {
+                            // The pass reserves what it holds as it goes; a
+                            // refusal keeps the streaming scan below.
+                            late_source_predicate
+                                .as_ref()
+                                .map(|predicate| predicate.select(&docs, Some(operation.as_ref())))
+                                .transpose()?
+                                .and_then(|decision| decision.record(&operation))
+                        };
+                        let selection = selection
+                            .as_deref()
+                            .or(late_selection.as_ref().map(|late| &late.rows));
+                        if selection.is_some_and(RowIdBitmap::is_empty) {
                             return Ok(());
                         }
                         let pure_native_projection = !projected_schema.fields().is_empty()
@@ -6655,7 +6733,12 @@ fn inject_vix_scan_pruning_with_all(
         }
 
         fn push_str_predicate(&mut self, column: &str, needle: String, case_insensitive: bool) {
-            if needle.is_empty() {
+            if needle.is_empty()
+                || matches!(
+                    column,
+                    SOURCE_COL_NAME | config::ORIGINAL_DATA_COL_NAME | config::ID_COL_NAME
+                )
+            {
                 return;
             }
             let cand = vortex_index::VixV4StrPredicate::substring(column, needle, case_insensitive);
@@ -6671,6 +6754,12 @@ fn inject_vix_scan_pruning_with_all(
             regex: Arc<regex::Regex>,
             negated: bool,
         ) {
+            if matches!(
+                column,
+                SOURCE_COL_NAME | config::ORIGINAL_DATA_COL_NAME | config::ID_COL_NAME
+            ) {
+                return;
+            }
             let cand = vortex_index::VixV4StrPredicate::regex(column, pattern, regex, negated);
             if !self.str_predicates.iter().any(|p| p.is_same_predicate(&cand)) {
                 self.str_predicates.push(cand);

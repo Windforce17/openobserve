@@ -40,7 +40,8 @@ pub use meta::{
     StripeMeta, ZonePage,
 };
 pub use reader::{
-    VixDocsV4, VixDocsV4Shared, VixV4ScanOptions, VixV4StrMatch, VixV4StrPredicate,
+    VixDocsV4, VixDocsV4Shared, VixV4PageFilter, VixV4PageFilterDecision, VixV4ScanOptions,
+    VixV4StrMatch, VixV4StrPredicate,
 };
 pub use writer::{
     VixV4WriteOptions, VixV4Writer, merge_v4_passthrough, merge_v4_passthrough_with_meta_version,
@@ -95,3 +96,16 @@ pub const DICT_PAGE_MAX_DISTINCT: usize = 4_096;
 /// Density threshold below which a column page uses `Sparse` encoding (5%).
 pub const SPARSE_DENSITY_NUM: usize = 1;
 pub const SPARSE_DENSITY_DEN: usize = 20;
+
+/// Reserved columns that live outside `cols_v4` (or must never be treated as
+/// proven-absent when `columns_complete == true`).
+#[inline]
+pub(super) fn is_reserved_non_col(name: &str) -> bool {
+    matches!(
+        name,
+        crate::TIMESTAMP_COL_NAME
+            | crate::SOURCE_COL_NAME
+            | crate::ORIGINAL_DATA_COL_NAME
+            | crate::ID_COL_NAME
+    )
+}

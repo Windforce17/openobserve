@@ -37,7 +37,8 @@ use crate::datafusion::udf::str_match_udf::{STR_MATCH_IGNORE_CASE_UDF, STR_MATCH
 
 const MAX_MATCHES: usize = 65_536;
 const WINDOW_ROWS: u64 = 8192;
-const MAX_EXPRESSION_NODES: usize = 128;
+pub(super) const MAX_EXPRESSION_NODES: usize = 2048;
+const MAX_PREDICATE_COLUMNS: usize = 32;
 
 #[derive(Clone, Debug)]
 pub(super) struct LateSourcePredicate {
@@ -264,38 +265,190 @@ impl LateSourcePredicate {
         &self.expr
     }
 
+    /// Build a late-source predicate from `expr`, extracting any supported
+    /// top-level `AND` conjuncts that do not touch `_source`/`_original`.
+    ///
+    /// Conjuncts are ordered by `(unique_columns, node_count)` ascending so
+    /// cheap single-column filters run before wide disjunctions (such as
+    /// expanded `match_all` `OR` chains) and fit under `MAX_EXPRESSION_NODES`
+    /// even when an expression mixes supported and unsupported conjuncts.
     pub(super) fn try_new(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Result<Option<Self>> {
-        let mut remaining = MAX_EXPRESSION_NODES;
-        let mut folds_case = false;
-        if !supported(expr, schema, &mut remaining, &mut folds_case) {
-            return Ok(None);
+        let mut conjuncts = Vec::new();
+        flatten_and(expr, &mut conjuncts);
+
+        struct Candidate<'a> {
+            expr: &'a Arc<dyn PhysicalExpr>,
+            col_indices: Vec<usize>,
+            nodes: usize,
+            folds_case: bool,
         }
-        let columns = collect_columns(expr);
-        if columns.is_empty() || columns.len() > 32 {
-            return Ok(None);
-        }
-        let mut indices = Vec::with_capacity(columns.len());
-        for column in columns {
-            if matches!(
-                column.name(),
-                SOURCE_COL_NAME | config::ORIGINAL_DATA_COL_NAME
-            ) {
-                return Ok(None);
+
+        let mut candidates: Vec<Candidate<'_>> = Vec::with_capacity(conjuncts.len());
+        for conjunct in conjuncts {
+            let mut remaining = MAX_EXPRESSION_NODES;
+            let mut folds_case = false;
+            if !supported(conjunct, schema, &mut remaining, &mut folds_case) {
+                continue;
             }
-            indices.push(schema.index_of(column.name())?);
+            let columns = collect_columns(conjunct);
+            if columns.is_empty() {
+                continue;
+            }
+            let mut touches_source = false;
+            let mut col_indices = Vec::with_capacity(columns.len());
+            for column in columns {
+                if matches!(
+                    column.name(),
+                    SOURCE_COL_NAME | config::ORIGINAL_DATA_COL_NAME
+                ) {
+                    touches_source = true;
+                    break;
+                }
+                col_indices.push(schema.index_of(column.name())?);
+            }
+            if touches_source {
+                continue;
+            }
+            col_indices.sort_unstable();
+            col_indices.dedup();
+            if col_indices.len() > MAX_PREDICATE_COLUMNS {
+                continue;
+            }
+            candidates.push(Candidate {
+                expr: conjunct,
+                col_indices,
+                nodes: MAX_EXPRESSION_NODES - remaining,
+                folds_case,
+            });
         }
-        indices.sort_unstable();
-        indices.dedup();
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        // Prefer narrow, small conjuncts first: DataFusion evaluates `A AND B`
+        // left-to-right on filtered batches, and greedy packing preserves cheap
+        // filters even when another conjunct is huge.
+        candidates.sort_by_key(|c| (c.col_indices.len(), c.nodes));
+
+        let mut indices: Vec<usize> = Vec::new();
+        let mut selected: Vec<Candidate<'_>> = Vec::new();
+        let mut total_nodes = 0usize;
+        let mut folds_case = false;
+        for cand in candidates {
+            let and_overhead = usize::from(!selected.is_empty());
+            let next_nodes = total_nodes
+                .saturating_add(cand.nodes)
+                .saturating_add(and_overhead);
+            if next_nodes > MAX_EXPRESSION_NODES {
+                continue;
+            }
+            let mut merged_cols = indices.clone();
+            merged_cols.extend_from_slice(&cand.col_indices);
+            merged_cols.sort_unstable();
+            merged_cols.dedup();
+            if merged_cols.len() > MAX_PREDICATE_COLUMNS {
+                continue;
+            }
+            indices = merged_cols;
+            total_nodes = next_nodes;
+            folds_case |= cand.folds_case;
+            selected.push(cand);
+        }
+        if selected.is_empty() {
+            return Ok(None);
+        }
+
+        let mut combined = Arc::clone(selected[0].expr);
+        for cand in selected.iter().skip(1) {
+            combined = Arc::new(phys::BinaryExpr::new(
+                combined,
+                Operator::And,
+                Arc::clone(cand.expr),
+            ));
+        }
+
         let schema = Arc::new(schema.project(&indices)?);
-        let filtered_copies = filtered_copies(expr, false);
-        let expr = reassign_expr_columns(Arc::clone(expr), &schema)?;
+        let filtered_copies = filtered_copies(&combined, false);
+        let expr = reassign_expr_columns(combined, &schema)?;
         Ok(Some(Self {
             expr,
             schema,
-            nodes: MAX_EXPRESSION_NODES - remaining,
+            nodes: total_nodes,
             filtered_copies,
             folds_case,
         }))
+    }
+
+    /// Prepare a page-level projection plan for v4 wave-native filtering
+    /// (`VixV4PageFilter`). Returns `Ok(None)` when this file requires
+    /// streaming fallback (`TypeChange` outside the string family or a missing
+    /// column on an incomplete file that may hide in `_source`).
+    pub(super) fn prepare_v4_filter(
+        &self,
+        docs: &VixDocs,
+        utf8_as_view: bool,
+    ) -> anyhow::Result<Option<LogicalProjectionPlan>> {
+        if self.schema.fields().iter().any(|field| {
+            docs.field_by_name(field.name()).is_some_and(|stored| {
+                stored.data_type() != field.data_type()
+                    && !(is_string(stored.data_type()) && is_string(field.data_type()))
+            })
+        }) {
+            return Ok(None);
+        }
+        let plan = LogicalProjectionPlan::new_for_v4(docs, &self.schema, utf8_as_view)?;
+        if plan.physical_projection.iter().any(|name| {
+            matches!(
+                name.as_str(),
+                SOURCE_COL_NAME | config::ORIGINAL_DATA_COL_NAME
+            )
+        }) {
+            return Ok(None);
+        }
+        Ok(Some(plan))
+    }
+
+    /// Evaluate this predicate on one v4 narrow page batch.
+    ///
+    /// Returns `Ok(Some(kept_row_indices))` when evaluated, or `Ok(None)` if
+    /// the DataFusion memory pool refused the temporary evaluation reservation
+    /// (in which case the caller fails open and keeps all rows of the page for
+    /// the authoritative `FilterExec`).
+    pub(super) fn eval_page_batch(
+        &self,
+        plan: &LogicalProjectionPlan,
+        batch: &RecordBatch,
+        operation: Option<&CoreScanOperation>,
+    ) -> anyhow::Result<Option<Vec<u32>>> {
+        vortex_index::check_read_cancelled()?;
+        let decoded = batch
+            .get_array_memory_size()
+            .max(batch_slice_memory_size(batch)?);
+        let bound = self.batch_bound(plan, batch, decoded);
+        let _charge = match operation.filter(|op| op.reservation.lock().is_some()) {
+            Some(op) => match op.reserve(bound) {
+                Ok(charge) => Some(charge),
+                Err(DataFusionError::ResourcesExhausted(_)) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            },
+            None => None,
+        };
+        let projected = plan.project(batch)?;
+        let mask = self
+            .expr
+            .evaluate(&projected)
+            .context("evaluate late-source predicate")?
+            .into_array(projected.num_rows())?;
+        let mask = mask
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .ok_or_else(|| anyhow::anyhow!("late-source predicate is not Boolean"))?;
+        let mut kept = Vec::new();
+        for index in 0..mask.len() {
+            if mask.is_valid(index) && mask.value(index) {
+                kept.push(index as u32);
+            }
+        }
+        Ok(Some(kept))
     }
 
     /// Pool bytes the pass needs for one decoded batch of `decoded` bytes
@@ -484,10 +637,21 @@ fn is_string(data_type: &DataType) -> bool {
     )
 }
 
+fn flatten_and<'a>(expr: &'a Arc<dyn PhysicalExpr>, out: &mut Vec<&'a Arc<dyn PhysicalExpr>>) {
+    if let Some(binary) = expr.downcast_ref::<phys::BinaryExpr>()
+        && *binary.op() == Operator::And
+    {
+        flatten_and(binary.left(), out);
+        flatten_and(binary.right(), out);
+        return;
+    }
+    out.push(expr);
+}
+
 /// Filtered copies of the projected rows the evaluator can hold at once.
 /// An AND chain is evaluated flat over one filtered batch and, while it is
 /// narrowed again, the batch it replaces; an OR evaluates its right side on
-/// one filtered batch.
+/// one filtered batch after the left side releases its own filtered batch.
 fn filtered_copies(expr: &Arc<dyn PhysicalExpr>, in_and: bool) -> usize {
     let children = |in_and: bool| {
         expr.children()
@@ -498,10 +662,15 @@ fn filtered_copies(expr: &Arc<dyn PhysicalExpr>, in_and: bool) -> usize {
     };
     match expr
         .downcast_ref::<phys::BinaryExpr>()
-        .map(|binary| binary.op())
     {
-        Some(Operator::And) => children(true) + if in_and { 0 } else { 2 },
-        Some(Operator::Or) => children(false) + 1,
+        Some(binary) if *binary.op() == Operator::And => {
+            children(true) + if in_and { 0 } else { 2 }
+        }
+        Some(binary) if *binary.op() == Operator::Or => {
+            let left = filtered_copies(binary.left(), false);
+            let right = filtered_copies(binary.right(), false);
+            left.max(right.saturating_add(1))
+        }
         _ => children(false),
     }
 }
@@ -756,5 +925,139 @@ mod expression_visit_tests {
             selection_bytes(65_536, 1 << 20),
             2 * (65_536 * 16 + 16 * 256 + 2048)
         );
+    }
+
+    #[test]
+    fn filtered_copies_left_deep_or_chain_stays_bounded() -> Result<()> {
+        use datafusion::physical_plan::expressions::{BinaryExpr, IsNotNullExpr, LikeExpr};
+        let schema = Schema::new(vec![Field::new("body", DataType::Utf8View, true)]);
+        let body = || col("body", &schema).unwrap();
+        let like_arm = |i: usize| -> Arc<dyn PhysicalExpr> {
+            Arc::new(BinaryExpr::new(
+                Arc::new(IsNotNullExpr::new(body())),
+                Operator::And,
+                Arc::new(LikeExpr::new(false, true, body(), lit(format!("%t{i}%")))),
+            ))
+        };
+        // Simulate an 84-term left-deep OR chain like expanded `match_all` across 7 columns.
+        let mut left_deep_leaves =
+            Arc::new(LikeExpr::new(false, true, body(), lit("%t0%"))) as Arc<dyn PhysicalExpr>;
+        let mut left_deep_ands = like_arm(0);
+        for i in 1..84 {
+            left_deep_leaves = Arc::new(BinaryExpr::new(
+                left_deep_leaves,
+                Operator::Or,
+                Arc::new(LikeExpr::new(false, true, body(), lit(format!("%t{i}%")))),
+            ));
+            left_deep_ands = Arc::new(BinaryExpr::new(
+                left_deep_ands,
+                Operator::Or,
+                like_arm(i),
+            ));
+        }
+        assert_eq!(filtered_copies(&left_deep_leaves, false), 1);
+        assert_eq!(filtered_copies(&left_deep_ands, false), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn try_new_splits_and_conjuncts_orders_cheapest_first_and_handles_large_match_all() -> Result<()>
+    {
+        use datafusion::{
+            config::ConfigOptions,
+            logical_expr::ScalarUDF,
+            physical_plan::expressions::{BinaryExpr, IsNotNullExpr, NotExpr},
+        };
+        let mut fields = vec![
+            Field::new("app", DataType::Utf8View, true),
+            Field::new(SOURCE_COL_NAME, DataType::Utf8View, true),
+        ];
+        for i in 0..7 {
+            fields.push(Field::new(format!("c{i}"), DataType::Utf8View, true));
+        }
+        let schema = Schema::new(fields);
+        let call = |udf: &ScalarUDF, args: Vec<Arc<dyn PhysicalExpr>>| -> Arc<dyn PhysicalExpr> {
+            Arc::new(ScalarFunctionExpr::new(
+                udf.name(),
+                Arc::new(udf.clone()),
+                args,
+                Arc::new(Field::new(udf.name(), DataType::Boolean, true)),
+                Arc::new(ConfigOptions::default()),
+            ))
+        };
+
+        // 12 terms x 7 columns = 84 `str_match_ignore_case` arms (~335 nodes, > old 128 cap)
+        let mut big_or: Option<Arc<dyn PhysicalExpr>> = None;
+        for t in 0..12 {
+            for c in 0..7 {
+                let arm = call(
+                    &STR_MATCH_IGNORE_CASE_UDF,
+                    vec![col(&format!("c{c}"), &schema)?, lit(format!("term{t}"))],
+                );
+                big_or = Some(match big_or {
+                    None => arm,
+                    Some(prev) => Arc::new(BinaryExpr::new(prev, Operator::Or, arm)),
+                });
+            }
+        }
+        let big_or = big_or.unwrap();
+        let pred_big = LateSourcePredicate::try_new(&big_or, &schema)?
+            .expect("84-arm match_all OR chain must fit under 2048-node cap");
+        assert!(pred_big.nodes > 128 && pred_big.nodes <= MAX_EXPRESSION_NODES);
+        assert!(pred_big.folds_case);
+        assert_eq!(pred_big.filtered_copies, 1);
+
+        // Mixed top-level AND: big_or AND unsupported(contains) AND _source IS NOT NULL AND app = 'pay'
+        let unsupported = call(
+            &datafusion::functions::string::contains(),
+            vec![col("app", &schema)?, lit("x")],
+        );
+        let touches_source: Arc<dyn PhysicalExpr> =
+            Arc::new(IsNotNullExpr::new(col(SOURCE_COL_NAME, &schema)?));
+        let cheap_eq: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            col("app", &schema)?,
+            Operator::Eq,
+            lit("pay"),
+        ));
+        let mixed: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(big_or, Operator::And, unsupported)),
+            Operator::And,
+            Arc::new(BinaryExpr::new(touches_source, Operator::And, cheap_eq)),
+        ));
+        let pred_mixed = LateSourcePredicate::try_new(&mixed, &schema)?
+            .expect("supported conjuncts must be extracted from mixed AND");
+        // `_source` must be absent from the extracted schema.
+        assert!(pred_mixed.schema.field_with_name(SOURCE_COL_NAME).is_err());
+        assert!(pred_mixed.schema.field_with_name("app").is_ok());
+        // Cheapest single-column conjunct (`app = 'pay'`) must be placed on the LEFT of the AND.
+        let top_and = pred_mixed
+            .expr
+            .downcast_ref::<BinaryExpr>()
+            .expect("two surviving conjuncts combined with AND");
+        assert_eq!(*top_and.op(), Operator::And);
+        let left_cols = collect_columns(top_and.left());
+        assert_eq!(left_cols.len(), 1);
+        assert_eq!(left_cols.iter().next().unwrap().name(), "app");
+
+        // Oversized conjunct (> 2048 nodes) AND cheap conjunct -> keeps cheap conjunct!
+        let mut oversized: Arc<dyn PhysicalExpr> =
+            Arc::new(IsNotNullExpr::new(col("c0", &schema)?));
+        for _ in 0..MAX_EXPRESSION_NODES {
+            oversized = Arc::new(NotExpr::new(oversized));
+        }
+        let with_oversized: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            oversized,
+            Operator::And,
+            Arc::new(BinaryExpr::new(
+                col("app", &schema)?,
+                Operator::Eq,
+                lit("pay"),
+            )),
+        ));
+        let pred_kept = LateSourcePredicate::try_new(&with_oversized, &schema)?
+            .expect("cheap conjunct must survive alongside an oversized sibling");
+        assert_eq!(pred_kept.schema.fields().len(), 1);
+        assert_eq!(pred_kept.schema.field(0).name(), "app");
+        Ok(())
     }
 }

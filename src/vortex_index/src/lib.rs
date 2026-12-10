@@ -162,8 +162,8 @@ pub use stats::{
 pub use v4::{
     META_VERSION_V1, META_VERSION_V2, NoopF64Sink, V4AggColState, V4AggExprSpec, V4AggOutcome,
     V4AggQuery, V4AggTable, V4F64Sink, V4GroupKeyKind, V4GroupKeySpec, V4KeyVal, V4ScalarKind,
-    VIX_DATA_FORMAT_V4, VixDocsV4, VixDocsV4Shared, VixV4ScanOptions, VixV4StrMatch,
-    VixV4StrPredicate, VixV4WriteOptions, VixV4Writer,
+    VIX_DATA_FORMAT_V4, VixDocsV4, VixDocsV4Shared, VixV4PageFilter, VixV4PageFilterDecision,
+    VixV4ScanOptions, VixV4StrMatch, VixV4StrPredicate, VixV4WriteOptions, VixV4Writer,
     merge_v4_passthrough, merge_v4_passthrough_with_meta_version,
 };
 pub use vxi_v2::{

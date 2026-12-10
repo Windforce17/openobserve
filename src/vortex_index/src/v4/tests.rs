@@ -3042,3 +3042,388 @@ fn v4_scan_page_range_gated_and_shared_all_null_arrays() {
     assert_eq!(stopped_batches.load(Ordering::Relaxed), 1);
     assert!(err.to_string().contains("stop at page 1"));
 }
+
+#[test]
+fn v4_page_filter_prunes_source_reads_and_streams_broad_source_waves() {
+    // 20 pages x 1,000 rows = 20,000 rows with ~1.5 KiB `_source` payloads so
+    // both sparse pruning, broad `> 8,192`-row `SelectedStreaming`, and full-page
+    // `WaveSourceBytes::Full` streaming are exercised across multi-page waves.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
+        Field::new("tag", DataType::Utf8, true),
+        Field::new("bucket", DataType::Int64, true),
+    ]));
+    let total_rows = 20_000usize;
+    let mut writer = VixV4Writer::new(
+        &schema,
+        VixV4WriteOptions {
+            page_rows: 1_000,
+            stripe_pages: 5,
+            source_block_rows: 64,
+            columns_complete: true,
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap();
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut expected_sources: Vec<String> = Vec::with_capacity(total_rows);
+    for base in (0..total_rows).step_by(1_000) {
+        let mut ts = Vec::with_capacity(1_000);
+        let mut tags = Vec::with_capacity(1_000);
+        let mut buckets = Vec::with_capacity(1_000);
+        let mut sources = Vec::with_capacity(1_000);
+        for r in base..base + 1_000 {
+            ts.push((total_rows - r) as i64);
+            let tag = if matches!(r, 1_050 | 1_051 | 15_200 | 15_201 | 15_202) {
+                "rare_needle"
+            } else if r % 2 == 0 {
+                "broad_even"
+            } else {
+                "ordinary"
+            };
+            tags.push(tag);
+            buckets.push((r % 10) as i64);
+            let pad: String = (0..1_200)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (b'a' + (state % 26) as u8) as char
+                })
+                .collect();
+            let src = format!(r#"{{"r":{r},"tag":"{tag}","pad":"{pad}"}}"#);
+            expected_sources.push(src.clone());
+            sources.push(src);
+        }
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(ts)),
+                Arc::new(StringArray::from(tags)),
+                Arc::new(Int64Array::from(buckets)),
+            ],
+        )
+        .unwrap();
+        writer
+            .push_batch_with_source_array(batch, &StringArray::from(sources), None)
+            .unwrap();
+    }
+    let data = Bytes::from(writer.finish().unwrap().output.to_bytes().unwrap());
+
+    let collect_sources = |batch: &RecordBatch, utf8_as_view: bool, out: &mut Vec<(i64, String)>| {
+        let ts_col = batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        if utf8_as_view {
+            let src_col = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .unwrap();
+            for i in 0..batch.num_rows() {
+                out.push((ts_col.value(i), src_col.value(i).to_string()));
+            }
+        } else {
+            let src_col = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for i in 0..batch.num_rows() {
+                out.push((ts_col.value(i), src_col.value(i).to_string()));
+            }
+        }
+    };
+
+    // Baseline: full unfiltered `_source` scan (exercises `WaveSourceBytes::Full` streaming)
+    // under both 1-thread and 4-thread decode, and both `Utf8` and `Utf8View`.
+    let mut baseline_bytes = 0usize;
+    for (decode_threads, utf8_as_view) in [(1, false), (4, false), (4, true)] {
+        let src = CountingRangeSource::new(data.clone());
+        let reader = VixDocsV4::open_ranged(src.clone()).unwrap();
+        let open_bytes = src.bytes();
+        let opts = VixV4ScanOptions {
+            decode_threads,
+            utf8_as_view,
+            ..Default::default()
+        };
+        let mut got = Vec::with_capacity(total_rows);
+        reader
+            .scan_page_range_with_filter(
+                0..reader.page_count(),
+                &[TIMESTAMP_COL_NAME, SOURCE_COL_NAME],
+                None,
+                None,
+                &[],
+                &[],
+                None,
+                &opts,
+                &mut |batch| {
+                    collect_sources(&batch, utf8_as_view, &mut got);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(got.len(), total_rows);
+        for (r, (ts, s)) in got.iter().enumerate() {
+            assert_eq!(*ts, (total_rows - r) as i64);
+            assert_eq!(s, &expected_sources[r]);
+        }
+        if baseline_bytes == 0 {
+            baseline_bytes = src.bytes().saturating_sub(open_bytes);
+        }
+    }
+
+    // Case A: Sparse `VixV4PageFilter` matching only 5 rows across 2 of 20 pages must
+    // skip `_source` IO on the other 18 pages!
+    {
+        let src = CountingRangeSource::new(data.clone());
+        let reader = VixDocsV4::open_ranged(src.clone()).unwrap();
+        let open_bytes = src.bytes();
+        let mut eval = |batch: &RecordBatch| -> crate::Result<VixV4PageFilterDecision> {
+            let tag_col = batch.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+            Ok(VixV4PageFilterDecision::Keep(
+                (0..batch.num_rows())
+                .filter(|&i| tag_col.value(i) == "rare_needle")
+                .map(|i| i as u32)
+                .collect(),
+            ))
+        };
+        let mut pf = VixV4PageFilter {
+            columns: vec!["tag".to_string()],
+            eval: &mut eval,
+        };
+        let opts = VixV4ScanOptions {
+            decode_threads: 4,
+            utf8_as_view: false,
+            ..Default::default()
+        };
+        let mut got = Vec::new();
+        reader
+            .scan_page_range_with_filter(
+                0..reader.page_count(),
+                &[TIMESTAMP_COL_NAME, SOURCE_COL_NAME],
+                None,
+                None,
+                &[],
+                &[],
+                Some(&mut pf),
+                &opts,
+                &mut |batch| {
+                    collect_sources(&batch, false, &mut got);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        let expected_rows = [1_050usize, 1_051, 15_200, 15_201, 15_202];
+        assert_eq!(got.len(), expected_rows.len());
+        for (idx, &r) in expected_rows.iter().enumerate() {
+            assert_eq!(got[idx].0, (total_rows - r) as i64);
+            assert_eq!(got[idx].1, expected_sources[r]);
+        }
+        let scan_bytes = src.bytes().saturating_sub(open_bytes);
+        assert!(
+            scan_bytes * 4 < baseline_bytes,
+            "sparse VixV4PageFilter should skip >75% of `_source` IO: scan_bytes={scan_bytes} baseline={baseline_bytes}"
+        );
+    }
+
+    // Case B: Broad `VixV4PageFilter` matching 10,000 rows (> 8,192 `SelectedStreaming`
+    // threshold!) across all 20 pages under both 1-thread and 4-thread decode + both Utf8/Utf8View.
+    for (decode_threads, utf8_as_view) in [(1, false), (4, false), (4, true)] {
+        let src = CountingRangeSource::new(data.clone());
+        let reader = VixDocsV4::open_ranged(src.clone()).unwrap();
+        let mut eval = |batch: &RecordBatch| -> crate::Result<VixV4PageFilterDecision> {
+            if utf8_as_view {
+                let tag_col = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<StringViewArray>()
+                    .unwrap();
+                Ok(VixV4PageFilterDecision::Keep(
+                    (0..batch.num_rows())
+                    .filter(|&i| tag_col.value(i) == "broad_even")
+                    .map(|i| i as u32)
+                    .collect(),
+                ))
+            } else {
+                let tag_col = batch.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+                Ok(VixV4PageFilterDecision::Keep(
+                    (0..batch.num_rows())
+                    .filter(|&i| tag_col.value(i) == "broad_even")
+                    .map(|i| i as u32)
+                    .collect(),
+                ))
+            }
+        };
+        let mut pf = VixV4PageFilter {
+            columns: vec!["tag".to_string()],
+            eval: &mut eval,
+        };
+        let opts = VixV4ScanOptions {
+            decode_threads,
+            utf8_as_view,
+            ..Default::default()
+        };
+        let mut got = Vec::new();
+        reader
+            .scan_page_range_with_filter(
+                0..reader.page_count(),
+                &[TIMESTAMP_COL_NAME, SOURCE_COL_NAME],
+                None,
+                None,
+                &[],
+                &[],
+                Some(&mut pf),
+                &opts,
+                &mut |batch| {
+                    collect_sources(&batch, utf8_as_view, &mut got);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        let expected_even: Vec<usize> = (0..total_rows)
+            .filter(|&r| r % 2 == 0 && !matches!(r, 1_050 | 15_200 | 15_202))
+            .collect();
+        assert_eq!(got.len(), expected_even.len());
+        for (idx, &r) in expected_even.iter().enumerate() {
+            assert_eq!(got[idx].0, (total_rows - r) as i64);
+            assert_eq!(got[idx].1, expected_sources[r]);
+        }
+    }
+
+    // Case C: `VixV4PageFilter` refining a prior `row_selection` + `limit` early-stop.
+    {
+        let src = CountingRangeSource::new(data.clone());
+        let reader = VixDocsV4::open_ranged(src.clone()).unwrap();
+        let prior_sel: Vec<u64> = (0..total_rows as u64).step_by(5).collect();
+        let mut eval = |batch: &RecordBatch| -> crate::Result<VixV4PageFilterDecision> {
+            let b_col = batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            Ok(VixV4PageFilterDecision::Keep(
+                (0..batch.num_rows())
+                .filter(|&i| b_col.value(i) == 0)
+                .map(|i| i as u32)
+                .collect(),
+            ))
+        };
+        let mut pf = VixV4PageFilter {
+            columns: vec!["bucket".to_string()],
+            eval: &mut eval,
+        };
+        let opts = VixV4ScanOptions {
+            decode_threads: 2,
+            utf8_as_view: false,
+            limit: Some(15),
+            ..Default::default()
+        };
+        let mut got = Vec::new();
+        reader
+            .scan_page_range_with_filter(
+                0..reader.page_count(),
+                &[TIMESTAMP_COL_NAME, SOURCE_COL_NAME],
+                Some(&prior_sel),
+                None,
+                &[],
+                &[],
+                Some(&mut pf),
+                &opts,
+                &mut |batch| {
+                    collect_sources(&batch, false, &mut got);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(got.len(), 15);
+        for (idx, (ts, s)) in got.iter().enumerate() {
+            let r = idx * 10;
+            assert_eq!(*ts, (total_rows - r) as i64);
+            assert_eq!(s, &expected_sources[r]);
+        }
+    }
+
+    // Case D: Zero-hit `VixV4PageFilter` skips 100% of `_source` micro-blocks.
+    {
+        let src = CountingRangeSource::new(data.clone());
+        let reader = VixDocsV4::open_ranged(src.clone()).unwrap();
+        let open_bytes = src.bytes();
+        let mut eval = |_batch: &RecordBatch| -> crate::Result<VixV4PageFilterDecision> {
+            Ok(VixV4PageFilterDecision::Keep(Vec::new()))
+        };
+        let mut pf = VixV4PageFilter {
+            columns: vec!["tag".to_string()],
+            eval: &mut eval,
+        };
+        let mut got_batches = 0usize;
+        reader
+            .scan_page_range_with_filter(
+                0..reader.page_count(),
+                &[TIMESTAMP_COL_NAME, SOURCE_COL_NAME],
+                None,
+                None,
+                &[],
+                &[],
+                Some(&mut pf),
+                &VixV4ScanOptions::default(),
+                &mut |_| {
+                    got_batches += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(got_batches, 0);
+        let scan_bytes = src.bytes().saturating_sub(open_bytes);
+        assert!(
+            scan_bytes * 20 < baseline_bytes,
+            "zero-hit VixV4PageFilter must not read `_source`: scan_bytes={scan_bytes} baseline={baseline_bytes}"
+        );
+    }
+
+    // Case E: `VixV4PageFilterDecision::Disable` mid-scan fails open for the triggering page and
+    // all subsequent pages/waves, and never invokes `eval` again on subsequent waves.
+    {
+        let src = CountingRangeSource::new(data.clone());
+        let reader = VixDocsV4::open_ranged(src.clone()).unwrap();
+        let calls = AtomicUsize::new(0);
+        let mut eval = |batch: &RecordBatch| -> crate::Result<VixV4PageFilterDecision> {
+            let n = calls.fetch_add(1, Ordering::Relaxed);
+            if n == 1 {
+                return Ok(VixV4PageFilterDecision::Disable);
+            }
+            Ok(VixV4PageFilterDecision::Keep(
+                (0..batch.num_rows() as u32).collect(),
+            ))
+        };
+        let mut pf = VixV4PageFilter {
+            columns: vec!["tag".to_string()],
+            eval: &mut eval,
+        };
+        let opts = VixV4ScanOptions {
+            decode_threads: 2,
+            max_wave_pages: 4,
+            utf8_as_view: false,
+            ..Default::default()
+        };
+        let mut got = Vec::with_capacity(total_rows);
+        reader
+            .scan_page_range_with_filter(
+                0..reader.page_count(),
+                &[TIMESTAMP_COL_NAME, SOURCE_COL_NAME],
+                None,
+                None,
+                &[],
+                &[],
+                Some(&mut pf),
+                &opts,
+                &mut |batch| {
+                    collect_sources(&batch, false, &mut got);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(got.len(), total_rows);
+        for (r, (ts, s)) in got.iter().enumerate() {
+            assert_eq!(*ts, (total_rows - r) as i64);
+            assert_eq!(s, &expected_sources[r]);
+        }
+    }
+}

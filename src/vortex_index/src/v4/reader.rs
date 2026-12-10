@@ -31,8 +31,8 @@ use std::{
 use arrow::{
     array::{
         Array, ArrayRef, Float32Array, Float64Array, Int32Array, Int64Array, RecordBatch,
-        StringArray, StringViewArray, UInt32Array, UInt64Array, make_view, new_empty_array,
-        new_null_array,
+        RecordBatchOptions, StringArray, StringBuilder, StringViewArray, StringViewBuilder,
+        UInt32Array, UInt64Array, make_view, new_empty_array, new_null_array,
     },
     buffer::{Buffer, OffsetBuffer, ScalarBuffer},
     datatypes::{DataType, Field, Schema, SchemaRef},
@@ -365,6 +365,50 @@ impl Default for VixV4ScanOptions {
             utf8_as_view: true,
         }
     }
+}
+
+/// Caller-supplied page-level row filter evaluated inside each scan wave BEFORE
+/// fetching non-filter projected columns and `_source` micro-blocks.
+///
+/// The reader fetches and decodes only `columns` (reusing any array that is also
+/// projected into the output batch), builds a narrow `RecordBatch` containing the
+/// page's currently surviving rows in the exact order of `columns`, and keeps only
+/// the row positions (`0..batch.num_rows()`) returned by `eval`.
+/// Outcome of evaluating a [`VixV4PageFilter`] on one page batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VixV4PageFilterDecision {
+    /// Keep only these `0..batch.num_rows()` positions on this page.
+    Keep(Vec<u32>),
+    /// Disable the page filter for this page and all remaining pages/waves in the scan
+    /// (fail open: keep all currently surviving rows for an authoritative downstream filter).
+    Disable,
+}
+
+pub struct VixV4PageFilter<'a> {
+    pub columns: Vec<String>,
+    pub eval: &'a mut dyn FnMut(&RecordBatch) -> Result<VixV4PageFilterDecision>,
+}
+
+/// Compressed `_source` micro-blocks fetched in ONE coalesced IO batch for a wave,
+/// decoded lazily per page (or in small bounded parallel chunks) so uncompressed
+/// `_source` arrays (~14.5 MiB/page) never pile up across all pages of a wave.
+enum WaveSourceBytes {
+    /// Full-page `_source` micro-blocks fetched for `!has_sel`.
+    Full {
+        fetched: Vec<Bytes>,
+        range_blocks: Vec<SourceBlockMeta>,
+        /// `(expected_rows, range_span_in_fetched, in_first_block_row_offset)` per wave page.
+        page_blk_spans: Vec<(usize, Range<usize>, usize)>,
+    },
+    /// Deduplicated sparse micro-blocks fetched in ONE coalesced batch for `has_sel`
+    /// when a wave has `> 8,192` selected rows across multiple pages.
+    SelectedStreaming {
+        blocks: Vec<(SourceBlockMeta, Bytes)>,
+        /// Per wave page `wi`: `(block_slot, in_block_row_offset)` in page row order.
+        page_reqs: Vec<Vec<(usize, usize)>>,
+    },
+    /// Pre-decoded arrays for small `has_sel` waves (`<= 8,192` total rows).
+    Eager(Vec<ArrayRef>),
 }
 
 #[derive(Clone)]
@@ -1042,7 +1086,11 @@ impl VixDocsV4 {
         for b in bounds {
             match self.shared.meta.find_column(&b.column) {
                 Some((idx, _)) => needed_cols.push(idx),
-                None if self.shared.meta.columns_complete => return Ok(Some(Vec::new())),
+                None if self.shared.meta.columns_complete
+                    && !super::is_reserved_non_col(&b.column) =>
+                {
+                    return Ok(Some(Vec::new()));
+                }
                 None => {}
             }
         }
@@ -1264,7 +1312,7 @@ impl VixDocsV4 {
             }
         }
         for bound in bounds {
-            if bound.column == SOURCE_COL_NAME || bound.column == ORIGINAL_DATA_COL_NAME {
+            if super::is_reserved_non_col(&bound.column) {
                 continue;
             }
             match self.shared.meta.find_column(&bound.column) {
@@ -2041,6 +2089,38 @@ impl VixDocsV4 {
             timestamp_filter,
             column_bounds,
             str_predicates,
+            None,
+            opts,
+            None,
+            on_batch,
+        )
+    }
+
+    /// Same as [`Self::scan_page_range`], with an optional caller-supplied
+    /// [`VixV4PageFilter`] evaluated on each wave's surviving pages BEFORE fetching
+    /// `_source` micro-blocks and non-filter projected columns.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_page_range_with_filter(
+        &self,
+        page_range: Range<usize>,
+        projection: &[&str],
+        row_selection: Option<&[u64]>,
+        timestamp_filter: Option<(i64, i64)>,
+        column_bounds: &[ColumnBound],
+        str_predicates: &[VixV4StrPredicate],
+        page_filter: Option<&mut VixV4PageFilter<'_>>,
+        opts: &VixV4ScanOptions,
+        on_batch: &mut dyn FnMut(RecordBatch) -> Result<()>,
+    ) -> Result<()> {
+        self.scan_page_range_inner(
+            page_range,
+            projection,
+            row_selection,
+            None,
+            timestamp_filter,
+            column_bounds,
+            str_predicates,
+            page_filter,
             opts,
             None,
             on_batch,
@@ -2067,6 +2147,7 @@ impl VixDocsV4 {
             None,
             &[],
             &[],
+            None,
             opts,
             Some(on_before_wave),
             on_batch,
@@ -2083,6 +2164,7 @@ impl VixDocsV4 {
         timestamp_filter: Option<(i64, i64)>,
         column_bounds: &[ColumnBound],
         str_predicates: &[VixV4StrPredicate],
+        mut page_filter: Option<&mut VixV4PageFilter<'_>>,
         opts: &VixV4ScanOptions,
         mut on_before_wave: Option<&mut dyn FnMut() -> Result<()>>,
         on_batch: &mut dyn FnMut(RecordBatch) -> Result<()>,
@@ -2148,14 +2230,22 @@ impl VixDocsV4 {
                         preload_cols.push(idx);
                     }
                 }
-                None if self.shared.meta.columns_complete => return Ok(()),
+                None if self.shared.meta.columns_complete
+                    && !super::is_reserved_non_col(&sp.column) =>
+                {
+                    return Ok(());
+                }
                 None => {}
             }
         }
         for b in column_bounds {
             match self.shared.meta.find_column(&b.column) {
                 Some((idx, _)) => preload_cols.push(idx),
-                None if self.shared.meta.columns_complete => return Ok(()),
+                None if self.shared.meta.columns_complete
+                    && !super::is_reserved_non_col(&b.column) =>
+                {
+                    return Ok(());
+                }
                 None => {}
             }
         }
@@ -2163,6 +2253,13 @@ impl VixDocsV4 {
             && let Some((ts_idx, _)) = self.shared.meta.find_column(TIMESTAMP_COL_NAME)
         {
             preload_cols.push(ts_idx);
+        }
+        if let Some(pf) = page_filter.as_deref() {
+            for col_name in &pf.columns {
+                if let Some((idx, _)) = self.shared.meta.find_column(col_name) {
+                    preload_cols.push(idx);
+                }
+            }
         }
         self.preload_page_tables(&preload_cols)?;
 
@@ -2175,6 +2272,31 @@ impl VixDocsV4 {
             {
                 str_filter_cols.push((idx, sp, self.get_page_table(idx)?));
             }
+        }
+
+        // Resolve optional `page_filter` column page tables and Arrow schema once.
+        type PageFilterCol = Option<(usize, ColDType, Arc<Vec<PageMeta>>)>;
+        let mut page_filter_cols: Vec<PageFilterCol> = Vec::new();
+        let mut page_filter_schema: Option<SchemaRef> = None;
+        if let Some(pf) = page_filter.as_deref() {
+            let mut pf_fields = Vec::with_capacity(pf.columns.len());
+            page_filter_cols.reserve(pf.columns.len());
+            for col_name in &pf.columns {
+                if let Some((idx, entry)) = self.shared.meta.find_column(col_name) {
+                    let nullable = col_name != TIMESTAMP_COL_NAME;
+                    let arrow_dt = if entry.dtype == ColDType::Utf8 && !opts.utf8_as_view {
+                        DataType::Utf8
+                    } else {
+                        entry.dtype.to_arrow()
+                    };
+                    pf_fields.push(Field::new(col_name, arrow_dt, nullable));
+                    page_filter_cols.push(Some((idx, entry.dtype, self.get_page_table(idx)?)));
+                } else {
+                    pf_fields.push(Field::new(col_name, utf8_dt.clone(), true));
+                    page_filter_cols.push(None);
+                }
+            }
+            page_filter_schema = Some(Arc::new(Schema::new(pf_fields)));
         }
 
         // Validate bounds and canonicalize (sort + dedup) caller selection so
@@ -2207,7 +2329,11 @@ impl VixDocsV4 {
         for b in column_bounds {
             let pt = match self.shared.meta.find_column(&b.column) {
                 Some((idx, _)) => Some(self.get_page_table(idx)?),
-                None if self.shared.meta.columns_complete => return Ok(()),
+                None if self.shared.meta.columns_complete
+                    && !super::is_reserved_non_col(&b.column) =>
+                {
+                    return Ok(());
+                }
                 None => None,
             };
             bound_tables.push((b, pt));
@@ -2316,6 +2442,7 @@ impl VixDocsV4 {
             && effective_selection_owned.is_none()
             && str_filter_cols.is_empty()
             && bound_filter_cols.is_empty()
+            && page_filter.is_none()
         {
             if limit == 0 {
                 return Ok(());
@@ -2366,6 +2493,17 @@ impl VixDocsV4 {
             owned_limit_clips.as_ref().or(page_row_clips);
 
         let threads = resolve_threads(opts.decode_threads);
+        let high_fanout = ACTIVE_V4_SCANS.load(Ordering::Relaxed) > 8;
+        let has_page_filter = page_filter.is_some();
+        let avg_src_per_page: u64 = {
+            let total_pages = self.shared.meta.zones.len().max(1) as u64;
+            let src_blob_len = self
+                .shared
+                .source_blob_range
+                .end
+                .saturating_sub(self.shared.source_blob_range.start);
+            src_blob_len / total_pages
+        };
         // Decouple IO batch size from `decode_threads` and size waves adaptively to projected
         // column bytes (targeting ~6–8 MiB per wave, aligned to 64-page stripes):
         // - Small/narrow files (<= 8 MiB projected bytes, e.g. apisix 0.93 MB) read in 1 single wave!
@@ -2389,7 +2527,15 @@ impl VixDocsV4 {
                         total_wave_bytes += u64::from(pt[p].comp_len);
                     }
                 }
-                if str_filter_cols.is_empty() {
+                for pf_opt in &page_filter_cols {
+                    if let Some((cidx, _, pt)) = pf_opt
+                        && !counted_cols.contains(cidx)
+                    {
+                        counted_cols.push(*cidx);
+                        total_wave_bytes += u64::from(pt[p].comp_len);
+                    }
+                }
+                if str_filter_cols.is_empty() && !has_page_filter {
                     for (pi, pt_opt) in proj_page_tables.iter().enumerate() {
                         if let (Some(cidx), Some((_, pt))) = (proj_col_indices[pi], pt_opt)
                             && !counted_cols.contains(&cidx)
@@ -2400,7 +2546,6 @@ impl VixDocsV4 {
                     }
                 }
             }
-            let high_fanout = ACTIVE_V4_SCANS.load(Ordering::Relaxed) > 8;
             let single_wave_max_bytes: u64 = if high_fanout {
                 4 * 1024 * 1024
             } else {
@@ -2422,19 +2567,81 @@ impl VixDocsV4 {
                     target_pages.clamp(4, 64)
                 }
             }
+        } else if wants_source && (has_page_filter || !str_filter_cols.is_empty()) {
+            // Predicate-first `_source` scan: only filter columns are read before pruning, so size
+            // waves by actual filter-column compressed bytes (3 MiB high-fanout / 6 MiB solo).
+            let mut counted_cols: Vec<usize> = Vec::new();
+            let mut total_filter_bytes = 0u64;
+            for &p in &active_pages {
+                counted_cols.clear();
+                for &(cidx, _, ref pt) in &str_filter_cols {
+                    if !counted_cols.contains(&cidx) {
+                        counted_cols.push(cidx);
+                        total_filter_bytes += u64::from(pt[p].comp_len);
+                    }
+                }
+                for pf_opt in &page_filter_cols {
+                    if let Some((cidx, _, pt)) = pf_opt
+                        && !counted_cols.contains(cidx)
+                    {
+                        counted_cols.push(*cidx);
+                        total_filter_bytes += u64::from(pt[p].comp_len);
+                    }
+                }
+                for &(cidx, _, _, ref pt) in &bound_filter_cols {
+                    if !counted_cols.contains(&cidx) {
+                        counted_cols.push(cidx);
+                        total_filter_bytes += u64::from(pt[p].comp_len);
+                    }
+                }
+            }
+            let max_pages = if high_fanout { 32 } else { 64 };
+            let min_pages = if high_fanout { 2 } else { 4 };
+            let target_bytes: u64 = if high_fanout {
+                3 * 1024 * 1024
+            } else {
+                6 * 1024 * 1024
+            };
+            let avg_per_page = (total_filter_bytes / (active_pages.len().max(1) as u64)).max(1);
+            ((target_bytes / avg_per_page) as usize).clamp(min_pages, max_pages)
+        } else if wants_source {
+            // Unfiltered/full-page `_source` scan: keep coalesced multi-page compressed IO
+            // (~4 MiB high-fanout / ~12 MiB solo) to preserve S3/EBS throughput while bounding
+            // per-partition `pread_vec` buffers; decoded `_source` is streamed per page below.
+            let mut counted_cols: Vec<usize> = Vec::new();
+            let mut total_col_bytes = 0u64;
+            for &p in &active_pages {
+                counted_cols.clear();
+                for (pi, pt_opt) in proj_page_tables.iter().enumerate() {
+                    if let (Some(cidx), Some((_, pt))) = (proj_col_indices[pi], pt_opt)
+                        && !counted_cols.contains(&cidx)
+                    {
+                        counted_cols.push(cidx);
+                        total_col_bytes += u64::from(pt[p].comp_len);
+                    }
+                }
+            }
+            let avg_col_per_page = total_col_bytes / (active_pages.len().max(1) as u64);
+            let avg_per_page = avg_src_per_page.saturating_add(avg_col_per_page).max(1);
+            if high_fanout {
+                ((4u64 * 1024 * 1024) / avg_per_page).clamp(2, 8) as usize
+            } else {
+                ((12u64 * 1024 * 1024) / avg_per_page).clamp(4, 16) as usize
+            }
         } else {
             32
         };
         let max_wave = if opts.max_wave_pages > 0 {
             opts.max_wave_pages
-        } else if !wants_source && opts.limit.is_none() {
+        } else if wants_source || opts.limit.is_none() {
             // Preserve byte-capped `io_wave` instead of letting `threads * 2` expand heavy waves.
             io_wave.max(1)
         } else {
             io_wave.max(threads * 2)
         };
         let progressive_limit_waves = opts.limit.is_some() && opts.max_wave_pages == 0;
-        let progressive_str_waves = !str_filter_cols.is_empty() && opts.max_wave_pages == 0;
+        let progressive_str_waves =
+            (!str_filter_cols.is_empty() || has_page_filter) && opts.max_wave_pages == 0;
         let progressive_explicit = opts.progressive_wave_start > 0;
         let mut cur_wave_pages = if progressive_explicit {
             opts.progressive_wave_start.min(max_wave).max(1)
@@ -2460,7 +2667,9 @@ impl VixDocsV4 {
             }
         } else if effective_selection_owned
             .as_ref()
-            .is_some_and(|sel| sel.len() <= 65_536)
+            .is_some_and(|sel| {
+                sel.len() <= 65_536 && (!wants_source || (!high_fanout && sel.len() <= 4_096))
+            })
         {
             // Sparse point read across many pages/stripes: issue ONE single parallel IO wave
             // (1 S3 RTT instead of splitting 100 point reads across multiple 16-page waves!).
@@ -2533,6 +2742,7 @@ impl VixDocsV4 {
             && opts.limit.is_none()
             && !progressive_str_waves
             && str_filter_cols.is_empty()
+            && !has_page_filter
             && on_before_wave.is_none()
             // Under high multi-file DataFusion concurrency (> 8 active file scans), each partition
             // already drives concurrent async S3/block-cache IO directly on its own scan thread;
@@ -2549,6 +2759,9 @@ impl VixDocsV4 {
         let mut inline_dec = Decompressor::new()
             .map_err(|e| VixError::Malformed(format!("v4 zstd dec: {e}")))?;
         let mut inline_scratch = Vec::with_capacity(512 * 1024);
+        let mut source_plain_dec: Option<Decompressor<'_>> = None;
+        let mut source_dict_decs: HashMap<u16, Decompressor<'_>> = HashMap::new();
+        let mut source_scratch: Vec<u8> = Vec::new();
         let proj_col_set: Vec<usize> = proj_col_indices.iter().flatten().copied().collect();
 
         let mut emitted_rows = 0usize;
@@ -2928,6 +3141,295 @@ impl VixDocsV4 {
             } else {
                 wave_filtered_pages.extend_from_slice(wave);
             }
+            let mut wave_sel_in_map = !filter_needed.is_empty();
+
+            // 5a-ii. Optional caller-supplied page filter (e.g. `LateSourcePredicate`):
+            //        evaluated on surviving pages BEFORE non-filter projected columns and `_source`.
+            let mut disable_page_filter = false;
+            if let Some(pf) = page_filter.as_mut()
+                && !wave_filtered_pages.is_empty()
+            {
+                let pf_schema = page_filter_schema.as_ref().unwrap();
+                let mut pf_ranges = Vec::new();
+                let mut pf_keys: Vec<(usize, usize)> = Vec::new();
+                let mut pf_seen: HashMap<(usize, usize), usize> = HashMap::new();
+                for &p in &wave_filtered_pages {
+                    for pf_opt in &page_filter_cols {
+                        if let Some((cidx, _, pt)) = pf_opt
+                            && !predecoded_arrays.contains_key(&(p, *cidx))
+                            && !prefetched_col_bytes.contains_key(&(p, *cidx))
+                            && !pf_seen.contains_key(&(p, *cidx))
+                        {
+                            let pm = &pt[p];
+                            if pm.comp_len > 0 {
+                                let s = self.shared.cols_blob_range.start + pm.byte_offset;
+                                pf_seen.insert((p, *cidx), pf_ranges.len());
+                                pf_keys.push((p, *cidx));
+                                pf_ranges.push(s..s + u64::from(pm.comp_len));
+                            }
+                        }
+                    }
+                }
+                if !pf_ranges.is_empty() {
+                    let pf_cap: u64 = if high_fanout {
+                        3 * 1024 * 1024
+                    } else {
+                        6 * 1024 * 1024
+                    };
+                    let total_pf_bytes: u64 = pf_ranges.iter().map(|r| r.end - r.start).sum();
+                    if total_pf_bytes <= pf_cap || pf_ranges.len() <= 1 {
+                        let fetched = self.storage.fetch_many(pf_ranges, opts.coalesce_gap_bytes)?;
+                        for (key, bytes) in pf_keys.into_iter().zip(fetched) {
+                            prefetched_col_bytes.insert(key, bytes);
+                        }
+                    } else {
+                        let mut start = 0usize;
+                        while start < pf_ranges.len() {
+                            let mut acc = 0u64;
+                            let mut end = start;
+                            while end < pf_ranges.len() {
+                                let len = pf_ranges[end].end - pf_ranges[end].start;
+                                if end > start && acc + len > pf_cap {
+                                    break;
+                                }
+                                acc += len;
+                                end += 1;
+                            }
+                            let fetched = self
+                                .storage
+                                .fetch_many(pf_ranges[start..end].to_vec(), opts.coalesce_gap_bytes)?;
+                            for (key, bytes) in pf_keys[start..end].iter().copied().zip(fetched) {
+                                prefetched_col_bytes.insert(key, bytes);
+                            }
+                            start = end;
+                        }
+                    }
+                }
+
+                let mut pf_sel_map: HashMap<usize, Vec<u32>> =
+                    HashMap::with_capacity(wave_filtered_pages.len());
+                let mut pf_surviving_pages: Vec<usize> =
+                    Vec::with_capacity(wave_filtered_pages.len());
+                for (wfi, &p) in wave_filtered_pages.iter().enumerate() {
+                    check_read_cancelled()?;
+                    let row_count = self.shared.meta.zones[p].row_count as usize;
+                    enum PfRows<'a> {
+                        Full(usize),
+                        Clip(u32, u32),
+                        Sel(&'a [u32]),
+                    }
+                    let pf_rows = if wave_has_filter_sel {
+                        let prior = if wave_sel_in_map {
+                            wave_sel_map.get(&p).map(Vec::as_slice)
+                        } else {
+                            sel_by_page.get(&p).map(Vec::as_slice)
+                        }
+                        .unwrap_or(&[]);
+                        PfRows::Sel(prior)
+                    } else if let Some(clip) = effective_clips.and_then(|m| m.get(&p)) {
+                        let cs = clip.start.min(row_count as u32);
+                        let ce = clip.end.min(row_count as u32);
+                        if cs == 0 && ce as usize == row_count {
+                            PfRows::Full(row_count)
+                        } else {
+                            PfRows::Clip(cs, ce)
+                        }
+                    } else {
+                        PfRows::Full(row_count)
+                    };
+                    let batch_rows = match pf_rows {
+                        PfRows::Full(n) => n,
+                        PfRows::Clip(s, e) => e.saturating_sub(s) as usize,
+                        PfRows::Sel(s) => s.len(),
+                    };
+                    if batch_rows == 0 {
+                        predecoded_arrays.retain(|&(pg, _), _| pg != p);
+                        continue;
+                    }
+                    let mut pf_cols_out: Vec<ArrayRef> = Vec::with_capacity(page_filter_cols.len());
+                    let mut page_nulls: HashMap<DataType, ArrayRef> = HashMap::new();
+                    let mut shared_null = |dt: &DataType| -> ArrayRef {
+                        if let Some(arr) = page_nulls.get(dt) {
+                            Arc::clone(arr)
+                        } else {
+                            let arr = new_null_array(dt, batch_rows);
+                            page_nulls.insert(dt.clone(), Arc::clone(&arr));
+                            arr
+                        }
+                    };
+                    for (fi, pf_opt) in page_filter_cols.iter().enumerate() {
+                        let field_dt = pf_schema.field(fi).data_type();
+                        let Some((cidx, dtype, pt)) = pf_opt else {
+                            pf_cols_out.push(shared_null(field_dt));
+                            continue;
+                        };
+                        let pm = &pt[p];
+                        let codec = PageCodec::from_u8(pm.codec)?;
+                        let arr = if let Some(cached) = predecoded_arrays.get(&(p, *cidx)) {
+                            match pf_rows {
+                                PfRows::Full(_) => Arc::clone(cached),
+                                PfRows::Clip(s, e) => {
+                                    cached.slice(s as usize, (e - s) as usize)
+                                }
+                                PfRows::Sel(sel) => {
+                                    let idx = UInt32Array::from(sel.to_vec());
+                                    arrow::compute::take(cached.as_ref(), &idx, None).map_err(|e| {
+                                        VixError::Malformed(format!("v4 pf take cached: {e}"))
+                                    })?
+                                }
+                            }
+                        } else if codec == PageCodec::AllNull {
+                            shared_null(field_dt)
+                        } else {
+                            let raw = prefetched_col_bytes
+                                .get(&(p, *cidx))
+                                .map(Bytes::as_ref)
+                                .unwrap_or(&[]);
+                            // Do NOT cache full-page decoded arrays in `predecoded_arrays` here:
+                            // a wide `match_all` across 7 string columns over a 32-page wave
+                            // would otherwise pin 32 x ~10 MiB = ~320 MiB/partition until the
+                            // wave finishes; compressed bytes remain in `prefetched_col_bytes`
+                            // for any surviving projected column.
+                            match pf_rows {
+                                PfRows::Full(_) => decode_column_page_with_options(
+                                    raw,
+                                    pm.raw_len,
+                                    codec,
+                                    *dtype,
+                                    row_count,
+                                    opts.utf8_as_view,
+                                    None,
+                                    &mut inline_dec,
+                                    &mut inline_scratch,
+                                )?,
+                                PfRows::Clip(s, e) => {
+                                    let sel: Vec<u32> = (s..e).collect();
+                                    decode_column_page_with_options(
+                                        raw,
+                                        pm.raw_len,
+                                        codec,
+                                        *dtype,
+                                        row_count,
+                                        opts.utf8_as_view,
+                                        Some(&sel),
+                                        &mut inline_dec,
+                                        &mut inline_scratch,
+                                    )?
+                                }
+                                PfRows::Sel(sel) => decode_column_page_with_options(
+                                    raw,
+                                    pm.raw_len,
+                                    codec,
+                                    *dtype,
+                                    row_count,
+                                    opts.utf8_as_view,
+                                    Some(sel),
+                                    &mut inline_dec,
+                                    &mut inline_scratch,
+                                )?,
+                            }
+                        };
+                        pf_cols_out.push(arr);
+                    }
+                    let narrow_batch = if pf_cols_out.is_empty() {
+                        RecordBatch::try_new_with_options(
+                            Arc::clone(pf_schema),
+                            pf_cols_out,
+                            &RecordBatchOptions::new().with_row_count(Some(batch_rows)),
+                        )
+                    } else {
+                        RecordBatch::try_new(Arc::clone(pf_schema), pf_cols_out)
+                    }
+                    .map_err(|e| VixError::Malformed(format!("v4 pf batch: {e}")))?;
+                    let decision = (pf.eval)(&narrow_batch)?;
+                    drop(narrow_batch);
+                    // Release compressed bytes of filter-only (non-projected) columns immediately.
+                    for pf_opt in &page_filter_cols {
+                        if let Some((cidx, _, _)) = pf_opt
+                            && !proj_col_set.contains(cidx)
+                        {
+                            prefetched_col_bytes.remove(&(p, *cidx));
+                        }
+                    }
+                    let kept_pos = match decision {
+                        VixV4PageFilterDecision::Keep(v) => v,
+                        VixV4PageFilterDecision::Disable => {
+                            // Fail open for this page and all remaining pages in this wave, then
+                            // disable `page_filter` so subsequent waves skip filter-only IO/decode.
+                            for &rem_p in &wave_filtered_pages[wfi..] {
+                                let rem_rc = self.shared.meta.zones[rem_p].row_count as usize;
+                                let rem_rows: Vec<u32> = if wave_has_filter_sel {
+                                    if wave_sel_in_map {
+                                        wave_sel_map.get(&rem_p).cloned().unwrap_or_default()
+                                    } else {
+                                        sel_by_page.get(&rem_p).cloned().unwrap_or_default()
+                                    }
+                                } else if let Some(clip) = effective_clips.and_then(|m| m.get(&rem_p))
+                                {
+                                    let cs = clip.start.min(rem_rc as u32);
+                                    let ce = clip.end.min(rem_rc as u32);
+                                    (cs..ce).collect()
+                                } else {
+                                    (0..rem_rc as u32).collect()
+                                };
+                                if !rem_rows.is_empty() {
+                                    pf_sel_map.insert(rem_p, rem_rows);
+                                    pf_surviving_pages.push(rem_p);
+                                }
+                            }
+                            disable_page_filter = true;
+                            break;
+                        }
+                    };
+                    if kept_pos.is_empty() {
+                        predecoded_arrays.retain(|&(pg, _), _| pg != p);
+                        prefetched_col_bytes.retain(|&(pg, _), _| pg != p);
+                        continue;
+                    }
+                    if high_fanout && kept_pos.len().saturating_mul(4) <= row_count {
+                        predecoded_arrays.retain(|&(pg, _), _| pg != p);
+                    }
+                    let mut mapped = Vec::with_capacity(kept_pos.len());
+                    for pos in kept_pos {
+                        let pos_u = pos as usize;
+                        if pos_u >= batch_rows {
+                            return Err(VixError::Malformed(format!(
+                                "v4 page_filter returned row {pos_u} >= batch_rows {batch_rows}"
+                            )));
+                        }
+                        let local_r = match pf_rows {
+                            PfRows::Full(_) => pos,
+                            PfRows::Clip(s, _) => s + pos,
+                            PfRows::Sel(sel) => sel[pos_u],
+                        };
+                        mapped.push(local_r);
+                    }
+                    if mapped.windows(2).any(|w| w[0] >= w[1]) {
+                        mapped.sort_unstable();
+                        mapped.dedup();
+                    }
+                    pf_sel_map.insert(p, mapped);
+                    pf_surviving_pages.push(p);
+                }
+                wave_has_filter_sel = true;
+                wave_sel_in_map = true;
+                wave_sel_map = pf_sel_map;
+                wave_filtered_pages = pf_surviving_pages;
+                if wave_filtered_pages.is_empty() {
+                    if let Some((nkeys, nranges)) = next_wave_prefetch {
+                        let st = self.storage.clone();
+                        let gap = opts.coalesce_gap_bytes;
+                        let h = V4PrefetchPool::global()
+                            .submit(move || st.fetch_many(nranges, gap));
+                        pending_prefetch = Some((nkeys, h));
+                    }
+                    continue;
+                }
+            }
+            if disable_page_filter {
+                page_filter = None;
+            }
+
             let active_wave = wave_filtered_pages.as_slice();
             // When `opts.limit` is active and row-level selection exists in this wave, trim
             // surviving row IDs to `limit - emitted_rows` BEFORE `fetch_wave_sources` so a
@@ -2938,7 +3440,7 @@ impl VixDocsV4 {
                 && wave_has_filter_sel
             {
                 let mut rem = limit.saturating_sub(emitted_rows);
-                let src_map = if !filter_needed.is_empty() {
+                let src_map = if wave_sel_in_map {
                     &wave_sel_map
                 } else {
                     &sel_by_page
@@ -2964,76 +3466,11 @@ impl VixDocsV4 {
             let active_wave = trimmed_wave_owned.as_deref().unwrap_or(active_wave);
             let active_sel_ref: &HashMap<usize, Vec<u32>> = if let Some(ref tm) = trimmed_sel_owned {
                 tm
-            } else if !filter_needed.is_empty() {
+            } else if wave_sel_in_map {
                 &wave_sel_map
             } else {
                 &sel_by_page
             };
-
-            // Collect ALL needed analytical column page byte ranges for this wave -> ONE IO batch!
-            // Skip any `(page, col_idx)` already fetched/decoded during step 5a (zero double IO!).
-            let mut ranges = Vec::new();
-            let mut range_map: Vec<(usize, usize, usize)> = Vec::new(); // (wave_idx, proj_idx, range_idx)
-            let mut page_bytes: Vec<Vec<Option<Bytes>>> =
-                vec![vec![None; projection.len()]; active_wave.len()];
-            for (wi, &p) in active_wave.iter().enumerate() {
-                for (pi, pt_opt) in proj_page_tables.iter().enumerate() {
-                    if let (Some(cidx), Some((_, pt))) = (proj_col_indices[pi], pt_opt) {
-                        if predecoded_arrays.contains_key(&(p, cidx)) {
-                            continue;
-                        }
-                        if let Some(cached_raw) = prefetched_col_bytes.get(&(p, cidx)) {
-                            page_bytes[wi][pi] = Some(cached_raw.clone());
-                            continue;
-                        }
-                        let pm = &pt[p];
-                        if pm.comp_len > 0 {
-                            let s = self.shared.cols_blob_range.start + pm.byte_offset;
-                            let ridx = ranges.len();
-                            ranges.push(s..s + u64::from(pm.comp_len));
-                            range_map.push((wi, pi, ridx));
-                        }
-                    }
-                }
-            }
-            if !ranges.is_empty() {
-                // Cap Step 5b non-filter projected column fetches to ~3 MiB (high fanout) /
-                // ~6 MiB (solo) per `fetch_many` call so a narrow `str_filter_cols` (e.g. `level`)
-                // paired with a wide projected column (`body`) cannot fire a 12-25 MiB wave into
-                // the 256 MiB ByteGate when many pages survive filtering.
-                let step5b_cap: u64 = if ACTIVE_V4_SCANS.load(Ordering::Relaxed) > 8 {
-                    3 * 1024 * 1024
-                } else {
-                    6 * 1024 * 1024
-                };
-                let total_r_bytes: u64 = ranges.iter().map(|r| r.end - r.start).sum();
-                if total_r_bytes <= step5b_cap || ranges.len() <= 1 {
-                    let fetched_cols = self.storage.fetch_many(ranges, opts.coalesce_gap_bytes)?;
-                    for (wi, pi, ridx) in range_map {
-                        page_bytes[wi][pi] = Some(fetched_cols[ridx].clone());
-                    }
-                } else {
-                    let mut start = 0usize;
-                    while start < ranges.len() {
-                        let mut acc = 0u64;
-                        let mut end = start;
-                        while end < ranges.len() {
-                            let len = ranges[end].end - ranges[end].start;
-                            if end > start && acc + len > step5b_cap {
-                                break;
-                            }
-                            acc += len;
-                            end += 1;
-                        }
-                        let sub_ranges = ranges[start..end].to_vec();
-                        let fetched = self.storage.fetch_many(sub_ranges, opts.coalesce_gap_bytes)?;
-                        for (wi, pi, ridx) in &range_map[start..end] {
-                            page_bytes[*wi][*pi] = Some(fetched[*ridx - start].clone());
-                        }
-                        start = end;
-                    }
-                }
-            }
 
             // Launch NEXT wave's IO asynchronously right BEFORE CPU-decoding this wave!
             if let Some((nkeys, nranges)) = next_wave_prefetch {
@@ -3043,27 +3480,155 @@ impl VixDocsV4 {
                 pending_prefetch = Some((nkeys, h));
             }
 
-            // If `_source` is projected, fetch ONLY the micro-blocks covering this wave's surviving rows!
-            let wave_sources: Option<Vec<ArrayRef>> = if wants_source {
-                Some(self.fetch_wave_sources(
-                    active_wave,
-                    active_sel_ref,
-                    effective_clips,
-                    wave_has_filter_sel,
-                    opts,
-                )?)
-            } else {
-                None
-            };
             let _ = wants_original;
+            // Bound `_source` compressed IO buffers even when a 32-page predicate-first wave has
+            // broad selectivity (50-100% surviving rows): sparse waves (`<= 1,024 / 2,048` rows)
+            // stay in 1 single sub-wave for 1-RTT point reads, while broad/unfiltered `_source`
+            // waves split into <= 4 MiB (max 8 pages) high-fanout / <= 12 MiB (max 16 pages) solo
+            // sub-waves so compressed `pread_vec` buffers are dropped between sub-waves.
+            let eager_sel_limit: usize = if high_fanout { 1_024 } else { 2_048 };
+            let sub_wave_spans: Vec<Range<usize>> = if !wants_source || active_wave.len() <= 2 {
+                vec![0..active_wave.len()]
+            } else {
+                let total_sel_rows = if wave_has_filter_sel {
+                    active_wave
+                        .iter()
+                        .map(|p| active_sel_ref.get(p).map_or(0, Vec::len))
+                        .sum::<usize>()
+                } else {
+                    usize::MAX
+                };
+                if wave_has_filter_sel && total_sel_rows <= eager_sel_limit {
+                    vec![0..active_wave.len()]
+                } else {
+                    let src_cap: u64 = if high_fanout {
+                        4 * 1024 * 1024
+                    } else {
+                        12 * 1024 * 1024
+                    };
+                    let max_sub_pages = if high_fanout { 8 } else { 16 };
+                    let mut spans = Vec::new();
+                    let mut s_start = 0usize;
+                    while s_start < active_wave.len() {
+                        let mut acc = 0u64;
+                        let mut s_end = s_start;
+                        while s_end < active_wave.len() && (s_end - s_start) < max_sub_pages {
+                            let p = active_wave[s_end];
+                            let rc = (self.shared.meta.zones[p].row_count as u64).max(1);
+                            let est = if wave_has_filter_sel {
+                                let sr = active_sel_ref.get(&p).map_or(0, Vec::len) as u64;
+                                avg_src_per_page
+                                    .saturating_mul(sr)
+                                    .div_ceil(rc)
+                                    .max(16 * 1024)
+                            } else {
+                                avg_src_per_page.max(16 * 1024)
+                            };
+                            if s_end > s_start && acc.saturating_add(est) > src_cap {
+                                break;
+                            }
+                            acc = acc.saturating_add(est);
+                            s_end += 1;
+                        }
+                        spans.push(s_start..s_end);
+                        s_start = s_end;
+                    }
+                    spans
+                }
+            };
 
-            // Parallel decode of all pages in this wave across worker threads!
-            let wave_len = active_wave.len();
-            let decode_one_page = |wi: usize,
-                                   p: usize,
-                                   dec: &mut Decompressor<'_>,
-                                   scratch: &mut Vec<u8>|
-             -> Result<RecordBatch> {
+            for sub_span in sub_wave_spans {
+                let sub_wave = &active_wave[sub_span];
+                // Collect ALL needed analytical column page byte ranges for this sub-wave -> ONE IO batch!
+                // Skip any `(page, col_idx)` already fetched/decoded during step 5a (zero double IO!).
+                let mut ranges = Vec::new();
+                let mut range_map: Vec<(usize, usize, usize)> = Vec::new(); // (wave_idx, proj_idx, range_idx)
+                let mut page_bytes: Vec<Vec<Option<Bytes>>> =
+                    vec![vec![None; projection.len()]; sub_wave.len()];
+                for (wi, &p) in sub_wave.iter().enumerate() {
+                    for (pi, pt_opt) in proj_page_tables.iter().enumerate() {
+                        if let (Some(cidx), Some((_, pt))) = (proj_col_indices[pi], pt_opt) {
+                            if predecoded_arrays.contains_key(&(p, cidx)) {
+                                continue;
+                            }
+                            if let Some(cached_raw) = prefetched_col_bytes.get(&(p, cidx)) {
+                                page_bytes[wi][pi] = Some(cached_raw.clone());
+                                continue;
+                            }
+                            let pm = &pt[p];
+                            if pm.comp_len > 0 {
+                                let s = self.shared.cols_blob_range.start + pm.byte_offset;
+                                let ridx = ranges.len();
+                                ranges.push(s..s + u64::from(pm.comp_len));
+                                range_map.push((wi, pi, ridx));
+                            }
+                        }
+                    }
+                }
+                if !ranges.is_empty() {
+                    // Cap Step 5b non-filter projected column fetches to ~3 MiB (high fanout) /
+                    // ~6 MiB (solo) per `fetch_many` call so a narrow `str_filter_cols` (e.g. `level`)
+                    // paired with a wide projected column (`body`) cannot fire a 12-25 MiB wave into
+                    // the 256 MiB ByteGate when many pages survive filtering.
+                    let step5b_cap: u64 = if ACTIVE_V4_SCANS.load(Ordering::Relaxed) > 8 {
+                        3 * 1024 * 1024
+                    } else {
+                        6 * 1024 * 1024
+                    };
+                    let total_r_bytes: u64 = ranges.iter().map(|r| r.end - r.start).sum();
+                    if total_r_bytes <= step5b_cap || ranges.len() <= 1 {
+                        let fetched_cols = self.storage.fetch_many(ranges, opts.coalesce_gap_bytes)?;
+                        for (wi, pi, ridx) in range_map {
+                            page_bytes[wi][pi] = Some(fetched_cols[ridx].clone());
+                        }
+                    } else {
+                        let mut start = 0usize;
+                        while start < ranges.len() {
+                            let mut acc = 0u64;
+                            let mut end = start;
+                            while end < ranges.len() {
+                                let len = ranges[end].end - ranges[end].start;
+                                if end > start && acc + len > step5b_cap {
+                                    break;
+                                }
+                                acc += len;
+                                end += 1;
+                            }
+                            let sub_ranges = ranges[start..end].to_vec();
+                            let fetched = self.storage.fetch_many(sub_ranges, opts.coalesce_gap_bytes)?;
+                            for (wi, pi, ridx) in &range_map[start..end] {
+                                page_bytes[*wi][*pi] = Some(fetched[*ridx - start].clone());
+                            }
+                            start = end;
+                        }
+                    }
+                }
+
+                // If `_source` is projected, fetch ONLY the micro-blocks covering this sub-wave's surviving rows!
+                // Compressed `_source` blocks are fetched in ONE coalesced IO batch per sub-wave, then
+                // decoded lazily per page (or in small bounded chunks) so uncompressed `_source`
+                // arrays (~14.5 MiB/page) never pile up across the whole wave.
+                let wave_source_bytes: Option<WaveSourceBytes> = if wants_source {
+                    Some(self.fetch_wave_source_bytes(
+                        sub_wave,
+                        active_sel_ref,
+                        effective_clips,
+                        wave_has_filter_sel,
+                        eager_sel_limit,
+                        opts,
+                    )?)
+                } else {
+                    None
+                };
+
+                // Parallel decode of all pages in this sub-wave across worker threads!
+                let wave_len = sub_wave.len();
+                let decode_one_page = |wi: usize,
+                                       p: usize,
+                                       source_arr: Option<ArrayRef>,
+                                       dec: &mut Decompressor<'_>,
+                                       scratch: &mut Vec<u8>|
+                 -> Result<RecordBatch> {
                 let row_count = self.shared.meta.zones[p].row_count as usize;
                 let local_sel = wave_has_filter_sel
                     .then(|| active_sel_ref.get(&p).map(Vec::as_slice))
@@ -3127,7 +3692,7 @@ impl VixDocsV4 {
                 let mut cols: Vec<ArrayRef> = Vec::with_capacity(projection.len());
                 for (pi, &col_name) in projection.iter().enumerate() {
                     if col_name == SOURCE_COL_NAME {
-                        cols.push(Arc::clone(&wave_sources.as_deref().unwrap()[wi]));
+                        cols.push(Arc::clone(source_arr.as_ref().expect("source_arr missing")));
                     } else if let Some((dtype, pt)) = &proj_page_tables[pi] {
                         let col_arr = if let Some(cidx) = proj_col_indices[pi]
                             && let Some(cached) = predecoded_arrays.get(&(p, cidx))
@@ -3248,12 +3813,201 @@ impl VixDocsV4 {
                     .map_err(|e| VixError::Malformed(format!("v4 build batch: {e}")))
             };
 
-            let mut batches_out: Vec<Option<RecordBatch>> = vec![None; wave_len];
-            if threads <= 1 || wave_len < 4 {
-                // Stream pages directly without extra buffering or thread spawn overhead!
-                for (wi, &p) in active_wave.iter().enumerate() {
-                    check_read_cancelled()?;
-                    let batch = decode_one_page(wi, p, &mut inline_dec, &mut inline_scratch)?;
+                let mut batches_out: Vec<Option<RecordBatch>> = vec![None; wave_len];
+                if threads <= 1 || wave_len < 4 || (wants_source && high_fanout) {
+                    // Stream pages directly one-by-one so decoded `_source` (~14.5 MiB/page) is
+                    // immediately handed downstream and dropped before decoding the next page!
+                    if wants_source && source_plain_dec.is_none() {
+                        source_plain_dec = Some(
+                            Decompressor::new()
+                                .map_err(|e| VixError::Malformed(format!("v4 zstd dec: {e}")))?,
+                        );
+                        source_scratch = Vec::with_capacity(256 * 1024);
+                    }
+                    for (wi, &p) in sub_wave.iter().enumerate() {
+                        check_read_cancelled()?;
+                        let src_arr = if let Some(ref wsb) = wave_source_bytes {
+                            Some(self.decode_wave_source_page(
+                                wsb,
+                                wi,
+                                opts.utf8_as_view,
+                                source_plain_dec.as_mut().unwrap(),
+                                &mut source_dict_decs,
+                                &mut source_scratch,
+                            )?)
+                        } else {
+                            None
+                        };
+                        let batch =
+                            decode_one_page(wi, p, src_arr, &mut inline_dec, &mut inline_scratch)?;
+                        if batch.num_rows() == 0 {
+                            continue;
+                        }
+                        if let Some(lim) = opts.limit {
+                            let remain = lim.saturating_sub(emitted_rows);
+                            if remain == 0 {
+                                return Ok(());
+                            }
+                            if batch.num_rows() > remain {
+                                on_batch(batch.slice(0, remain))?;
+                                return Ok(());
+                            }
+                        }
+                        emitted_rows += batch.num_rows();
+                        on_batch(batch)?;
+                    }
+                    continue;
+                } else if wants_source {
+                    // Low-concurrency multi-core `_source` scan: decode in small bounded parallel
+                    // chunks (<= 4 pages live at once, <= ~58 MiB peak instead of 32 pages = 464 MiB)
+                    // from the single coalesced `wave_source_bytes` IO fetch!
+                    let decode_chunk = threads.clamp(1, 4);
+                    let wsb_ref = wave_source_bytes.as_ref().unwrap();
+                    let dec_ref = &decode_one_page;
+                    let mut chunk_start = 0usize;
+                    while chunk_start < wave_len {
+                        check_read_cancelled()?;
+                        let chunk_end = (chunk_start + decode_chunk).min(wave_len);
+                        let chunk_len = chunk_end - chunk_start;
+                        if chunk_len == 1 {
+                            if source_plain_dec.is_none() {
+                                source_plain_dec = Some(Decompressor::new().map_err(|e| {
+                                    VixError::Malformed(format!("v4 zstd dec: {e}"))
+                                })?);
+                                source_scratch = Vec::with_capacity(256 * 1024);
+                            }
+                            let wi = chunk_start;
+                            let p = sub_wave[wi];
+                            let src_arr = self.decode_wave_source_page(
+                                wsb_ref,
+                                wi,
+                                opts.utf8_as_view,
+                                source_plain_dec.as_mut().unwrap(),
+                                &mut source_dict_decs,
+                                &mut source_scratch,
+                            )?;
+                            let batch = dec_ref(
+                                wi,
+                                p,
+                                Some(src_arr),
+                                &mut inline_dec,
+                                &mut inline_scratch,
+                            )?;
+                            if batch.num_rows() > 0 {
+                                if let Some(lim) = opts.limit {
+                                    let remain = lim.saturating_sub(emitted_rows);
+                                    if remain == 0 {
+                                        return Ok(());
+                                    }
+                                    if batch.num_rows() > remain {
+                                        on_batch(batch.slice(0, remain))?;
+                                        return Ok(());
+                                    }
+                                }
+                                emitted_rows += batch.num_rows();
+                                on_batch(batch)?;
+                            }
+                            chunk_start = chunk_end;
+                            continue;
+                        }
+                        let mut chunk_batches: Vec<Option<RecordBatch>> = vec![None; chunk_len];
+                        std::thread::scope(|s| -> Result<()> {
+                            let mut handles = Vec::with_capacity(chunk_len);
+                            for rel in 0..chunk_len {
+                                let wi = chunk_start + rel;
+                                let p = sub_wave[wi];
+                                let utf8_as_view = opts.utf8_as_view;
+                                handles.push(s.spawn(move || -> Result<(usize, RecordBatch)> {
+                                    let mut dec = Decompressor::new().map_err(|e| {
+                                        VixError::Malformed(format!("v4 zstd dec: {e}"))
+                                    })?;
+                                    let mut scratch = Vec::with_capacity(512 * 1024);
+                                    let mut src_plain = Decompressor::new().map_err(|e| {
+                                        VixError::Malformed(format!("v4 zstd dec: {e}"))
+                                    })?;
+                                    let mut src_dicts: HashMap<u16, Decompressor<'_>> =
+                                        HashMap::new();
+                                    let mut src_scratch = Vec::with_capacity(256 * 1024);
+                                    let src_arr = self.decode_wave_source_page(
+                                        wsb_ref,
+                                        wi,
+                                        utf8_as_view,
+                                        &mut src_plain,
+                                        &mut src_dicts,
+                                        &mut src_scratch,
+                                    )?;
+                                    let batch =
+                                        dec_ref(wi, p, Some(src_arr), &mut dec, &mut scratch)?;
+                                    Ok((rel, batch))
+                                }));
+                            }
+                            for h in handles {
+                                let (rel, batch) = h
+                                    .join()
+                                    .map_err(|_| VixError::Malformed("v4 page decode panic".into()))??;
+                                chunk_batches[rel] = Some(batch);
+                            }
+                            Ok(())
+                        })?;
+                        for batch in chunk_batches.into_iter().flatten() {
+                            if batch.num_rows() == 0 {
+                                continue;
+                            }
+                            if let Some(lim) = opts.limit {
+                                let remain = lim.saturating_sub(emitted_rows);
+                                if remain == 0 {
+                                    return Ok(());
+                                }
+                                if batch.num_rows() > remain {
+                                    on_batch(batch.slice(0, remain))?;
+                                    return Ok(());
+                                }
+                            }
+                            emitted_rows += batch.num_rows();
+                            on_batch(batch)?;
+                        }
+                        chunk_start = chunk_end;
+                    }
+                    continue;
+                } else {
+                    let decode_t = threads.min(wave_len.max(1));
+                    let per_t = wave_len.div_ceil(decode_t);
+                    let dec_ref = &decode_one_page;
+                    std::thread::scope(|s| -> Result<()> {
+                        let mut handles = Vec::new();
+                        for t in 0..decode_t {
+                            let lo = t * per_t;
+                            if lo >= wave_len {
+                                break;
+                            }
+                            let hi = (lo + per_t).min(wave_len);
+                            let wave_ref = &sub_wave[lo..hi];
+                            handles.push(s.spawn(move || -> Result<Vec<(usize, RecordBatch)>> {
+                                let mut dec = Decompressor::new()
+                                    .map_err(|e| VixError::Malformed(format!("v4 zstd dec: {e}")))?;
+                                let mut scratch = Vec::with_capacity(512 * 1024);
+                                let mut local = Vec::with_capacity(hi - lo);
+                                for (rel, &p) in wave_ref.iter().enumerate() {
+                                    let wi = lo + rel;
+                                    local.push((wi, dec_ref(wi, p, None, &mut dec, &mut scratch)?));
+                                }
+                                Ok(local)
+                            }));
+                        }
+                        for h in handles {
+                            let part = h
+                                .join()
+                                .map_err(|_| VixError::Malformed("v4 page decode panic".into()))??;
+                            for (wi, batch) in part {
+                                batches_out[wi] = Some(batch);
+                            }
+                        }
+                        Ok(())
+                    })?;
+                }
+
+                // Emit batches in strict page order (and honor optional LIMIT).
+                for batch in batches_out.into_iter().flatten() {
                     if batch.num_rows() == 0 {
                         continue;
                     }
@@ -3270,103 +4024,130 @@ impl VixDocsV4 {
                     emitted_rows += batch.num_rows();
                     on_batch(batch)?;
                 }
-                continue;
-            } else {
-                let decode_t = threads.min(wave_len.max(1));
-                let per_t = wave_len.div_ceil(decode_t);
-                let dec_ref = &decode_one_page;
-                std::thread::scope(|s| -> Result<()> {
-                    let mut handles = Vec::new();
-                    for t in 0..decode_t {
-                        let lo = t * per_t;
-                        if lo >= wave_len {
-                            break;
-                        }
-                        let hi = (lo + per_t).min(wave_len);
-                        let wave_ref = &active_wave[lo..hi];
-                        handles.push(s.spawn(move || -> Result<Vec<(usize, RecordBatch)>> {
-                            let mut dec = Decompressor::new()
-                                .map_err(|e| VixError::Malformed(format!("v4 zstd dec: {e}")))?;
-                            let mut scratch = Vec::with_capacity(512 * 1024);
-                            let mut local = Vec::with_capacity(hi - lo);
-                            for (rel, &p) in wave_ref.iter().enumerate() {
-                                let wi = lo + rel;
-                                local.push((wi, dec_ref(wi, p, &mut dec, &mut scratch)?));
-                            }
-                            Ok(local)
-                        }));
-                    }
-                    for h in handles {
-                        let part = h
-                            .join()
-                            .map_err(|_| VixError::Malformed("v4 page decode panic".into()))??;
-                        for (wi, batch) in part {
-                            batches_out[wi] = Some(batch);
-                        }
-                    }
-                    Ok(())
-                })?;
-            }
-
-            // Emit batches in strict page order (and honor optional LIMIT).
-            for batch in batches_out.into_iter().flatten() {
-                if batch.num_rows() == 0 {
-                    continue;
-                }
-                if let Some(lim) = opts.limit {
-                    let remain = lim.saturating_sub(emitted_rows);
-                    if remain == 0 {
-                        return Ok(());
-                    }
-                    if batch.num_rows() > remain {
-                        on_batch(batch.slice(0, remain))?;
-                        return Ok(());
-                    }
-                }
-                emitted_rows += batch.num_rows();
-                on_batch(batch)?;
             }
         }
         Ok(())
     }
 
-    fn fetch_wave_sources(
+    fn fetch_wave_source_bytes(
         &self,
         wave: &[usize],
         sel_by_page: &HashMap<usize, Vec<u32>>,
         page_row_clips: Option<&HashMap<usize, Range<u32>>>,
         has_sel: bool,
+        eager_sel_limit: usize,
         opts: &VixV4ScanOptions,
-    ) -> Result<Vec<ArrayRef>> {
+    ) -> Result<WaveSourceBytes> {
         if has_sel {
             // Point-read ONLY surviving rows via 64-row micro-blocks in ONE batch!
-            let mut all_docs = Vec::new();
-            let mut page_counts = Vec::with_capacity(wave.len());
+            let mut total_sel_rows = 0usize;
+            for &p in wave {
+                total_sel_rows += sel_by_page.get(&p).map_or(0, Vec::len);
+            }
+            if total_sel_rows <= eager_sel_limit {
+                let mut all_docs = Vec::with_capacity(total_sel_rows);
+                let mut page_counts = Vec::with_capacity(wave.len());
+                for &p in wave {
+                    let base = self.shared.page_row_starts[p];
+                    let local = sel_by_page.get(&p).map(Vec::as_slice).unwrap_or(&[]);
+                    page_counts.push(local.len());
+                    for &r in local {
+                        all_docs.push(base + u64::from(r));
+                    }
+                }
+                let all_strs = self.read_source_rows(&all_docs, opts)?;
+                let mut cursor = 0usize;
+                let mut out = Vec::with_capacity(wave.len());
+                for cnt in page_counts {
+                    let slice = &all_strs[cursor..cursor + cnt];
+                    cursor += cnt;
+                    if opts.utf8_as_view {
+                        out.push(Arc::new(StringViewArray::from_iter_values(
+                            slice.iter().map(String::as_str),
+                        )) as ArrayRef);
+                    } else {
+                        out.push(Arc::new(StringArray::from_iter_values(
+                            slice.iter().map(String::as_str),
+                        )) as ArrayRef);
+                    }
+                }
+                return Ok(WaveSourceBytes::Eager(out));
+            }
+
+            // Broad selection (> `eager_sel_limit` rows across multiple pages): fetch all deduplicated
+            // micro-blocks in ONE coalesced IO batch, then decode `_source` lazily per page!
+            if self.shared.meta.is_v2() {
+                let mut touched_stripes = Vec::new();
+                for &p in wave {
+                    let base = self.shared.page_row_starts[p];
+                    if let Some(local) = sel_by_page.get(&p) {
+                        for &r in local {
+                            let doc_id = base + u64::from(r);
+                            if doc_id >= self.shared.meta.row_count {
+                                return Err(VixError::Malformed(format!(
+                                    "v4 doc_id {doc_id} >= row_count {}",
+                                    self.shared.meta.row_count
+                                )));
+                            }
+                            touched_stripes.push(self.locate_stripe(doc_id));
+                        }
+                    }
+                }
+                touched_stripes.sort_unstable();
+                touched_stripes.dedup();
+                self.load_v2_stripe_source_dirs(&touched_stripes)?;
+            }
+            let mut block_to_slot: BTreeMap<usize, usize> = BTreeMap::new();
+            let mut block_metas: Vec<SourceBlockMeta> = Vec::new();
+            let mut ranges: Vec<Range<u64>> = Vec::new();
+            let mut needed_stripes: Vec<u16> = Vec::new();
+            let mut page_reqs: Vec<Vec<(usize, usize)>> = Vec::with_capacity(wave.len());
             for &p in wave {
                 let base = self.shared.page_row_starts[p];
                 let local = sel_by_page.get(&p).map(Vec::as_slice).unwrap_or(&[]);
-                page_counts.push(local.len());
+                let mut reqs = Vec::with_capacity(local.len());
                 for &r in local {
-                    all_docs.push(base + u64::from(r));
+                    let doc_id = base + u64::from(r);
+                    if doc_id >= self.shared.meta.row_count {
+                        return Err(VixError::Malformed(format!(
+                            "v4 doc_id {doc_id} >= row_count {}",
+                            self.shared.meta.row_count
+                        )));
+                    }
+                    let (blk_idx, sb, in_blk) = self.locate_source_block_loaded(doc_id)?;
+                    let slot = match block_to_slot.get(&blk_idx) {
+                        Some(&s) => s,
+                        None => {
+                            let s = block_metas.len();
+                            block_to_slot.insert(blk_idx, s);
+                            if sb.codec == SOURCE_CODEC_ZSTD1_DICT {
+                                needed_stripes.push(sb.stripe_id);
+                            }
+                            let off = self.shared.source_blob_range.start + sb.byte_offset;
+                            ranges.push(off..off + u64::from(sb.comp_len));
+                            block_metas.push(sb);
+                            s
+                        }
+                    };
+                    reqs.push((slot, in_blk));
                 }
+                page_reqs.push(reqs);
             }
-            let all_strs = self.read_source_rows(&all_docs, opts)?;
-            let mut cursor = 0usize;
-            let mut out = Vec::with_capacity(wave.len());
-            for cnt in page_counts {
-                let slice = &all_strs[cursor..cursor + cnt];
-                cursor += cnt;
-                if opts.utf8_as_view {
-                    out.push(Arc::new(StringViewArray::from_iter_values(
-                        slice.iter().map(String::as_str),
-                    )) as ArrayRef);
-                } else {
-                    out.push(Arc::new(StringArray::from_iter_values(
-                        slice.iter().map(String::as_str),
-                    )) as ArrayRef);
-                }
+            needed_stripes.sort_unstable();
+            needed_stripes.dedup();
+            let (dict_indices, dict_ranges) = self.missing_source_dict_ranges(&needed_stripes);
+            let n_dicts = dict_ranges.len();
+            let mut combined_ranges = Vec::with_capacity(n_dicts + ranges.len());
+            combined_ranges.extend(dict_ranges);
+            combined_ranges.extend(ranges);
+            let sparse_gap = opts.coalesce_gap_bytes.min(DEFAULT_SOURCE_SPARSE_GAP_BYTES);
+            let mut fetched_all = self.storage.fetch_many(combined_ranges, sparse_gap)?;
+            let fetched = fetched_all.split_off(n_dicts);
+            for (idx, bytes) in dict_indices.into_iter().zip(fetched_all) {
+                let _ = self.shared.source_dicts[idx].set(Arc::new(bytes.to_vec()));
             }
-            return Ok(out);
+            let blocks = block_metas.into_iter().zip(fetched).collect();
+            return Ok(WaveSourceBytes::SelectedStreaming { blocks, page_reqs });
         }
 
         // Full-page `_source` scan for this wave: batch-fetch all micro-blocks spanning `wave`!
@@ -3483,185 +4264,203 @@ impl VixDocsV4 {
         for (idx, bytes) in dict_indices.into_iter().zip(fetched_all) {
             let _ = self.shared.source_dicts[idx].set(Arc::new(bytes.to_vec()));
         }
+        Ok(WaveSourceBytes::Full {
+            fetched,
+            range_blocks,
+            page_blk_spans,
+        })
+    }
 
-        let decode_span = |expected_rows: usize,
-                           r_span: &Range<usize>,
-                           in_blk_start: usize,
-                           plain_dec: &mut Decompressor<'_>,
-                           dict_decs: &mut HashMap<u16, Decompressor<'_>>,
-                           scratch: &mut Vec<u8>|
-         -> Result<ArrayRef> {
-            if expected_rows == 0 {
-                return Ok(new_empty_array(if opts.utf8_as_view {
-                    &DataType::Utf8View
-                } else {
-                    &DataType::Utf8
-                }));
-            }
-            let mut all_offsets = Vec::with_capacity(expected_rows + 128);
-            all_offsets.push(0i32);
-            let mut all_data = Vec::with_capacity(expected_rows * 256);
-            for r_idx in r_span.clone() {
-                let sb = range_blocks[r_idx];
-                if sb.codec == SOURCE_CODEC_ZSTD1_DICT {
-                    if !dict_decs.contains_key(&sb.stripe_id) {
-                        let d = self
-                            .get_source_dict(sb.stripe_id as usize)?
-                            .ok_or_else(|| {
-                                VixError::Malformed("v4 missing stripe source dict".into())
-                            })?;
-                        dict_decs.insert(
-                            sb.stripe_id,
-                            Decompressor::with_dictionary(d)
-                                .map_err(|e| VixError::Malformed(format!("v4 dict dec: {e}")))?,
-                        );
+    fn decode_wave_source_page<'a>(
+        &'a self,
+        wsb: &WaveSourceBytes,
+        wi: usize,
+        utf8_as_view: bool,
+        plain_dec: &mut Decompressor<'_>,
+        dict_decs: &mut HashMap<u16, Decompressor<'a>>,
+        scratch: &mut Vec<u8>,
+    ) -> Result<ArrayRef> {
+        match wsb {
+            WaveSourceBytes::Eager(arrs) => Ok(Arc::clone(&arrs[wi])),
+            WaveSourceBytes::SelectedStreaming { blocks, page_reqs } => {
+                let reqs = &page_reqs[wi];
+                if reqs.is_empty() {
+                    return Ok(new_empty_array(if utf8_as_view {
+                        &DataType::Utf8View
+                    } else {
+                        &DataType::Utf8
+                    }));
+                }
+                // Stream decoded rows micro-block by micro-block (64 rows at a time) directly
+                // into an Arrow builder so we never hold a full-page `Vec<String>` alongside
+                // the final `StringArray`/`StringViewArray` (cuts transient peak in half).
+                let mut str_builder = (!utf8_as_view)
+                    .then(|| StringBuilder::with_capacity(reqs.len(), reqs.len().saturating_mul(256)));
+                let mut view_builder =
+                    utf8_as_view.then(|| StringViewBuilder::with_capacity(reqs.len()));
+                let mut pos = 0usize;
+                while pos < reqs.len() {
+                    let slot = reqs[pos].0;
+                    let mut end = pos + 1;
+                    while end < reqs.len() && reqs[end].0 == slot {
+                        end += 1;
                     }
-                    let dec = dict_decs.get_mut(&sb.stripe_id).unwrap();
-                    append_source_micro_block_all(
-                        &fetched[r_idx],
-                        sb.raw_len,
-                        sb.codec,
-                        dec,
-                        scratch,
-                        &mut all_offsets,
-                        &mut all_data,
-                    )?;
+                    let in_rows: Vec<usize> = reqs[pos..end].iter().map(|&(_, r)| r).collect();
+                    let (sb, bytes) = &blocks[slot];
+                    let decoded = if sb.codec == SOURCE_CODEC_ZSTD1_DICT {
+                        let dec = match dict_decs.entry(sb.stripe_id) {
+                            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                let d = self
+                                    .get_source_dict(sb.stripe_id as usize)?
+                                    .ok_or_else(|| {
+                                        VixError::Malformed("v4 missing stripe source dict".into())
+                                    })?;
+                                e.insert(
+                                    Decompressor::with_dictionary(d).map_err(|err| {
+                                        VixError::Malformed(format!("v4 dict dec: {err}"))
+                                    })?,
+                                )
+                            }
+                        };
+                        decode_source_micro_block_rows(
+                            bytes, sb.raw_len, sb.codec, &in_rows, dec, scratch,
+                        )?
+                    } else {
+                        decode_source_micro_block_rows(
+                            bytes, sb.raw_len, sb.codec, &in_rows, plain_dec, scratch,
+                        )?
+                    };
+                    if let Some(b) = str_builder.as_mut() {
+                        for s in &decoded {
+                            b.append_value(s);
+                        }
+                    } else if let Some(b) = view_builder.as_mut() {
+                        for s in &decoded {
+                            b.append_value(s);
+                        }
+                    }
+                    pos = end;
+                }
+                if let Some(mut b) = view_builder {
+                    Ok(Arc::new(b.finish()) as ArrayRef)
                 } else {
-                    append_source_micro_block_all(
-                        &fetched[r_idx],
-                        sb.raw_len,
-                        sb.codec,
-                        plain_dec,
-                        scratch,
-                        &mut all_offsets,
-                        &mut all_data,
-                    )?;
-                };
+                    Ok(Arc::new(str_builder.unwrap().finish()) as ArrayRef)
+                }
             }
-            if in_blk_start + expected_rows + 1 > all_offsets.len() {
-                return Err(VixError::Malformed(format!(
-                    "v4 source micro-blocks decoded {} rows, expected at least {}",
-                    all_offsets.len().saturating_sub(1),
-                    in_blk_start + expected_rows
-                )));
-            }
-            if !opts.utf8_as_view {
-                if in_blk_start == 0 && all_offsets.len() == expected_rows + 1 {
+            WaveSourceBytes::Full {
+                fetched,
+                range_blocks,
+                page_blk_spans,
+            } => {
+                let (expected_rows, ref r_span, in_blk_start) = page_blk_spans[wi];
+                if expected_rows == 0 {
+                    return Ok(new_empty_array(if utf8_as_view {
+                        &DataType::Utf8View
+                    } else {
+                        &DataType::Utf8
+                    }));
+                }
+                let mut all_offsets = Vec::with_capacity(expected_rows + 128);
+                all_offsets.push(0i32);
+                let mut all_data = Vec::with_capacity(expected_rows * 256);
+                for r_idx in r_span.clone() {
+                    let sb = range_blocks[r_idx];
+                    if sb.codec == SOURCE_CODEC_ZSTD1_DICT {
+                        let dec = match dict_decs.entry(sb.stripe_id) {
+                            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                let d = self
+                                    .get_source_dict(sb.stripe_id as usize)?
+                                    .ok_or_else(|| {
+                                        VixError::Malformed("v4 missing stripe source dict".into())
+                                    })?;
+                                e.insert(
+                                    Decompressor::with_dictionary(d).map_err(|err| {
+                                        VixError::Malformed(format!("v4 dict dec: {err}"))
+                                    })?,
+                                )
+                            }
+                        };
+                        append_source_micro_block_all(
+                            &fetched[r_idx],
+                            sb.raw_len,
+                            sb.codec,
+                            dec,
+                            scratch,
+                            &mut all_offsets,
+                            &mut all_data,
+                        )?;
+                    } else {
+                        append_source_micro_block_all(
+                            &fetched[r_idx],
+                            sb.raw_len,
+                            sb.codec,
+                            plain_dec,
+                            scratch,
+                            &mut all_offsets,
+                            &mut all_data,
+                        )?;
+                    }
+                }
+                if in_blk_start + expected_rows + 1 > all_offsets.len() {
+                    return Err(VixError::Malformed(format!(
+                        "v4 source micro-blocks decoded {} rows, expected at least {}",
+                        all_offsets.len().saturating_sub(1),
+                        in_blk_start + expected_rows
+                    )));
+                }
+                if !utf8_as_view {
+                    if in_blk_start == 0 && all_offsets.len() == expected_rows + 1 {
+                        let arr = unsafe {
+                            StringArray::new_unchecked(
+                                OffsetBuffer::new_unchecked(ScalarBuffer::from(all_offsets)),
+                                Buffer::from_vec(all_data),
+                                None,
+                            )
+                        };
+                        return Ok(Arc::new(arr) as ArrayRef);
+                    }
+                    let base_off = all_offsets[in_blk_start];
+                    let end_off = all_offsets[in_blk_start + expected_rows];
+                    let mut sliced_offsets = Vec::with_capacity(expected_rows + 1);
+                    for &o in &all_offsets[in_blk_start..=in_blk_start + expected_rows] {
+                        sliced_offsets.push(o - base_off);
+                    }
+                    let sliced_data = all_data[base_off as usize..end_off as usize].to_vec();
                     let arr = unsafe {
                         StringArray::new_unchecked(
-                            OffsetBuffer::new_unchecked(ScalarBuffer::from(all_offsets)),
-                            Buffer::from_vec(all_data),
+                            OffsetBuffer::new_unchecked(ScalarBuffer::from(sliced_offsets)),
+                            Buffer::from_vec(sliced_data),
                             None,
                         )
                     };
                     return Ok(Arc::new(arr) as ArrayRef);
                 }
-                let base_off = all_offsets[in_blk_start];
-                let end_off = all_offsets[in_blk_start + expected_rows];
-                let mut sliced_offsets = Vec::with_capacity(expected_rows + 1);
-                for &o in &all_offsets[in_blk_start..=in_blk_start + expected_rows] {
-                    sliced_offsets.push(o - base_off);
-                }
-                let sliced_data = all_data[base_off as usize..end_off as usize].to_vec();
-                let arr = unsafe {
-                    StringArray::new_unchecked(
-                        OffsetBuffer::new_unchecked(ScalarBuffer::from(sliced_offsets)),
-                        Buffer::from_vec(sliced_data),
-                        None,
-                    )
-                };
-                return Ok(Arc::new(arr) as ArrayRef);
-            }
-            let data_buf = Buffer::from_vec(all_data);
-            let data_slice = data_buf.as_slice();
-            let mut views = Vec::with_capacity(expected_rows);
-            let mut any_external = false;
-            for row_i in in_blk_start..in_blk_start + expected_rows {
-                let s = all_offsets[row_i] as usize;
-                let e = all_offsets[row_i + 1] as usize;
-                let slice = &data_slice[s..e];
-                if slice.len() > 12 {
-                    any_external = true;
-                }
-                views.push(make_view(slice, 0, s as u32));
-            }
-            let buffers = if any_external {
-                vec![data_buf]
-            } else {
-                Vec::new()
-            };
-            let arr = unsafe {
-                StringViewArray::new_unchecked(ScalarBuffer::from(views), buffers.into(), None)
-            };
-            Ok(Arc::new(arr) as ArrayRef)
-        };
-
-        let threads = resolve_threads(opts.decode_threads).min(wave.len().max(1));
-        if threads <= 1 || wave.len() < 4 {
-            let mut plain_dec = Decompressor::new()
-                .map_err(|e| VixError::Malformed(format!("v4 zstd dec: {e}")))?;
-            let mut dict_decs: HashMap<u16, Decompressor<'_>> = HashMap::new();
-            let mut scratch = Vec::with_capacity(256 * 1024);
-            let mut out = Vec::with_capacity(wave.len());
-            for &(expected_rows, ref r_span, in_blk_start) in &page_blk_spans {
-                out.push(decode_span(
-                    expected_rows,
-                    r_span,
-                    in_blk_start,
-                    &mut plain_dec,
-                    &mut dict_decs,
-                    &mut scratch,
-                )?);
-            }
-            return Ok(out);
-        }
-        let per_t = wave.len().div_ceil(threads);
-        let mut out: Vec<Option<ArrayRef>> = vec![None; wave.len()];
-        std::thread::scope(|s| -> Result<()> {
-            let mut handles = Vec::new();
-            let dec_ref = &decode_span;
-            for t in 0..threads {
-                let lo = t * per_t;
-                if lo >= wave.len() {
-                    break;
-                }
-                let hi = (lo + per_t).min(wave.len());
-                let spans = &page_blk_spans[lo..hi];
-                handles.push(s.spawn(move || -> Result<Vec<(usize, ArrayRef)>> {
-                    let mut plain_dec = Decompressor::new()
-                        .map_err(|e| VixError::Malformed(format!("v4 zstd dec: {e}")))?;
-                    let mut dict_decs: HashMap<u16, Decompressor<'_>> = HashMap::new();
-                    let mut scratch = Vec::with_capacity(256 * 1024);
-                    let mut local = Vec::with_capacity(hi - lo);
-                    for (rel, &(expected_rows, ref r_span, in_blk_start)) in
-                        spans.iter().enumerate()
-                    {
-                        local.push((
-                            lo + rel,
-                            dec_ref(
-                                expected_rows,
-                                r_span,
-                                in_blk_start,
-                                &mut plain_dec,
-                                &mut dict_decs,
-                                &mut scratch,
-                            )?,
-                        ));
+                let data_buf = Buffer::from_vec(all_data);
+                let data_slice = data_buf.as_slice();
+                let mut views = Vec::with_capacity(expected_rows);
+                let mut any_external = false;
+                for row_i in in_blk_start..in_blk_start + expected_rows {
+                    let s = all_offsets[row_i] as usize;
+                    let e = all_offsets[row_i + 1] as usize;
+                    let slice = &data_slice[s..e];
+                    if slice.len() > 12 {
+                        any_external = true;
                     }
-                    Ok(local)
-                }));
-            }
-            for h in handles {
-                for (wi, arr) in h
-                    .join()
-                    .map_err(|_| VixError::Malformed("v4 full source decode panic".into()))??
-                {
-                    out[wi] = Some(arr);
+                    views.push(make_view(slice, 0, s as u32));
                 }
+                let buffers = if any_external {
+                    vec![data_buf]
+                } else {
+                    Vec::new()
+                };
+                let arr = unsafe {
+                    StringViewArray::new_unchecked(ScalarBuffer::from(views), buffers.into(), None)
+                };
+                Ok(Arc::new(arr) as ArrayRef)
             }
-            Ok(())
-        })?;
-        Ok(out.into_iter().map(|a| a.unwrap()).collect())
+        }
     }
 
     /// Zero-allocation contiguous row-range scan: full interior pages decode directly
@@ -3743,6 +4542,7 @@ impl VixDocsV4 {
             timestamp_filter,
             column_bounds,
             str_predicates,
+            None,
             opts,
             None,
             on_batch,
