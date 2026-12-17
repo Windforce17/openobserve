@@ -374,6 +374,13 @@ impl crate::VixReadOperation for ResidualReadOperation {
     fn reserve_io(&self, bytes: usize) -> Result<Option<Arc<dyn Send + Sync>>> {
         Ok(Some(Arc::new(self.reserve(bytes)?)))
     }
+
+    fn acquire_decode_permit(&self) -> Result<Option<Box<dyn Send + Sync>>> {
+        match &self.parent {
+            Some(parent) => parent.acquire_decode_permit(),
+            None => Ok(None),
+        }
+    }
 }
 
 /// Temporary query ownership stays admitted until its value is discarded.
@@ -6394,8 +6401,12 @@ impl VixReader {
         let mut leaves = self.query_vec::<Admitted<Vec<u64>>>(flat.value.len())?;
         let mut composites = self.query_vec::<(&VixQuery, usize)>(flat.value.len())?;
         let mut points = self.query_vec::<&VixQuery>(flat.value.len())?;
+        let mut point_ors = self.query_vec::<&[VixQuery]>(flat.value.len())?;
         let mut tokens = self.query_vec::<(&[u8], usize)>(flat.value.len())?;
         let mut scans = self.query_vec::<(&VixQuery, usize)>(flat.value.len())?;
+        const MAX_LIFTED_OR_ARMS: usize = 64;
+        const MAX_TOTAL_LIFTED_OR_ARMS: usize = 128;
+        let mut total_lifted_or_arms = 0usize;
         for &(sub, scope_index) in flat.value.iter() {
             check_read_cancelled()?;
             match sub {
@@ -6404,6 +6415,20 @@ impl VixReader {
                 VixQuery::Exact { .. } | VixQuery::KeyExists { .. } => points.push(sub)?,
                 VixQuery::TokenAnyField { token } => {
                     tokens.push((token.as_slice(), scope_index))?
+                }
+                VixQuery::Or(arms)
+                    if !arms.is_empty()
+                        && arms.len() <= MAX_LIFTED_OR_ARMS
+                        && total_lifted_or_arms + arms.len() <= MAX_TOTAL_LIFTED_OR_ARMS
+                        && arms.iter().all(|arm| {
+                            matches!(
+                                arm,
+                                VixQuery::Exact { field, .. } if self.field_id(field).is_some()
+                            )
+                        }) =>
+                {
+                    total_lifted_or_arms += arms.len();
+                    point_ors.push(arms.as_slice())?;
                 }
                 VixQuery::And(_)
                 | VixQuery::Or(_)
@@ -6421,6 +6446,11 @@ impl VixReader {
         // out in ONE block fetch. A large token plan (an unscoped match_all
         // over a wide schema reads a block per field) keeps the points-first
         // order, so a missing selective point still spares all of it.
+        // Small pure-`Exact` `Or` children (e.g. SQL `IN (...)` or numeric
+        // tag/string `Or([Exact, Exact])`) participate in the same dictionary
+        // wave and join `leaves` so `intersect_leaves` ranks them by exact
+        // `doc_count` alongside `Exact` leaves; large `Or` plans stay
+        // points-first so an absent `Exact` leaf spares their dict IO.
         let point_count = points.value.len();
         let mut point_keys = self.query_vec::<&[u8]>(point_count)?;
         let mut point_fids = self.query_vec::<u16>(point_count)?;
@@ -6440,6 +6470,30 @@ impl VixReader {
         }
         point_fields.value.sort_unstable();
         point_fields.value.dedup();
+
+        let mut or_keys = self.query_vec::<&[u8]>(total_lifted_or_arms)?;
+        let mut or_fids = self.query_vec::<u16>(total_lifted_or_arms)?;
+        let mut or_fields = self.query_vec::<u16>(total_lifted_or_arms)?;
+        let mut or_spans = self.query_vec::<std::ops::Range<usize>>(point_ors.value.len())?;
+        for arms in point_ors.value.iter() {
+            let start = or_keys.value.len();
+            for arm in *arms {
+                check_read_cancelled()?;
+                let VixQuery::Exact { field, token } = arm else {
+                    unreachable!("point_ors hold Exact arms only")
+                };
+                let fid = self.require_field_id(field)?;
+                or_keys.push(token.as_slice())?;
+                or_fids.push(fid)?;
+                or_fields.push(fid)?;
+            }
+            or_spans.push(start..or_keys.value.len())?;
+        }
+        or_fields.value.sort_unstable();
+        or_fields.value.dedup();
+        let or_arm_count = or_keys.value.len();
+        let or_admit = |arm: usize, fid: u16| or_fids.value[arm] == fid;
+
         let mut token_keys = self.query_vec::<&[u8]>(tokens.value.len())?;
         let mut token_fields = self.query_vec::<u16>(0)?;
         let mut broad = false;
@@ -6466,68 +6520,210 @@ impl VixReader {
             None => true,
             Some(fids) => fids.binary_search(&fid).is_ok(),
         };
-        let merged = point_count > 0
-            && !tokens.value.is_empty()
-            && self.planned_point_bytes(
+        let token_bytes = if !tokens.value.is_empty() && (point_count > 0 || or_arm_count > 0) {
+            self.planned_point_bytes(
                 &token_keys.value,
                 &token_fields.value,
                 broad,
                 &token_admit,
                 MERGED_POINT_WAVE_MAX_BYTES,
-            )? <= MERGED_POINT_WAVE_MAX_BYTES;
-        if merged {
-            let mut keys = self.query_vec::<&[u8]>(point_count + tokens.value.len())?;
-            for &key in point_keys.value.iter().chain(token_keys.value.iter()) {
+            )?
+        } else {
+            0
+        };
+        let or_bytes = if point_count > 0 && or_arm_count > 0 {
+            self.planned_point_bytes(
+                &or_keys.value,
+                &or_fields.value,
+                false,
+                &or_admit,
+                MERGED_POINT_WAVE_MAX_BYTES,
+            )?
+        } else {
+            0
+        };
+        let merge_tokens =
+            point_count > 0 && !tokens.value.is_empty() && token_bytes <= MERGED_POINT_WAVE_MAX_BYTES;
+        let merge_ors = point_count > 0
+            && or_arm_count > 0
+            && or_bytes.saturating_add(if merge_tokens { token_bytes } else { 0 })
+                <= MERGED_POINT_WAVE_MAX_BYTES;
+        let merge_tokens_with_ors = point_count == 0
+            && or_arm_count > 0
+            && !tokens.value.is_empty()
+            && token_bytes <= MERGED_POINT_WAVE_MAX_BYTES;
+
+        let push_resolved_ors = |resolved_arms: &[Admitted<Vec<u64>>],
+                                 leaves: &mut Admitted<Vec<Admitted<Vec<u64>>>>|
+         -> Result<bool> {
+            for span in or_spans.value.iter() {
+                let total: usize = resolved_arms[span.clone()]
+                    .iter()
+                    .map(|ords| ords.value.len())
+                    .sum();
+                if total == 0 {
+                    return Ok(false);
+                }
+                let mut merged_ords = self.query_vec::<u64>(total)?;
+                for arm_ords in &resolved_arms[span.clone()] {
+                    for &ord in &arm_ords.value {
+                        merged_ords.push(ord)?;
+                    }
+                }
+                merged_ords.value.sort_unstable();
+                merged_ords.value.dedup();
+                leaves.push(merged_ords)?;
+            }
+            Ok(true)
+        };
+
+        let mut ors_done = or_arm_count == 0;
+        let mut tokens_done = tokens.value.is_empty();
+
+        if point_count > 0 && (merge_tokens || merge_ors) {
+            let tok_len = if merge_tokens { tokens.value.len() } else { 0 };
+            let or_len = if merge_ors { or_arm_count } else { 0 };
+            let mut keys = self.query_vec::<&[u8]>(point_count + or_len + tok_len)?;
+            for &key in point_keys.value.iter() {
                 keys.push(key)?;
             }
-            let mut fields =
-                self.query_vec::<u16>(point_fields.value.len() + token_fields.value.len())?;
-            for &fid in point_fields.value.iter().chain(token_fields.value.iter()) {
+            if merge_ors {
+                for &key in or_keys.value.iter() {
+                    keys.push(key)?;
+                }
+            }
+            if merge_tokens {
+                for &key in token_keys.value.iter() {
+                    keys.push(key)?;
+                }
+            }
+            let field_cap = point_fields.value.len()
+                + if merge_ors { or_fields.value.len() } else { 0 }
+                + if merge_tokens { token_fields.value.len() } else { 0 };
+            let mut fields = self.query_vec::<u16>(field_cap)?;
+            for &fid in point_fields.value.iter() {
                 fields.push(fid)?;
+            }
+            if merge_ors {
+                for &fid in or_fields.value.iter() {
+                    fields.push(fid)?;
+                }
+            }
+            if merge_tokens {
+                for &fid in token_fields.value.iter() {
+                    fields.push(fid)?;
+                }
             }
             fields.value.sort_unstable();
             fields.value.dedup();
-            let resolved =
-                self.resolve_points_in(&keys.value, &fields.value, broad, |leaf, fid| match leaf
-                    .checked_sub(point_count)
-                {
-                    None => point_fids.value[leaf] == fid,
-                    Some(token) => token_admit(token, fid),
-                })?;
+            let resolved = self.resolve_points_in(
+                &keys.value,
+                &fields.value,
+                merge_tokens && broad,
+                |leaf, fid| {
+                    if leaf < point_count {
+                        point_fids.value[leaf] == fid
+                    } else if leaf < point_count + or_len {
+                        or_admit(leaf - point_count, fid)
+                    } else {
+                        token_admit(leaf - point_count - or_len, fid)
+                    }
+                },
+            )?;
+            let mut resolved_iter = resolved.value.into_iter();
+            for ordinals in resolved_iter.by_ref().take(point_count) {
+                if ordinals.value.is_empty() {
+                    return Ok(BooleanBuffer::new_unset(len));
+                }
+                leaves.push(ordinals)?;
+            }
+            if merge_ors {
+                let mut resolved_ors = self.query_vec::<Admitted<Vec<u64>>>(or_len)?;
+                for ordinals in resolved_iter.by_ref().take(or_len) {
+                    resolved_ors.push(ordinals)?;
+                }
+                if !push_resolved_ors(&resolved_ors.value, &mut leaves)? {
+                    return Ok(BooleanBuffer::new_unset(len));
+                }
+                ors_done = true;
+            }
+            if merge_tokens {
+                for ordinals in resolved_iter {
+                    if ordinals.value.is_empty() {
+                        return Ok(BooleanBuffer::new_unset(len));
+                    }
+                    leaves.push(ordinals)?;
+                }
+                tokens_done = true;
+            }
+        } else if point_count > 0 {
+            let resolved = self.resolve_points_in(
+                &point_keys.value,
+                &point_fields.value,
+                false,
+                |leaf, fid| point_fids.value[leaf] == fid,
+            )?;
             for ordinals in resolved.value {
                 if ordinals.value.is_empty() {
                     return Ok(BooleanBuffer::new_unset(len));
                 }
                 leaves.push(ordinals)?;
             }
-        } else {
-            if point_count > 0 {
+        }
+
+        if !ors_done {
+            if merge_tokens_with_ors {
+                let mut keys = self.query_vec::<&[u8]>(or_arm_count + tokens.value.len())?;
+                for &key in or_keys.value.iter().chain(token_keys.value.iter()) {
+                    keys.push(key)?;
+                }
+                let mut fields =
+                    self.query_vec::<u16>(or_fields.value.len() + token_fields.value.len())?;
+                for &fid in or_fields.value.iter().chain(token_fields.value.iter()) {
+                    fields.push(fid)?;
+                }
+                fields.value.sort_unstable();
+                fields.value.dedup();
                 let resolved = self.resolve_points_in(
-                    &point_keys.value,
-                    &point_fields.value,
-                    false,
-                    |leaf, fid| point_fids.value[leaf] == fid,
+                    &keys.value,
+                    &fields.value,
+                    broad,
+                    |leaf, fid| match leaf.checked_sub(or_arm_count) {
+                        None => or_admit(leaf, fid),
+                        Some(token) => token_admit(token, fid),
+                    },
                 )?;
-                for ordinals in resolved.value {
+                if !push_resolved_ors(&resolved.value[..or_arm_count], &mut leaves)? {
+                    return Ok(BooleanBuffer::new_unset(len));
+                }
+                for ordinals in resolved.value.into_iter().skip(or_arm_count) {
                     if ordinals.value.is_empty() {
                         return Ok(BooleanBuffer::new_unset(len));
                     }
                     leaves.push(ordinals)?;
+                }
+                tokens_done = true;
+            } else {
+                let resolved =
+                    self.resolve_points_in(&or_keys.value, &or_fields.value, false, or_admit)?;
+                if !push_resolved_ors(&resolved.value, &mut leaves)? {
+                    return Ok(BooleanBuffer::new_unset(len));
                 }
             }
-            if !tokens.value.is_empty() {
-                let resolved = self.resolve_points_in(
-                    &token_keys.value,
-                    &token_fields.value,
-                    broad,
-                    token_admit,
-                )?;
-                for ordinals in resolved.value {
-                    if ordinals.value.is_empty() {
-                        return Ok(BooleanBuffer::new_unset(len));
-                    }
-                    leaves.push(ordinals)?;
+        }
+
+        if !tokens_done {
+            let resolved = self.resolve_points_in(
+                &token_keys.value,
+                &token_fields.value,
+                broad,
+                token_admit,
+            )?;
+            for ordinals in resolved.value {
+                if ordinals.value.is_empty() {
+                    return Ok(BooleanBuffer::new_unset(len));
                 }
+                leaves.push(ordinals)?;
             }
         }
         // wave 2: prefix / regex / fuzzy / contains walk dictionary ranges —
@@ -8220,10 +8416,8 @@ impl VixReader {
         #[cfg(test)]
         contains_any_tests::postings_union();
         let len = self.row_count as usize;
-        let mut builder = BooleanBufferBuilder::new(len);
-        builder.append_n(len, false);
         if ordinals.is_empty() {
-            return Ok(builder.finish());
+            return Ok(BooleanBuffer::new_unset(len));
         }
         for &ordinal in &ordinals {
             if ordinal >= self.term_count {
@@ -8238,6 +8432,8 @@ impl VixReader {
             ordinals.dedup();
             return v2.postings_union_into(&ordinals, allow_dense_shortcut);
         }
+        let mut builder = BooleanBufferBuilder::new(len);
+        builder.append_n(len, false);
         let terms_blob = self
             .terms_blob
             .as_ref()

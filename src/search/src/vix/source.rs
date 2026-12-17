@@ -317,6 +317,10 @@ impl vortex_index::VixReadOperation for ReadOperation {
         }
         Ok(())
     }
+    fn acquire_decode_permit(&self) -> vortex_index::Result<Option<Box<dyn Send + Sync>>> {
+        let permit = DECODE_GATE.acquire(&|| self.is_cancelled())?;
+        Ok(Some(Box::new(permit)))
+    }
 }
 
 pub(crate) struct ReadOperationGuard(Arc<ReadOperation>);
@@ -594,6 +598,63 @@ impl Drop for BytePermit {
         }
     }
 }
+
+/// Process-wide CPU concurrency gate for heavy in-memory posting decode and
+/// intersection. Sized directly to `cfg.limit.cpu_num` (cgroup-aware) so high
+/// IO evaluation concurrency (`ZO_VIX_SEARCH_CONCURRENCY`) keeps object-store
+/// reads in flight without running hundreds of concurrent decoders on a small
+/// CPU pool.
+struct DecodeGate {
+    limit: usize,
+    used: parking_lot::Mutex<usize>,
+    released: parking_lot::Condvar,
+}
+
+struct DecodePermit {
+    gate: Arc<DecodeGate>,
+}
+
+impl Drop for DecodePermit {
+    fn drop(&mut self) {
+        let mut used = self.gate.used.lock();
+        *used = used.saturating_sub(1);
+        self.gate.released.notify_one();
+    }
+}
+
+impl DecodeGate {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            limit: limit.max(1),
+            used: parking_lot::Mutex::new(0),
+            released: parking_lot::Condvar::new(),
+        })
+    }
+
+    fn acquire(
+        self: &Arc<Self>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> vortex_index::Result<DecodePermit> {
+        let mut used = self.used.lock();
+        loop {
+            if cancelled() {
+                return Err(vortex_index::VixError::Cancelled);
+            }
+            if *used < self.limit {
+                *used += 1;
+                return Ok(DecodePermit {
+                    gate: Arc::clone(self),
+                });
+            }
+            let _ = self
+                .released
+                .wait_for(&mut used, Duration::from_millis(50));
+        }
+    }
+}
+
+static DECODE_GATE: LazyLock<Arc<DecodeGate>> =
+    LazyLock::new(|| DecodeGate::new(config::get_config().limit.cpu_num.max(1)));
 
 /// Index evaluation (`search`, KiB-sized point reads) and the DataFusion docs
 /// scan (`scan`, multi-MiB batches) hold separate FIFO byte gates: queued
@@ -2784,5 +2845,49 @@ mod tests {
         inner.cancelled().await;
         assert!(inner.is_cancelled());
         assert!(!outer.is_cancelled());
+    }
+
+    #[test]
+    fn decode_gate_bounds_concurrency_and_honors_cancellation() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        let gate = DecodeGate::new(2);
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+
+        std::thread::scope(|s| {
+            for _ in 0..12 {
+                let gate = Arc::clone(&gate);
+                let active = Arc::clone(&active);
+                let peak = Arc::clone(&peak);
+                s.spawn(move || {
+                    let _permit = gate.acquire(&|| false).unwrap();
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(cur, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(5));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        assert!(peak.load(Ordering::SeqCst) <= 2);
+        assert!(peak.load(Ordering::SeqCst) >= 1);
+        assert_eq!(*gate.used.lock(), 0);
+
+        // Cancellation unblocks a waiting acquirer without leaking a permit.
+        let p1 = gate.acquire(&|| false).unwrap();
+        let p2 = gate.acquire(&|| false).unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let c_flag = Arc::clone(&cancelled);
+        let gate_waiter = Arc::clone(&gate);
+        let waiter = std::thread::spawn(move || {
+            gate_waiter.acquire(&|| c_flag.load(Ordering::SeqCst))
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        cancelled.store(true, Ordering::SeqCst);
+        let res = waiter.join().unwrap();
+        assert!(matches!(res, Err(vortex_index::VixError::Cancelled)));
+        drop(p1);
+        drop(p2);
+        assert_eq!(*gate.used.lock(), 0);
     }
 }

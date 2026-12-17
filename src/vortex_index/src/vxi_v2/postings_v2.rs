@@ -28,6 +28,7 @@
 
 use std::ops::Range;
 
+use arrow::buffer::BooleanBuffer;
 use bitpacking::{BitPacker, BitPacker4x};
 
 use super::{PLIST_V2_SKIP_BLOCKS, PLIST_V2_SKIP_DOCS};
@@ -40,6 +41,7 @@ pub const POSTING_CODEC_DENSE_ALL: u8 = 3;
 
 const BLOCK_LEN: usize = BitPacker4x::BLOCK_LEN; // 128
 pub const BITSET_CHUNK_ROWS: usize = 65_536;
+const BITSET_CHUNK_WORDS: usize = BITSET_CHUNK_ROWS / 64; // 1,024 u64 words per 64K chunk
 
 /// One 4,096-doc skip boundary inside a `BitPack4xSkip` / `ComplementBitPack4xSkip` stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -635,6 +637,613 @@ pub fn decode_posting_v2_all(data: &[u8], row_count: u32) -> Result<Vec<u32>> {
                 }
             }
             Ok(out)
+        }
+    }
+}
+
+/// If `data` is a `ComplementBitPack4xSkip` payload, return its stored absent-ID count in O(1)
+/// without allocating the skip table, allowing callers to reserve exact memory before decoding.
+pub fn posting_v2_complement_len(data: &[u8]) -> Option<u32> {
+    if data.len() >= 5 && data[0] == POSTING_CODEC_COMPLEMENT_BITPACK_SKIP {
+        Some(u32::from_le_bytes(data[1..5].try_into().unwrap()))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn mask_tail_word(bits: &mut [u64], row_count: usize) {
+    let used_words = row_count.div_ceil(64);
+    if used_words < bits.len() {
+        bits[used_words..].fill(0);
+    }
+    let rem = row_count & 63;
+    if rem != 0 && used_words > 0 && used_words <= bits.len() {
+        bits[used_words - 1] &= (1u64 << rem) - 1;
+    }
+}
+
+#[inline]
+fn set_bit_range(bits: &mut [u64], lo: usize, hi: usize) {
+    if lo >= hi {
+        return;
+    }
+    let w_lo = lo >> 6;
+    let w_hi = (hi - 1) >> 6;
+    let lo_mask = u64::MAX << (lo & 63);
+    let hi_bits = ((hi - 1) & 63) + 1;
+    let hi_mask = if hi_bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << hi_bits) - 1
+    };
+    if w_lo == w_hi {
+        bits[w_lo] |= lo_mask & hi_mask;
+    } else {
+        bits[w_lo] |= lo_mask;
+        if w_lo + 1 < w_hi {
+            bits[w_lo + 1..w_hi].fill(u64::MAX);
+        }
+        bits[w_hi] |= hi_mask;
+    }
+}
+
+#[inline]
+fn clear_bit_range(bits: &mut [u64], lo: usize, hi: usize) {
+    if lo >= hi {
+        return;
+    }
+    let w_lo = lo >> 6;
+    let w_hi = (hi - 1) >> 6;
+    let lo_mask = u64::MAX << (lo & 63);
+    let hi_bits = ((hi - 1) & 63) + 1;
+    let hi_mask = if hi_bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << hi_bits) - 1
+    };
+    if w_lo == w_hi {
+        bits[w_lo] &= !(lo_mask & hi_mask);
+    } else {
+        bits[w_lo] &= !lo_mask;
+        if w_lo + 1 < w_hi {
+            bits[w_lo + 1..w_hi].fill(0);
+        }
+        bits[w_hi] &= !hi_mask;
+    }
+}
+
+#[inline]
+fn or_masked_range(dst: &mut [u64], src: &[u64], lo: usize, hi: usize) {
+    if lo >= hi {
+        return;
+    }
+    let w_lo = lo >> 6;
+    let w_hi = (hi - 1) >> 6;
+    let lo_mask = u64::MAX << (lo & 63);
+    let hi_bits = ((hi - 1) & 63) + 1;
+    let hi_mask = if hi_bits == 64 {
+        u64::MAX
+    } else {
+        (1u64 << hi_bits) - 1
+    };
+    if w_lo == w_hi {
+        dst[w_lo] |= src[w_lo] & (lo_mask & hi_mask);
+    } else {
+        dst[w_lo] |= src[w_lo] & lo_mask;
+        for w in (w_lo + 1)..w_hi {
+            dst[w] |= src[w];
+        }
+        dst[w_hi] |= src[w_hi] & hi_mask;
+    }
+}
+
+#[inline]
+fn read_chunk_u64_le(bytes: &[u8], word_idx: usize) -> u64 {
+    let off = word_idx * 8;
+    if off + 8 <= bytes.len() {
+        u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap())
+    } else {
+        let mut buf = [0u8; 8];
+        let rem = bytes.len().saturating_sub(off);
+        buf[..rem].copy_from_slice(&bytes[off..off + rem]);
+        u64::from_le_bytes(buf)
+    }
+}
+
+fn for_each_bitpack_span(
+    data: &[u8],
+    row_count: u32,
+    list_count: u32,
+    blocks_start: usize,
+    skips: &[SkipEntry],
+    mut on_span: impl FnMut(&[u32]) -> Result<()>,
+) -> Result<()> {
+    if list_count > row_count {
+        return Err(VixError::Malformed(format!(
+            "plist_v2 list_count {list_count} exceeds row_count {row_count}"
+        )));
+    }
+    let mut span_buf = Vec::with_capacity(PLIST_V2_SKIP_DOCS.min(list_count as usize));
+    let num_spans = skips.len() + 1;
+    for span in 0..num_spans {
+        crate::source::check_read_cancelled()?;
+        let slice = span_slice(data, blocks_start, skips, span)?;
+        decode_skip_span(slice, span, list_count, skips, &mut span_buf)?;
+        for &d in &span_buf {
+            if d >= row_count {
+                return Err(VixError::Malformed("plist_v2 doc id OOB".into()));
+            }
+        }
+        on_span(&span_buf)?;
+    }
+    Ok(())
+}
+
+/// If `data` is a `ComplementBitPack4xSkip` payload with `list_count <= max_absent`,
+/// decode ONLY its sorted absent `doc_id`s without expanding `0..row_count`.
+pub fn decode_posting_v2_complement(
+    data: &[u8],
+    row_count: u32,
+    max_absent: usize,
+) -> Result<Option<Vec<u32>>> {
+    let header = parse_posting_v2_header(data)?;
+    let PostingV2Header::BitPackSkip {
+        complement: true,
+        list_count,
+        blocks_start,
+        skips,
+    } = header
+    else {
+        return Ok(None);
+    };
+    if list_count > row_count {
+        return Err(VixError::Malformed(format!(
+            "plist_v2 list_count {list_count} exceeds row_count {row_count}"
+        )));
+    }
+    if (list_count as usize) > max_absent {
+        return Ok(None);
+    }
+    let mut absent = Vec::with_capacity(list_count as usize);
+    for_each_bitpack_span(data, row_count, list_count, blocks_start, &skips, |span| {
+        absent.extend_from_slice(span);
+        Ok(())
+    })?;
+    Ok(Some(absent))
+}
+
+/// Stream a `plist_v2` posting directly into a `row_count`-bit `dst_bits` slice (`dst |= posting`)
+/// using at most one 4,096-doc scratch span (16 KiB) — zero full `Vec<u32>` materialization.
+pub fn union_posting_v2_into_bitset(
+    data: &[u8],
+    row_count: u32,
+    dst_bits: &mut [u64],
+) -> Result<()> {
+    let n_rows = row_count as usize;
+    if dst_bits.len() < n_rows.div_ceil(64) {
+        return Err(VixError::Malformed("plist_v2 target bitset too small".into()));
+    }
+    let header = parse_posting_v2_header(data)?;
+    match header {
+        PostingV2Header::DenseAll => {
+            let used_words = n_rows.div_ceil(64);
+            dst_bits[..used_words].fill(u64::MAX);
+            mask_tail_word(dst_bits, n_rows);
+            Ok(())
+        }
+        PostingV2Header::BitPackSkip {
+            complement: false,
+            list_count,
+            blocks_start,
+            skips,
+        } => for_each_bitpack_span(data, row_count, list_count, blocks_start, &skips, |span| {
+            for &d in span {
+                let i = d as usize;
+                dst_bits[i >> 6] |= 1u64 << (i & 63);
+            }
+            Ok(())
+        }),
+        PostingV2Header::BitPackSkip {
+            complement: true,
+            list_count,
+            blocks_start,
+            skips,
+        } => {
+            let mut prev = 0usize;
+            for_each_bitpack_span(data, row_count, list_count, blocks_start, &skips, |span| {
+                for &d in span {
+                    let idx = d as usize;
+                    if idx >= prev {
+                        set_bit_range(dst_bits, prev, idx);
+                        prev = idx + 1;
+                    }
+                }
+                Ok(())
+            })?;
+            set_bit_range(dst_bits, prev, n_rows);
+            Ok(())
+        }
+        PostingV2Header::ChunkedBitset {
+            row_count: hdr_rows,
+            chunk_tags,
+            chunk_offsets,
+            total_bytes,
+        } => {
+            if data.len() < total_bytes {
+                return Err(VixError::Malformed("plist_v2 bitset payload truncated".into()));
+            }
+            let effective_rows = hdr_rows.min(row_count) as usize;
+            for (c, &tag) in chunk_tags.iter().enumerate() {
+                if c.is_multiple_of(16) {
+                    crate::source::check_read_cancelled()?;
+                }
+                let chunk_lo = c * BITSET_CHUNK_ROWS;
+                if chunk_lo >= effective_rows {
+                    break;
+                }
+                let chunk_rows = BITSET_CHUNK_ROWS.min(effective_rows - chunk_lo);
+                let chunk_hi = chunk_lo + chunk_rows;
+                match tag {
+                    0 => {}
+                    1 => set_bit_range(dst_bits, chunk_lo, chunk_hi),
+                    2 => {
+                        let off = chunk_offsets[c];
+                        let nbytes = chunk_rows.div_ceil(8);
+                        let bits = data.get(off..off + nbytes).ok_or_else(|| {
+                            VixError::Malformed("plist_v2 bitset chunk OOB".into())
+                        })?;
+                        let word_base = c * BITSET_CHUNK_WORDS;
+                        let nwords = chunk_rows.div_ceil(64);
+                        let rem = chunk_rows & 63;
+                        for w in 0..nwords {
+                            let mut word = read_chunk_u64_le(bits, w);
+                            if rem != 0 && w + 1 == nwords {
+                                word &= (1u64 << rem) - 1;
+                            }
+                            dst_bits[word_base + w] |= word;
+                        }
+                    }
+                    _ => {
+                        return Err(VixError::Malformed(format!(
+                            "invalid bitset chunk tag {tag}"
+                        )));
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Stream-intersect a `plist_v2` posting IN-PLACE into `cand_bits` (`cand_bits &= posting`),
+/// returning the updated set-bit count. Zero `Vec<u32>` expansion and zero secondary bitmap.
+pub fn intersect_posting_v2_into_bitset(
+    data: &[u8],
+    row_count: u32,
+    cand_bits: &mut [u64],
+) -> Result<usize> {
+    let n_rows = row_count as usize;
+    let used_words = n_rows.div_ceil(64);
+    if cand_bits.len() < used_words {
+        return Err(VixError::Malformed("plist_v2 candidate bitset too small".into()));
+    }
+    let header = parse_posting_v2_header(data)?;
+    match header {
+        PostingV2Header::DenseAll => {}
+        PostingV2Header::BitPackSkip {
+            complement: true,
+            list_count,
+            blocks_start,
+            skips,
+        } => {
+            for_each_bitpack_span(data, row_count, list_count, blocks_start, &skips, |span| {
+                for &d in span {
+                    let i = d as usize;
+                    cand_bits[i >> 6] &= !(1u64 << (i & 63));
+                }
+                Ok(())
+            })?;
+        }
+        PostingV2Header::BitPackSkip {
+            complement: false,
+            list_count,
+            blocks_start,
+            skips,
+        } => {
+            let mut prev = 0usize;
+            for_each_bitpack_span(data, row_count, list_count, blocks_start, &skips, |span| {
+                for &d in span {
+                    let idx = d as usize;
+                    if idx >= prev {
+                        clear_bit_range(cand_bits, prev, idx);
+                        prev = idx + 1;
+                    }
+                }
+                Ok(())
+            })?;
+            clear_bit_range(cand_bits, prev, n_rows);
+        }
+        PostingV2Header::ChunkedBitset {
+            row_count: hdr_rows,
+            chunk_tags,
+            chunk_offsets,
+            total_bytes,
+        } => {
+            if data.len() < total_bytes {
+                return Err(VixError::Malformed("plist_v2 bitset payload truncated".into()));
+            }
+            let effective_rows = hdr_rows.min(row_count) as usize;
+            for (c, &tag) in chunk_tags.iter().enumerate() {
+                if c.is_multiple_of(16) {
+                    crate::source::check_read_cancelled()?;
+                }
+                let chunk_lo = c * BITSET_CHUNK_ROWS;
+                if chunk_lo >= effective_rows {
+                    break;
+                }
+                let chunk_rows = BITSET_CHUNK_ROWS.min(effective_rows - chunk_lo);
+                let chunk_hi = chunk_lo + chunk_rows;
+                match tag {
+                    0 => clear_bit_range(cand_bits, chunk_lo, chunk_hi),
+                    1 => {}
+                    2 => {
+                        let off = chunk_offsets[c];
+                        let nbytes = chunk_rows.div_ceil(8);
+                        let bits = data.get(off..off + nbytes).ok_or_else(|| {
+                            VixError::Malformed("plist_v2 bitset chunk OOB".into())
+                        })?;
+                        let word_base = c * BITSET_CHUNK_WORDS;
+                        let nwords = chunk_rows.div_ceil(64);
+                        let rem = chunk_rows & 63;
+                        for w in 0..nwords {
+                            let mut word = read_chunk_u64_le(bits, w);
+                            if rem != 0 && w + 1 == nwords {
+                                word &= (1u64 << rem) - 1;
+                            }
+                            cand_bits[word_base + w] &= word;
+                        }
+                    }
+                    _ => {
+                        return Err(VixError::Malformed(format!(
+                            "invalid bitset chunk tag {tag}"
+                        )));
+                    }
+                }
+            }
+            if effective_rows < n_rows {
+                clear_bit_range(cand_bits, effective_rows, n_rows);
+            }
+        }
+    }
+    mask_tail_word(cand_bits, n_rows);
+    Ok(cand_bits[..used_words]
+        .iter()
+        .map(|w| w.count_ones() as usize)
+        .sum())
+}
+
+/// Stream `next_bits |= cand_bits & posting` for one ordinal of a multi-ordinal leaf,
+/// using at most one 4,096-doc scratch span (16 KiB).
+pub fn intersect_posting_v2_or_into_bitset(
+    data: &[u8],
+    row_count: u32,
+    cand_bits: &[u64],
+    next_bits: &mut [u64],
+) -> Result<()> {
+    let n_rows = row_count as usize;
+    let used_words = n_rows.div_ceil(64);
+    if cand_bits.len() < used_words || next_bits.len() < used_words {
+        return Err(VixError::Malformed("plist_v2 bitset too small".into()));
+    }
+    let header = parse_posting_v2_header(data)?;
+    match header {
+        PostingV2Header::DenseAll => {
+            for (dst, &src) in next_bits[..used_words]
+                .iter_mut()
+                .zip(cand_bits[..used_words].iter())
+            {
+                *dst |= src;
+            }
+            Ok(())
+        }
+        PostingV2Header::BitPackSkip {
+            complement: false,
+            list_count,
+            blocks_start,
+            skips,
+        } => for_each_bitpack_span(data, row_count, list_count, blocks_start, &skips, |span| {
+            for &d in span {
+                let i = d as usize;
+                let mask = 1u64 << (i & 63);
+                if (cand_bits[i >> 6] & mask) != 0 {
+                    next_bits[i >> 6] |= mask;
+                }
+            }
+            Ok(())
+        }),
+        PostingV2Header::BitPackSkip {
+            complement: true,
+            list_count,
+            blocks_start,
+            skips,
+        } => {
+            let mut prev = 0usize;
+            for_each_bitpack_span(data, row_count, list_count, blocks_start, &skips, |span| {
+                for &d in span {
+                    let idx = d as usize;
+                    if idx >= prev {
+                        or_masked_range(next_bits, cand_bits, prev, idx);
+                        prev = idx + 1;
+                    }
+                }
+                Ok(())
+            })?;
+            or_masked_range(next_bits, cand_bits, prev, n_rows);
+            Ok(())
+        }
+        PostingV2Header::ChunkedBitset {
+            row_count: hdr_rows,
+            chunk_tags,
+            chunk_offsets,
+            total_bytes,
+        } => {
+            if data.len() < total_bytes {
+                return Err(VixError::Malformed("plist_v2 bitset payload truncated".into()));
+            }
+            let effective_rows = hdr_rows.min(row_count) as usize;
+            for (c, &tag) in chunk_tags.iter().enumerate() {
+                if c.is_multiple_of(16) {
+                    crate::source::check_read_cancelled()?;
+                }
+                let chunk_lo = c * BITSET_CHUNK_ROWS;
+                if chunk_lo >= effective_rows {
+                    break;
+                }
+                let chunk_rows = BITSET_CHUNK_ROWS.min(effective_rows - chunk_lo);
+                let chunk_hi = chunk_lo + chunk_rows;
+                match tag {
+                    0 => {}
+                    1 => or_masked_range(next_bits, cand_bits, chunk_lo, chunk_hi),
+                    2 => {
+                        let off = chunk_offsets[c];
+                        let nbytes = chunk_rows.div_ceil(8);
+                        let bits = data.get(off..off + nbytes).ok_or_else(|| {
+                            VixError::Malformed("plist_v2 bitset chunk OOB".into())
+                        })?;
+                        let word_base = c * BITSET_CHUNK_WORDS;
+                        let nwords = chunk_rows.div_ceil(64);
+                        let rem = chunk_rows & 63;
+                        for w in 0..nwords {
+                            let mut word = read_chunk_u64_le(bits, w);
+                            if rem != 0 && w + 1 == nwords {
+                                word &= (1u64 << rem) - 1;
+                            }
+                            next_bits[word_base + w] |= cand_bits[word_base + w] & word;
+                        }
+                    }
+                    _ => {
+                        return Err(VixError::Malformed(format!(
+                            "invalid bitset chunk tag {tag}"
+                        )));
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Count how many doc_ids in `data` are set in `filter` without materializing `Vec<u32>`.
+pub fn count_posting_v2_filtered(
+    data: &[u8],
+    row_count: u32,
+    filter: &BooleanBuffer,
+) -> Result<u64> {
+    let effective_len = (row_count as usize).min(filter.len());
+    let header = parse_posting_v2_header(data)?;
+    match header {
+        PostingV2Header::DenseAll => {
+            if effective_len == filter.len() {
+                Ok(filter.count_set_bits() as u64)
+            } else {
+                Ok(filter.slice(0, effective_len).count_set_bits() as u64)
+            }
+        }
+        PostingV2Header::BitPackSkip {
+            complement: false,
+            list_count,
+            blocks_start,
+            skips,
+        } => {
+            let mut hits = 0u64;
+            for_each_bitpack_span(data, row_count, list_count, blocks_start, &skips, |span| {
+                for &d in span {
+                    let idx = d as usize;
+                    if idx < effective_len && filter.value(idx) {
+                        hits += 1;
+                    }
+                }
+                Ok(())
+            })?;
+            Ok(hits)
+        }
+        PostingV2Header::BitPackSkip {
+            complement: true,
+            list_count,
+            blocks_start,
+            skips,
+        } => {
+            let total_filter = if effective_len == filter.len() {
+                filter.count_set_bits() as u64
+            } else {
+                filter.slice(0, effective_len).count_set_bits() as u64
+            };
+            let mut absent_hits = 0u64;
+            for_each_bitpack_span(data, row_count, list_count, blocks_start, &skips, |span| {
+                for &d in span {
+                    let idx = d as usize;
+                    if idx < effective_len && filter.value(idx) {
+                        absent_hits += 1;
+                    }
+                }
+                Ok(())
+            })?;
+            Ok(total_filter.saturating_sub(absent_hits))
+        }
+        PostingV2Header::ChunkedBitset {
+            row_count: hdr_rows,
+            chunk_tags,
+            chunk_offsets,
+            total_bytes,
+        } => {
+            if data.len() < total_bytes {
+                return Err(VixError::Malformed("plist_v2 bitset payload truncated".into()));
+            }
+            let lim = effective_len.min(hdr_rows as usize);
+            let mut hits = 0u64;
+            for (c, &tag) in chunk_tags.iter().enumerate() {
+                if c.is_multiple_of(16) {
+                    crate::source::check_read_cancelled()?;
+                }
+                let chunk_lo = c * BITSET_CHUNK_ROWS;
+                if chunk_lo >= lim {
+                    break;
+                }
+                let chunk_rows = BITSET_CHUNK_ROWS.min(lim - chunk_lo);
+                match tag {
+                    0 => {}
+                    1 => hits += filter.slice(chunk_lo, chunk_rows).count_set_bits() as u64,
+                    2 => {
+                        let off = chunk_offsets[c];
+                        let chunk_full_rows =
+                            BITSET_CHUNK_ROWS.min((hdr_rows as usize).saturating_sub(chunk_lo));
+                        let nbytes = chunk_full_rows.div_ceil(8);
+                        let bits = data.get(off..off + nbytes).ok_or_else(|| {
+                            VixError::Malformed("plist_v2 bitset chunk OOB".into())
+                        })?;
+                        let slice = filter.slice(chunk_lo, chunk_rows);
+                        let chunks = slice.bit_chunks();
+                        let mut w = 0usize;
+                        for fword in chunks.iter() {
+                            hits += u64::from((fword & read_chunk_u64_le(bits, w)).count_ones());
+                            w += 1;
+                        }
+                        let rem_len = chunks.remainder_len();
+                        if rem_len > 0 {
+                            let mask = (1u64 << rem_len) - 1;
+                            let word = read_chunk_u64_le(bits, w);
+                            hits += u64::from(((chunks.remainder_bits() & word) & mask).count_ones());
+                        }
+                    }
+                    _ => {
+                        return Err(VixError::Malformed(format!(
+                            "invalid bitset chunk tag {tag}"
+                        )));
+                    }
+                }
+            }
+            Ok(hits)
         }
     }
 }

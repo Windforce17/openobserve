@@ -113,6 +113,15 @@ pub trait VixReadOperation: Send + Sync {
             "operation does not own downstream conversion buffers".to_string(),
         ))
     }
+
+    /// Acquire a process-wide CPU-bound decode/intersect permit, polling
+    /// cancellation while waiting. Returns `Ok(None)` when the caller installs
+    /// no decode gate.
+    ///
+    /// Callers must never perform blocking IO while holding the returned permit.
+    fn acquire_decode_permit(&self) -> Result<Option<Box<dyn Send + Sync>>> {
+        Ok(None)
+    }
 }
 
 struct OwnedIoBytes<T> {
@@ -149,6 +158,10 @@ thread_local! {
     /// Windows prefetched for ONE ranged blob (identified by its footer
     /// state) by the operation running on this thread.
     static PREFETCHED: RefCell<Option<(usize, Arc<PrefetchedWindows>)>> = const { RefCell::new(None) };
+    /// True while the current thread holds a CPU-bound decode permit via
+    /// [`acquire_decode_permit`]. Guards against reentrant self-deadlock and
+    /// catches accidental blocking IO inside a decode section.
+    static HOLDING_DECODE_PERMIT: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Byte windows of one blob's object fetched ahead of the scans that need
@@ -559,6 +572,45 @@ pub(crate) fn current_reader_memory() -> Arc<crate::reader::ReaderMemory> {
         .unwrap_or_else(|| Arc::new(crate::reader::ReaderMemory::new()))
 }
 
+/// RAII guard for a CPU-bound posting decode/intersect permit.
+pub(crate) struct DecodePermitGuard {
+    _permit: Option<Box<dyn Send + Sync>>,
+    entered: bool,
+}
+
+impl Drop for DecodePermitGuard {
+    fn drop(&mut self) {
+        if self.entered {
+            HOLDING_DECODE_PERMIT.with(|slot| slot.set(false));
+        }
+    }
+}
+
+/// Acquire the current operation's CPU-bound decode/intersect permit (if any).
+/// Reentrant acquisition on the same thread is a no-op to prevent self-deadlock.
+pub(crate) fn acquire_decode_permit() -> Result<DecodePermitGuard> {
+    if HOLDING_DECODE_PERMIT.with(Cell::get) {
+        return Ok(DecodePermitGuard {
+            _permit: None,
+            entered: false,
+        });
+    }
+    let permit = match current_read_operation() {
+        Some(op) => op.acquire_decode_permit()?,
+        None => None,
+    };
+    HOLDING_DECODE_PERMIT.with(|slot| slot.set(true));
+    Ok(DecodePermitGuard {
+        _permit: permit,
+        entered: true,
+    })
+}
+
+#[inline]
+fn holding_decode_permit() -> bool {
+    HOLDING_DECODE_PERMIT.with(Cell::get)
+}
+
 fn fetch_error(error: anyhow::Error) -> VixError {
     if check_read_cancelled().is_err()
         || matches!(error.downcast_ref::<VixError>(), Some(VixError::Cancelled))
@@ -742,6 +794,10 @@ fn block_fetch_many_with(
     ranges: Vec<Range<u64>>,
     max_gap: Option<u64>,
 ) -> Result<Vec<Bytes>> {
+    debug_assert!(
+        !holding_decode_permit(),
+        "blocking IO must not run while holding a CPU decode permit"
+    );
     check_read_cancelled()?;
     for range in &ranges {
         if range.start > range.end || range.end > source.len() {
@@ -793,6 +849,10 @@ pub(crate) fn block_fetch_many_sparse_batches(
     max_gap: u64,
 ) -> Result<Vec<Vec<Bytes>>> {
     use futures::{StreamExt, TryStreamExt};
+    debug_assert!(
+        !holding_decode_permit(),
+        "blocking IO must not run while holding a CPU decode permit"
+    );
     check_read_cancelled()?;
     for range in batches.iter().flatten() {
         if range.start > range.end || range.end > source.len() {
@@ -952,6 +1012,10 @@ pub(crate) fn block_fetch_bundle(
 /// Only used from the synchronous reader entry points, which by contract run
 /// on blocking threads (never on an async executor).
 pub(crate) fn block_fetch(source: &dyn VixRangeSource, range: Range<u64>) -> Result<Bytes> {
+    debug_assert!(
+        !holding_decode_permit(),
+        "blocking IO must not run while holding a CPU decode permit"
+    );
     check_read_cancelled()?;
     if range.start > range.end || range.end > source.len() {
         return Err(VixError::Malformed(format!(

@@ -14,7 +14,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use arrow::{array::BooleanBufferBuilder, buffer::BooleanBuffer};
+use arrow::buffer::{BooleanBuffer, Buffer, MutableBuffer};
 use bytes::Bytes;
 use memchr::memmem;
 use parking_lot::RwLock;
@@ -34,9 +34,11 @@ use super::{
         scan_dict_block_while,
     },
     postings_v2::{
-        PostingV2Cursor, PostingV2Header, decode_posting_v2_all, decode_skip_span,
-        intersect_posting_v2_with_sorted, intersect_two_postings_v2, parse_posting_v2_header,
-        posting_v2_header_len, skip_span_ranges_for_targets,
+        PostingV2Cursor, PostingV2Header, count_posting_v2_filtered, decode_posting_v2_all,
+        decode_posting_v2_complement, decode_skip_span, intersect_posting_v2_into_bitset,
+        intersect_posting_v2_or_into_bitset, intersect_posting_v2_with_sorted,
+        intersect_two_postings_v2, parse_posting_v2_header, posting_v2_complement_len,
+        posting_v2_header_len, skip_span_ranges_for_targets, union_posting_v2_into_bitset,
     },
     terms_v2::{DecodedSlotBlock, PostingSlot, TermsV2Dir, decode_doc_count_block},
 };
@@ -51,7 +53,10 @@ use crate::{
         BLOCK_BYTES as SBBF_BLOCK_BYTES, block_index as sbbf_block_index,
         check_block as sbbf_check_block, hash_value as sbbf_hash_value,
     },
-    source::{VixRangeSource, block_fetch, block_fetch_many_sparse, check_read_cancelled},
+    source::{
+        VixRangeSource, acquire_decode_permit, block_fetch, block_fetch_many_sparse,
+        check_read_cancelled,
+    },
 };
 
 const MAX_TERMS_DIR_RAW_BYTES: usize = 128 * 1024 * 1024;
@@ -490,6 +495,9 @@ impl VxiV2Reader {
                         "terms_v2 dir raw_len {dir_raw_len} exceeds cap"
                     )));
                 }
+                let _dir_mem = crate::source::current_reader_memory_if_present()
+                    .map(|mem| mem.reserve(dir_raw_len))
+                    .transpose()?;
                 let raw = zstd::bulk::decompress(&td[4..], dir_raw_len)
                     .map_err(|e| VixError::Malformed(format!("terms_v2 dir zstd: {e}")))?;
                 TermsV2Dir::parse(&raw)?
@@ -731,6 +739,9 @@ impl VxiV2Reader {
                         "terms_v2 dir raw_len {dir_raw_len} exceeds cap"
                     )));
                 }
+                let _dir_mem = crate::source::current_reader_memory_if_present()
+                    .map(|mem| mem.reserve(dir_raw_len))
+                    .transpose()?;
                 let raw = zstd::bulk::decompress(&td[4..], dir_raw_len)
                     .map_err(|e| VixError::Malformed(format!("terms_v2 dir zstd: {e}")))?;
                 TermsV2Dir::parse(&raw)?
@@ -765,6 +776,16 @@ impl VxiV2Reader {
 
     pub(crate) fn track_memory(&self, memory: Arc<crate::reader::ReaderMemory>) {
         let _ = self.memory.set(memory);
+    }
+
+    fn reserve_memory(&self, bytes: usize) -> Result<Option<crate::reader::PendingMemory>> {
+        if bytes == 0 {
+            return Ok(None);
+        }
+        match self.memory.get() {
+            Some(mem) => mem.reserve(bytes).map(Some),
+            None => Ok(None),
+        }
     }
 
     pub fn row_count(&self) -> u32 {
@@ -885,6 +906,12 @@ impl VxiV2Reader {
                 })
                 .collect();
             let fetched = self.dict_blocks_region.fetch_many(ranges, 64 * 1024)?;
+            let est_raw_bytes: usize = bids
+                .iter()
+                .fold(0usize, |acc, &bid| {
+                    acc.saturating_add(self.dict_index.blocks[bid].raw_len as usize)
+                });
+            let _batch_mem = self.reserve_memory(est_raw_bytes)?;
             let mut dec = Decompressor::new()
                 .map_err(|e| VixError::Malformed(format!("dict_v2 zstd dec: {e}")))?;
             let mut scratch = Vec::with_capacity(72 * 1024);
@@ -1098,6 +1125,7 @@ impl VxiV2Reader {
                 win_end += 1;
             }
             let fetched = self.dict_blocks_region.fetch_many(ranges, 1024 * 1024)?;
+            let _win_mem = self.reserve_memory(win_bytes as usize)?;
             for (offset_idx, comp) in fetched.into_iter().enumerate() {
                 check_read_cancelled()?;
                 let b = cur + offset_idx;
@@ -1332,6 +1360,13 @@ impl VxiV2Reader {
                 })
                 .collect();
             let fetched = self.terms_region.fetch_many(ranges, 64 * 1024)?;
+            let est_dc_bytes: usize = needed.iter().fold(0usize, |acc, &blk| {
+                acc.saturating_add(
+                    (self.terms_dir.doc_count_blocks[blk].count as usize)
+                        .saturating_mul(std::mem::size_of::<u32>()),
+                )
+            });
+            let _batch_mem = self.reserve_memory(est_dc_bytes)?;
             let mut decoded_pairs = Vec::with_capacity(needed.len());
             for (blk, bytes) in needed.into_iter().zip(fetched) {
                 check_read_cancelled()?;
@@ -1405,6 +1440,10 @@ impl VxiV2Reader {
                 })
                 .collect();
             let fetched = self.terms_region.fetch_many(ranges, 64 * 1024)?;
+            let est_sl_bytes: usize = bids.iter().fold(0usize, |acc, &bid| {
+                acc.saturating_add(self.terms_dir.slot_blocks[bid].raw_len as usize)
+            });
+            let _batch_mem = self.reserve_memory(est_sl_bytes)?;
             let mut dec = Decompressor::new()
                 .map_err(|e| VixError::Malformed(format!("terms_v2 slot zstd dec: {e}")))?;
             let mut decoded_pairs = Vec::with_capacity(bids.len());
@@ -1478,20 +1517,24 @@ impl VxiV2Reader {
             });
         }
         let bsize = u64::from(self.terms_dir.block_ordinals);
-        let blk = (ordinal / bsize) as usize;
         let in_blk = (ordinal % bsize) as usize;
-        let sb = &self.load_slot_blocks(&[blk])?[0];
+        let (counts, slots) = self.load_doc_counts_and_slots_batched(&[ordinal])?;
+        let dc = counts[0] as usize;
+        let sb = &slots[0];
         match sb.slot(in_blk)? {
             PostingSlot::Single(d) => Ok(vec![d]),
             PostingSlot::Pair(d0, d1) => Ok(vec![d0, d1]),
-            PostingSlot::DenseAll => Ok((0..self.row_count).collect()),
-            PostingSlot::Inline { offset, len } => {
-                let dc = self.read_doc_counts(&[ordinal])?[0] as usize;
-                sb.decode_inline(offset, len, dc)
+            PostingSlot::DenseAll => {
+                let _mem = self.reserve_memory((self.row_count as usize).saturating_mul(4))?;
+                Ok((0..self.row_count).collect())
             }
+            PostingSlot::Inline { offset, len } => sb.decode_inline(offset, len, dc),
             PostingSlot::ExternalPlist { offset, len } => {
                 let range = self.resolve_external_range(offset, len)?;
                 let bytes = self.plist_region.fetch_range(range)?;
+                let _bytes_mem = self.reserve_memory(bytes.len())?;
+                let _out_mem = self.reserve_memory(dc.saturating_mul(4))?;
+                let _decode = acquire_decode_permit()?;
                 decode_posting_v2_all(&bytes, self.row_count)
             }
         }
@@ -1624,6 +1667,16 @@ impl VxiV2Reader {
                 ranges.push(m.offset..m.offset + u64::from(m.comp_len));
             }
             let mut fetched = self.terms_region.fetch_many(ranges, 128 * 1024)?;
+            let est_dc_bytes: usize = miss_dc.iter().fold(0usize, |acc, &blk| {
+                acc.saturating_add(
+                    (self.terms_dir.doc_count_blocks[blk].count as usize)
+                        .saturating_mul(std::mem::size_of::<u32>()),
+                )
+            });
+            let est_sl_bytes: usize = miss_sl.iter().fold(0usize, |acc, &blk| {
+                acc.saturating_add(self.terms_dir.slot_blocks[blk].raw_len as usize)
+            });
+            let _batch_mem = self.reserve_memory(est_dc_bytes.saturating_add(est_sl_bytes))?;
             let sl_bytes = fetched.split_off(miss_dc.len());
             let mut dec_dc = Vec::with_capacity(miss_dc.len());
             for (blk, bytes) in miss_dc.into_iter().zip(fetched) {
@@ -1732,64 +1785,90 @@ impl VxiV2Reader {
         } else {
             self.plist_region.fetch_many(ext_ranges, 256 * 1024)?
         };
-        let mut ext_iter = fetched_ext.into_iter();
-        let mut builder = BooleanBufferBuilder::new(len);
-        builder.append_n(len, false);
+        let fetched_bytes: usize = fetched_ext.iter().map(Bytes::len).sum();
+        let _ext_mem = self.reserve_memory(fetched_bytes)?;
 
-        for (((&dc, slot), sb), idx) in counts
-            .iter()
-            .zip(decoded_slots.iter())
-            .zip(slot_blocks.iter())
-            .zip(0usize..)
+        // Fast path for a single high-density complement posting: decode only the tiny absent
+        // list and clear those bits from an all-ones output buffer without allocating a scratch
+        // `Vec<u64>` bitmap or expanding `0..row_count`.
+        let sparse_cap = (len / 64).max(256);
+        if !saw_dense
+            && ordinals.len() == 1
+            && matches!(decoded_slots[0], PostingSlot::ExternalPlist { .. })
+            && let Some(bytes) = fetched_ext.first()
+            && let Some(absent_len) = posting_v2_complement_len(bytes)
+            && (absent_len as usize) <= sparse_cap
         {
-            if idx.is_multiple_of(256) {
-                check_read_cancelled()?;
+            let _absent_mem = self.reserve_memory((absent_len as usize).saturating_mul(4))?;
+            let _out_mem = self.reserve_memory(len.div_ceil(8))?;
+            let _decode = acquire_decode_permit()?;
+            if let Some(absent) = decode_posting_v2_complement(bytes, self.row_count, sparse_cap)? {
+                return complement_to_boolean_buffer(&absent, len);
             }
-            match *slot {
-                PostingSlot::DenseAll => {}
-                PostingSlot::Single(d) => {
-                    if d >= self.row_count {
-                        return Err(VixError::Malformed("postings doc id OOB".into()));
-                    }
-                    builder.set_bit(d as usize, true);
+        }
+
+        let n_words = len.div_ceil(64);
+        let bits_mem = self.reserve_memory(n_words.saturating_mul(8))?;
+        let mut bits = vec![0u64; n_words];
+        let mut ext_iter = fetched_ext.into_iter();
+        {
+            let _decode = acquire_decode_permit()?;
+            for (((&dc, slot), sb), idx) in counts
+                .iter()
+                .zip(decoded_slots.iter())
+                .zip(slot_blocks.iter())
+                .zip(0usize..)
+            {
+                if idx.is_multiple_of(256) {
+                    check_read_cancelled()?;
                 }
-                PostingSlot::Pair(d0, d1) => {
-                    if d0 >= self.row_count || d1 >= self.row_count {
-                        return Err(VixError::Malformed("postings doc id OOB".into()));
-                    }
-                    builder.set_bit(d0 as usize, true);
-                    builder.set_bit(d1 as usize, true);
-                }
-                PostingSlot::Inline { offset, len } => {
-                    for d in sb.decode_inline(offset, len, dc as usize)? {
+                match *slot {
+                    PostingSlot::DenseAll => {}
+                    PostingSlot::Single(d) => {
                         if d >= self.row_count {
                             return Err(VixError::Malformed("postings doc id OOB".into()));
                         }
-                        builder.set_bit(d as usize, true);
+                        let i = d as usize;
+                        bits[i >> 6] |= 1u64 << (i & 63);
                     }
-                }
-                PostingSlot::ExternalPlist { .. } => {
-                    let bytes = ext_iter
-                        .next()
-                        .ok_or_else(|| VixError::Malformed("missing fetched plist_v2".into()))?;
-                    let ids = decode_posting_v2_all(&bytes, self.row_count)?;
-                    for (j, d) in ids.into_iter().enumerate() {
-                        if j.is_multiple_of(4096) {
-                            check_read_cancelled()?;
-                        }
-                        if d >= self.row_count {
+                    PostingSlot::Pair(d0, d1) => {
+                        if d0 >= self.row_count || d1 >= self.row_count {
                             return Err(VixError::Malformed("postings doc id OOB".into()));
                         }
-                        builder.set_bit(d as usize, true);
+                        let i0 = d0 as usize;
+                        let i1 = d1 as usize;
+                        bits[i0 >> 6] |= 1u64 << (i0 & 63);
+                        bits[i1 >> 6] |= 1u64 << (i1 & 63);
+                    }
+                    PostingSlot::Inline { offset, len } => {
+                        for d in sb.decode_inline(offset, len, dc as usize)? {
+                            if d >= self.row_count {
+                                return Err(VixError::Malformed("postings doc id OOB".into()));
+                            }
+                            let i = d as usize;
+                            bits[i >> 6] |= 1u64 << (i & 63);
+                        }
+                    }
+                    PostingSlot::ExternalPlist { .. } => {
+                        let bytes = ext_iter.next().ok_or_else(|| {
+                            VixError::Malformed("missing fetched plist_v2".into())
+                        })?;
+                        union_posting_v2_into_bitset(&bytes, self.row_count, &mut bits)?;
                     }
                 }
             }
         }
-        if saw_dense {
-            Ok(BooleanBuffer::new_set(len))
+        drop(ext_iter);
+        drop(_ext_mem);
+        let _out_mem = self.reserve_memory(len.div_ceil(8))?;
+        let out = if saw_dense {
+            BooleanBuffer::new_set(len)
         } else {
-            Ok(builder.finish())
-        }
+            bitset_to_boolean_buffer(&bits, len)
+        };
+        drop(bits);
+        drop(bits_mem);
+        Ok(out)
     }
 
     /// Count per-ordinal hits inside `filter`, returning `(unfiltered_sum, per_ordinal_filtered_counts)`
@@ -1820,6 +1899,9 @@ impl VxiV2Reader {
         } else {
             self.plist_region.fetch_many(ext_ranges, 256 * 1024)?
         };
+        let fetched_bytes: usize = fetched.iter().map(Bytes::len).sum();
+        let _ext_mem = self.reserve_memory(fetched_bytes)?;
+        let _decode = acquire_decode_permit()?;
         let mut ext_iter = fetched.into_iter();
         let filter_ones = filter.count_set_bits() as u64;
         let mut filtered = Vec::with_capacity(ordinals.len());
@@ -1844,13 +1926,7 @@ impl VxiV2Reader {
                     let bytes = ext_iter
                         .next()
                         .ok_or_else(|| VixError::Malformed("missing fetched plist_v2".into()))?;
-                    let mut h = 0u64;
-                    for d in decode_posting_v2_all(&bytes, self.row_count)? {
-                        if filter.value(d as usize) {
-                            h += 1;
-                        }
-                    }
-                    h
+                    count_posting_v2_filtered(&bytes, self.row_count, filter)?
                 }
             };
             filtered.push(hits);
@@ -1916,333 +1992,184 @@ impl VxiV2Reader {
             return Ok(Some(bm));
         }
 
-        // When any non-driver leaf is multi-ordinal (e.g. FTS `body LIKE '%10.20.%'` compiling
-        // to `And([Contains("10"), Contains("20")])` where each leaf matches thousands of terms),
-        // evaluate with a compact `row_count`-bit `Vec<u64>` bitmap (~550 KiB for 4.4M rows)
-        // so EVERY term in a multi-ordinal leaf probes `cand_bits` in O(dc) instead of
-        // O(|leaf| * |candidates|)!
-        let has_large_multi_leaf = ranked[1..].iter().any(|&(li, _, _)| leaves[li].len() > 1);
-        if has_large_multi_leaf {
-            // Batch the driver leaf's external plists together with any small subsequent leaves
-            // (total <= 512 KiB) in ONE single `plist_region.fetch_many` RTT so common
-            // `AND(field = v, match_all('word'))` queries avoid a serial RTT per AND branch,
-            // while huge multi-MiB leaves stay lazy for zero-hit short-circuiting.
-            const EAGER_MULTI_LEAF_PLIST_BUDGET: u64 = 512 * 1024;
-            let mut eager_ords: Vec<u64> = Vec::new();
-            let mut eager_ranges: Vec<Range<u64>> = Vec::new();
-            let mut seen_eager: std::collections::HashSet<u64> = std::collections::HashSet::new();
-            let mut eager_subsequent_bytes = 0u64;
-            for (rank_idx, &(li, _, _)) in ranked.iter().enumerate() {
-                let leaf = leaves[li];
-                if rank_idx == 0 {
-                    for &ord in leaf {
-                        let pos = ord_idx(ord);
-                        if let PostingSlot::ExternalPlist { offset, len } =
-                            all_slot_blocks[pos].slot((ord % bsize) as usize)?
-                            && seen_eager.insert(ord)
-                        {
-                            eager_ords.push(ord);
-                            eager_ranges.push(self.resolve_external_range(offset, len)?);
-                        }
-                    }
-                } else {
-                    let mut leaf_ords: Vec<(u64, Range<u64>)> = Vec::new();
-                    let mut leaf_bytes = 0u64;
-                    let mut over_budget = false;
-                    for &ord in leaf {
-                        if seen_eager.contains(&ord) {
-                            continue;
-                        }
-                        let pos = ord_idx(ord);
-                        if let PostingSlot::ExternalPlist { offset, len } =
-                            all_slot_blocks[pos].slot((ord % bsize) as usize)?
-                        {
-                            let r = self.resolve_external_range(offset, len)?;
-                            leaf_bytes = leaf_bytes.saturating_add(r.end - r.start);
-                            if eager_subsequent_bytes.saturating_add(leaf_bytes)
-                                > EAGER_MULTI_LEAF_PLIST_BUDGET
-                            {
-                                over_budget = true;
-                                break;
-                            }
-                            leaf_ords.push((ord, r));
-                        }
-                    }
-                    if !over_budget {
-                        eager_subsequent_bytes =
-                            eager_subsequent_bytes.saturating_add(leaf_bytes);
-                        for (ord, r) in leaf_ords {
-                            if seen_eager.insert(ord) {
-                                eager_ords.push(ord);
-                                eager_ranges.push(r);
-                            }
-                        }
-                    }
-                }
-            }
-            let mut preloaded_ext: HashMap<u64, Bytes> = HashMap::with_capacity(eager_ords.len());
-            if !eager_ranges.is_empty() {
-                let fetched = self.plist_region.fetch_many(eager_ranges, 256 * 1024)?;
-                for (ord, b) in eager_ords.into_iter().zip(fetched) {
-                    preloaded_ext.insert(ord, b);
-                }
-            }
+        // Batch-fetch external plists for the driving leaf PLUS any compact subsequent leaves
+        // fitting within 512 KiB in ONE `plist_region.fetch_many` RTT, while keeping large
+        // multi-MiB subsequent leaves lazy for ranged skip-span probing or early zero-hit exit.
+        const EAGER_PLIST_BATCH_BUDGET: u64 = 512 * 1024;
+        const MULTI_LEAF_PROBE_MAX: usize = 16;
+        const COMPACT_DENSE_TO_SPARSE_MAX: usize = 8_192;
 
-            let n_rows = self.row_count as usize;
-            let n_words = n_rows.div_ceil(64);
-            let mut cand_bits = vec![0u64; n_words];
-            let mut cand_count = 0usize;
-            let mut next_bits = vec![0u64; n_words];
+        let n_rows = self.row_count as usize;
+        let n_words = n_rows.div_ceil(64);
+        // Keep `Sparse` / `Complement` strictly smaller than half a dense `row_count`-bit bitmap.
+        let sparse_cap = (n_rows / 64).max(256);
 
-            let fetch_missing_externals = |leaf: &[u64],
-                                           preloaded: &mut HashMap<u64, Bytes>|
-             -> Result<()> {
-                let mut ext_ords = Vec::new();
-                let mut ext_ranges = Vec::new();
+        let mut eager_ords: Vec<u64> = Vec::new();
+        let mut eager_ranges: Vec<Range<u64>> = Vec::new();
+        let mut seen_eager = std::collections::HashSet::new();
+        let mut eager_subsequent_bytes = 0u64;
+        for (rank_pos, &(li, _, _)) in ranked.iter().enumerate() {
+            let leaf = leaves[li];
+            if rank_pos == 0 {
                 for &ord in leaf {
-                    if preloaded.contains_key(&ord) {
+                    let pos = ord_idx(ord);
+                    if let PostingSlot::ExternalPlist { offset, len } =
+                        all_slot_blocks[pos].slot((ord % bsize) as usize)?
+                        && seen_eager.insert(ord)
+                    {
+                        eager_ords.push(ord);
+                        eager_ranges.push(self.resolve_external_range(offset, len)?);
+                    }
+                }
+            } else {
+                let mut leaf_ords: Vec<(u64, Range<u64>)> = Vec::new();
+                let mut leaf_bytes = 0u64;
+                let mut over_budget = false;
+                for &ord in leaf {
+                    if seen_eager.contains(&ord) {
                         continue;
                     }
                     let pos = ord_idx(ord);
                     if let PostingSlot::ExternalPlist { offset, len } =
                         all_slot_blocks[pos].slot((ord % bsize) as usize)?
                     {
-                        ext_ords.push(ord);
-                        ext_ranges.push(self.resolve_external_range(offset, len)?);
-                    }
-                }
-                if !ext_ranges.is_empty() {
-                    let fetched = self.plist_region.fetch_many(ext_ranges, 256 * 1024)?;
-                    for (ord, b) in ext_ords.into_iter().zip(fetched) {
-                        preloaded.insert(ord, b);
-                    }
-                }
-                Ok(())
-            };
-
-            // Populate `cand_bits` from smallest driving leaf `ranked[0]`.
-            {
-                let driver = leaves[ranked[0].0];
-                fetch_missing_externals(driver, &mut preloaded_ext)?;
-                for (idx, &ord) in driver.iter().enumerate() {
-                    if idx.is_multiple_of(256) {
-                        check_read_cancelled()?;
-                    }
-                    let pos = ord_idx(ord);
-                    let dc = all_counts[pos];
-                    let sb = &all_slot_blocks[pos];
-                    match sb.slot((ord % bsize) as usize)? {
-                        PostingSlot::DenseAll => {
-                            cand_bits.fill(u64::MAX);
-                            if let Some(last) = cand_bits.last_mut()
-                                && !n_rows.is_multiple_of(64)
-                            {
-                                *last = (1u64 << (n_rows % 64)) - 1;
-                            }
-                            cand_count = n_rows;
+                        let r = self.resolve_external_range(offset, len)?;
+                        leaf_bytes = leaf_bytes.saturating_add(r.end - r.start);
+                        if eager_subsequent_bytes.saturating_add(leaf_bytes)
+                            > EAGER_PLIST_BATCH_BUDGET
+                        {
+                            over_budget = true;
                             break;
                         }
-                        PostingSlot::Single(d) => {
-                            let i = d as usize;
-                            if i < n_rows {
-                                let mask = 1u64 << (i & 63);
-                                if cand_bits[i >> 6] & mask == 0 {
-                                    cand_bits[i >> 6] |= mask;
-                                    cand_count += 1;
-                                }
-                            }
-                        }
-                        PostingSlot::Pair(d0, d1) => {
-                            for d in [d0, d1] {
-                                let i = d as usize;
-                                if i < n_rows {
-                                    let mask = 1u64 << (i & 63);
-                                    if cand_bits[i >> 6] & mask == 0 {
-                                        cand_bits[i >> 6] |= mask;
-                                        cand_count += 1;
-                                    }
-                                }
-                            }
-                        }
-                        PostingSlot::Inline { offset, len } => {
-                            for d in sb.decode_inline(offset, len, dc as usize)? {
-                                let i = d as usize;
-                                if i < n_rows {
-                                    let mask = 1u64 << (i & 63);
-                                    if cand_bits[i >> 6] & mask == 0 {
-                                        cand_bits[i >> 6] |= mask;
-                                        cand_count += 1;
-                                    }
-                                }
-                            }
-                        }
-                        PostingSlot::ExternalPlist { .. } => {
-                            let ids = decode_posting_v2_all(&preloaded_ext[&ord], self.row_count)?;
-                            for (j, d) in ids.into_iter().enumerate() {
-                                if j.is_multiple_of(8192) {
-                                    check_read_cancelled()?;
-                                }
-                                let i = d as usize;
-                                if i < n_rows {
-                                    let mask = 1u64 << (i & 63);
-                                    if cand_bits[i >> 6] & mask == 0 {
-                                        cand_bits[i >> 6] |= mask;
-                                        cand_count += 1;
-                                    }
-                                }
-                            }
-                        }
+                        leaf_ords.push((ord, r));
                     }
                 }
-            }
-
-            // Intersect each remaining leaf in O(sum(dc)) using O(1) bitset probes!
-            for &(li, _, _) in &ranked[1..] {
-                check_read_cancelled()?;
-                if cand_count == 0 {
-                    break;
-                }
-                let leaf = leaves[li];
-                next_bits.fill(0);
-                let mut next_count = 0usize;
-                fetch_missing_externals(leaf, &mut preloaded_ext)?;
-                for (idx, &ord) in leaf.iter().enumerate() {
-                    if idx.is_multiple_of(256) {
-                        check_read_cancelled()?;
-                    }
-                    let pos = ord_idx(ord);
-                    let dc = all_counts[pos];
-                    let sb = &all_slot_blocks[pos];
-                    match sb.slot((ord % bsize) as usize)? {
-                        PostingSlot::DenseAll => {
-                            next_bits.copy_from_slice(&cand_bits);
-                            next_count = cand_count;
-                            break;
-                        }
-                        PostingSlot::Single(d) => {
-                            let i = d as usize;
-                            if i < n_rows {
-                                let mask = 1u64 << (i & 63);
-                                if (cand_bits[i >> 6] & mask) != 0 && (next_bits[i >> 6] & mask) == 0
-                                {
-                                    next_bits[i >> 6] |= mask;
-                                    next_count += 1;
-                                }
-                            }
-                        }
-                        PostingSlot::Pair(d0, d1) => {
-                            for d in [d0, d1] {
-                                let i = d as usize;
-                                if i < n_rows {
-                                    let mask = 1u64 << (i & 63);
-                                    if (cand_bits[i >> 6] & mask) != 0
-                                        && (next_bits[i >> 6] & mask) == 0
-                                    {
-                                        next_bits[i >> 6] |= mask;
-                                        next_count += 1;
-                                    }
-                                }
-                            }
-                        }
-                        PostingSlot::Inline { offset, len } => {
-                            for d in sb.decode_inline(offset, len, dc as usize)? {
-                                let i = d as usize;
-                                if i < n_rows {
-                                    let mask = 1u64 << (i & 63);
-                                    if (cand_bits[i >> 6] & mask) != 0
-                                        && (next_bits[i >> 6] & mask) == 0
-                                    {
-                                        next_bits[i >> 6] |= mask;
-                                        next_count += 1;
-                                    }
-                                }
-                            }
-                        }
-                        PostingSlot::ExternalPlist { .. } => {
-                            let ids = decode_posting_v2_all(&preloaded_ext[&ord], self.row_count)?;
-                            for (j, d) in ids.into_iter().enumerate() {
-                                if j.is_multiple_of(8192) {
-                                    check_read_cancelled()?;
-                                }
-                                let i = d as usize;
-                                if i < n_rows {
-                                    let mask = 1u64 << (i & 63);
-                                    if (cand_bits[i >> 6] & mask) != 0
-                                        && (next_bits[i >> 6] & mask) == 0
-                                    {
-                                        next_bits[i >> 6] |= mask;
-                                        next_count += 1;
-                                    }
-                                }
-                            }
+                if !over_budget {
+                    eager_subsequent_bytes = eager_subsequent_bytes.saturating_add(leaf_bytes);
+                    for (ord, r) in leaf_ords {
+                        if seen_eager.insert(ord) {
+                            eager_ords.push(ord);
+                            eager_ranges.push(r);
                         }
                     }
-                    if next_count == cand_count {
-                        break;
-                    }
-                }
-                std::mem::swap(&mut cand_bits, &mut next_bits);
-                cand_count = next_count;
-            }
-
-            let mut builder = BooleanBufferBuilder::new(n_rows);
-            builder.append_n(n_rows, false);
-            if cand_count > 0 {
-                for (wi, &word) in cand_bits.iter().enumerate() {
-                    let mut w = word;
-                    let base = wi * 64;
-                    while w != 0 {
-                        let tz = w.trailing_zeros() as usize;
-                        let idx = base + tz;
-                        if idx < n_rows {
-                            builder.set_bit(idx, true);
-                        }
-                        w &= w - 1;
-                    }
-                }
-            }
-            return Ok(Some(builder.finish()));
-        }
-
-        // Batch-fetch external plists for the smallest driving leaf PLUS any compact (<= 512 KiB)
-        // external plists of subsequent single-ordinal leaves in ONE `fetch_many` RTT!
-        const EAGER_PLIST_BATCH_MAX: u32 = 512 * 1024;
-        let mut eager_ords: Vec<u64> = Vec::new();
-        let mut eager_ranges: Vec<Range<u64>> = Vec::new();
-        let mut seen_eager = std::collections::HashSet::new();
-        for (rank_pos, &(li, _, _)) in ranked.iter().enumerate() {
-            let leaf = leaves[li];
-            let is_driver = rank_pos == 0;
-            for &ord in leaf {
-                let pos = ord_idx(ord);
-                let slot = all_slot_blocks[pos].slot((ord % bsize) as usize)?;
-                if let PostingSlot::ExternalPlist { offset, len } = slot
-                    && (is_driver || len.is_some_and(|l| l <= EAGER_PLIST_BATCH_MAX))
-                    && seen_eager.insert(ord)
-                {
-                    eager_ords.push(ord);
-                    eager_ranges.push(self.resolve_external_range(offset, len)?);
                 }
             }
         }
-        let mut eager_map: HashMap<u64, Bytes> = HashMap::with_capacity(eager_ords.len());
+
+        let mut preloaded_ext: HashMap<u64, Bytes> = HashMap::with_capacity(eager_ords.len());
+        let mut preloaded_bytes = 0usize;
         if !eager_ranges.is_empty() {
-            let fetched = self.plist_region.fetch_many(eager_ranges, 128 * 1024)?;
+            let fetched = self.plist_region.fetch_many(eager_ranges, 256 * 1024)?;
             for (ord, bytes) in eager_ords.into_iter().zip(fetched) {
-                eager_map.insert(ord, bytes);
+                preloaded_bytes = preloaded_bytes.saturating_add(bytes.len());
+                preloaded_ext.insert(ord, bytes);
+            }
+        }
+        let preloaded_mem = self.reserve_memory(preloaded_bytes)?;
+
+        enum CandidateSet {
+            Sparse {
+                ids: Vec<u32>,
+                _mem: Option<crate::reader::PendingMemory>,
+            },
+            Complement {
+                absent: Vec<u32>,
+                _mem: Option<crate::reader::PendingMemory>,
+            },
+            Dense {
+                bits: Vec<u64>,
+                count: usize,
+                _mem: Option<crate::reader::PendingMemory>,
+            },
+        }
+
+        impl CandidateSet {
+            fn is_empty(&self, n_rows: usize) -> bool {
+                match self {
+                    Self::Sparse { ids, .. } => ids.is_empty(),
+                    Self::Complement { absent, .. } => absent.len() >= n_rows,
+                    Self::Dense { count, .. } => *count == 0,
+                }
             }
         }
 
-        // Decode smallest driving leaf into ascending unique `candidates: Vec<u32>`.
-        let decode_leaf_to_vec = |leaf: &[u64]| -> Result<Vec<u32>> {
-            let mut ids = Vec::new();
+        let fetch_leaf_externals = |leaf: &[u64],
+                                    preloaded: &HashMap<u64, Bytes>|
+         -> Result<(HashMap<u64, Bytes>, Option<crate::reader::PendingMemory>)> {
+            let mut ext_ords = Vec::new();
+            let mut ext_ranges = Vec::new();
+            let mut seen = std::collections::HashSet::new();
             for &ord in leaf {
-                check_read_cancelled()?;
+                if preloaded.contains_key(&ord) || !seen.insert(ord) {
+                    continue;
+                }
+                let pos = ord_idx(ord);
+                if let PostingSlot::ExternalPlist { offset, len } =
+                    all_slot_blocks[pos].slot((ord % bsize) as usize)?
+                {
+                    ext_ords.push(ord);
+                    ext_ranges.push(self.resolve_external_range(offset, len)?);
+                }
+            }
+            if ext_ranges.is_empty() {
+                return Ok((HashMap::new(), None));
+            }
+            let fetched = self.plist_region.fetch_many(ext_ranges, 256 * 1024)?;
+            let mut bytes_total = 0usize;
+            let mut map = HashMap::with_capacity(ext_ords.len());
+            for (ord, b) in ext_ords.into_iter().zip(fetched) {
+                bytes_total = bytes_total.saturating_add(b.len());
+                map.insert(ord, b);
+            }
+            let mem = self.reserve_memory(bytes_total)?;
+            Ok((map, mem))
+        };
+
+        let decode_sparse_leaf = |leaf: &[u64],
+                                  est_dc: u64,
+                                  preloaded: &HashMap<u64, Bytes>,
+                                  leaf_ext: &HashMap<u64, Bytes>|
+         -> Result<(Vec<u32>, Option<crate::reader::PendingMemory>)> {
+            let mem = self.reserve_memory((est_dc as usize).saturating_mul(4))?;
+            let _decode = acquire_decode_permit()?;
+            if leaf.len() == 1 {
+                let ord = leaf[0];
+                let pos = ord_idx(ord);
+                let dc = all_counts[pos];
+                let sb = &all_slot_blocks[pos];
+                let ids = match sb.slot((ord % bsize) as usize)? {
+                    PostingSlot::DenseAll => (0..self.row_count).collect(),
+                    PostingSlot::Single(d) => vec![d],
+                    PostingSlot::Pair(d0, d1) => vec![d0, d1],
+                    PostingSlot::Inline { offset, len } => {
+                        sb.decode_inline(offset, len, dc as usize)?
+                    }
+                    PostingSlot::ExternalPlist { .. } => {
+                        let bytes = preloaded
+                            .get(&ord)
+                            .or_else(|| leaf_ext.get(&ord))
+                            .ok_or_else(|| VixError::Malformed("missing fetched plist_v2".into()))?;
+                        if bytes.first().copied()
+                            == Some(super::postings_v2::POSTING_CODEC_DENSE_ALL)
+                            || posting_v2_complement_len(bytes).is_some()
+                        {
+                            let _extra = self.reserve_memory(n_rows.saturating_mul(4))?;
+                        }
+                        decode_posting_v2_all(bytes, self.row_count)?
+                    }
+                };
+                return Ok((ids, mem));
+            }
+            let mut ids = Vec::with_capacity(est_dc as usize);
+            for (idx, &ord) in leaf.iter().enumerate() {
+                if idx.is_multiple_of(256) {
+                    check_read_cancelled()?;
+                }
                 let pos = ord_idx(ord);
                 let dc = all_counts[pos];
                 let sb = &all_slot_blocks[pos];
                 match sb.slot((ord % bsize) as usize)? {
-                    PostingSlot::DenseAll => return Ok((0..self.row_count).collect()),
+                    PostingSlot::DenseAll => return Ok(((0..self.row_count).collect(), mem)),
                     PostingSlot::Single(d) => ids.push(d),
                     PostingSlot::Pair(d0, d1) => {
                         ids.push(d0);
@@ -2251,133 +2178,717 @@ impl VxiV2Reader {
                     PostingSlot::Inline { offset, len } => {
                         ids.extend(sb.decode_inline(offset, len, dc as usize)?);
                     }
-                    PostingSlot::ExternalPlist { offset, len } => {
-                        if let Some(bytes) = eager_map.get(&ord) {
-                            ids.extend(decode_posting_v2_all(bytes, self.row_count)?);
-                        } else {
-                            let r = self.resolve_external_range(offset, len)?;
-                            let bytes = self.plist_region.fetch_range(r)?;
-                            ids.extend(decode_posting_v2_all(&bytes, self.row_count)?);
+                    PostingSlot::ExternalPlist { .. } => {
+                        let bytes = preloaded
+                            .get(&ord)
+                            .or_else(|| leaf_ext.get(&ord))
+                            .ok_or_else(|| VixError::Malformed("missing fetched plist_v2".into()))?;
+                        if bytes.first().copied()
+                            == Some(super::postings_v2::POSTING_CODEC_DENSE_ALL)
+                            || posting_v2_complement_len(bytes).is_some()
+                        {
+                            let _extra = self.reserve_memory(n_rows.saturating_mul(4))?;
                         }
+                        ids.extend(decode_posting_v2_all(bytes, self.row_count)?);
                     }
                 }
             }
-            if leaf.len() > 1 {
-                ids.sort_unstable();
-                ids.dedup();
-            }
-            Ok(ids)
+            ids.sort_unstable();
+            ids.dedup();
+            Ok((ids, mem))
         };
 
-        let mut candidates = decode_leaf_to_vec(leaves[ranked[0].0])?;
-        if candidates.is_empty() {
-            return Ok(Some(BooleanBuffer::new_unset(self.row_count as usize)));
-        }
-
-        for &(li, _, _) in &ranked[1..] {
-            check_read_cancelled()?;
-            if candidates.is_empty() {
-                break;
-            }
-            let leaf = leaves[li];
-            if leaf.len() == 1 {
-                let ord = leaf[0];
+        let build_dense_from_leaf = |leaf: &[u64],
+                                     preloaded: &HashMap<u64, Bytes>,
+                                     leaf_ext: &HashMap<u64, Bytes>|
+         -> Result<CandidateSet> {
+            let bits_mem = self.reserve_memory(n_words.saturating_mul(8))?;
+            let _decode = acquire_decode_permit()?;
+            let mut bits = vec![0u64; n_words];
+            for (idx, &ord) in leaf.iter().enumerate() {
+                if idx.is_multiple_of(256) {
+                    check_read_cancelled()?;
+                }
                 let pos = ord_idx(ord);
                 let dc = all_counts[pos];
                 let sb = &all_slot_blocks[pos];
-                candidates = match sb.slot((ord % bsize) as usize)? {
-                    PostingSlot::DenseAll => candidates,
-                    PostingSlot::Single(d) => {
-                        if candidates.binary_search(&d).is_ok() {
-                            vec![d]
-                        } else {
-                            Vec::new()
+                match sb.slot((ord % bsize) as usize)? {
+                    PostingSlot::DenseAll => {
+                        bits.fill(u64::MAX);
+                        if let Some(last) = bits.last_mut()
+                            && !n_rows.is_multiple_of(64)
+                        {
+                            *last = (1u64 << (n_rows % 64)) - 1;
                         }
+                        return Ok(CandidateSet::Dense {
+                            bits,
+                            count: n_rows,
+                            _mem: bits_mem,
+                        });
+                    }
+                    PostingSlot::Single(d) => {
+                        let i = d as usize;
+                        if i >= n_rows {
+                            return Err(VixError::Malformed("postings doc id OOB".into()));
+                        }
+                        bits[i >> 6] |= 1u64 << (i & 63);
                     }
                     PostingSlot::Pair(d0, d1) => {
-                        let mut next = Vec::with_capacity(2);
-                        if candidates.binary_search(&d0).is_ok() {
-                            next.push(d0);
+                        for d in [d0, d1] {
+                            let i = d as usize;
+                            if i >= n_rows {
+                                return Err(VixError::Malformed("postings doc id OOB".into()));
+                            }
+                            bits[i >> 6] |= 1u64 << (i & 63);
                         }
-                        if candidates.binary_search(&d1).is_ok() {
-                            next.push(d1);
-                        }
-                        next
                     }
                     PostingSlot::Inline { offset, len } => {
-                        let ids = sb.decode_inline(offset, len, dc as usize)?;
-                        intersect_sorted_u32(&candidates, &ids)
-                    }
-                    PostingSlot::ExternalPlist { offset, len } => {
-                        if let Some(bytes) = eager_map.get(&ord) {
-                            intersect_posting_v2_with_sorted(&candidates, bytes, self.row_count)?
-                        } else {
-                            let r = self.resolve_external_range(offset, len)?;
-                            self.intersect_external_ranged(r, &candidates)?
+                        for d in sb.decode_inline(offset, len, dc as usize)? {
+                            let i = d as usize;
+                            if i >= n_rows {
+                                return Err(VixError::Malformed("postings doc id OOB".into()));
+                            }
+                            bits[i >> 6] |= 1u64 << (i & 63);
                         }
                     }
-                };
-            } else {
-                // Multi-ordinal leaf (e.g. Prefix/Contains/TokenAnyField): keep any candidate
-                // matching AT LEAST ONE ordinal in `leaf`.
-                let mut survived = Vec::new();
-                for &ord in leaf {
-                    check_read_cancelled()?;
+                    PostingSlot::ExternalPlist { .. } => {
+                        let bytes = preloaded
+                            .get(&ord)
+                            .or_else(|| leaf_ext.get(&ord))
+                            .ok_or_else(|| VixError::Malformed("missing fetched plist_v2".into()))?;
+                        union_posting_v2_into_bitset(bytes, self.row_count, &mut bits)?;
+                    }
+                }
+            }
+            let count = bits.iter().map(|w| w.count_ones() as usize).sum();
+            Ok(CandidateSet::Dense {
+                bits,
+                count,
+                _mem: bits_mem,
+            })
+        };
+
+        // Initialize candidate set from the smallest driving leaf `ranked[0]` using the
+        // most compact exact representation (`Complement`, `Sparse`, or streaming `Dense`).
+        let driver = leaves[ranked[0].0];
+        let driver_dc = ranked[0].1;
+        let empty_ext: HashMap<u64, Bytes> = HashMap::new();
+        let mut cand = if driver.len() == 1
+            && let Some(bytes) = preloaded_ext.get(&driver[0])
+            && let Some(absent_len) = posting_v2_complement_len(bytes)
+            && (absent_len as usize) <= sparse_cap
+        {
+            let absent_mem = self.reserve_memory((absent_len as usize).saturating_mul(4))?;
+            let _decode = acquire_decode_permit()?;
+            match decode_posting_v2_complement(bytes, self.row_count, sparse_cap)? {
+                Some(absent) => CandidateSet::Complement {
+                    absent,
+                    _mem: absent_mem,
+                },
+                None => {
+                    drop(_decode);
+                    drop(absent_mem);
+                    build_dense_from_leaf(driver, &preloaded_ext, &empty_ext)?
+                }
+            }
+        } else if driver_dc <= sparse_cap as u64 {
+            let (ids, mem) = decode_sparse_leaf(driver, driver_dc, &preloaded_ext, &empty_ext)?;
+            CandidateSet::Sparse { ids, _mem: mem }
+        } else {
+            build_dense_from_leaf(driver, &preloaded_ext, &empty_ext)?
+        };
+
+        if cand.is_empty(n_rows) {
+            return Ok(Some(BooleanBuffer::new_unset(self.row_count as usize)));
+        }
+
+        // Lazily allocated secondary bitmap, only ever needed when intersecting a multi-ordinal
+        // leaf against a `Dense` candidate set.
+        let mut next_bits_buf: Option<(Vec<u64>, Option<crate::reader::PendingMemory>)> = None;
+
+        for (step, &(li, leaf_sum_dc, _)) in ranked[1..].iter().enumerate() {
+            check_read_cancelled()?;
+            if cand.is_empty(n_rows) {
+                break;
+            }
+            let leaf = leaves[li];
+            let has_more_leaves = step + 1 < ranked.len() - 1;
+
+            // Fast paths for `Sparse` and `Complement` candidates that avoid allocating a dense
+            // bitmap; if the current leaf requires dense bitset evaluation, promote `cand` to
+            // `Dense` and fall through to the streaming dense intersector below.
+            match cand {
+                CandidateSet::Sparse { ids, _mem: ids_mem } => {
+                    let use_probe = leaf.len() == 1
+                        || (leaf.len() <= MULTI_LEAF_PROBE_MAX
+                            && ids.len() <= COMPACT_DENSE_TO_SPARSE_MAX
+                            && (leaf.len() as u64).saturating_mul(ids.len() as u64) <= leaf_sum_dc);
+                    if use_probe {
+                        if leaf.len() == 1 {
+                            let ord = leaf[0];
+                            let pos = ord_idx(ord);
+                            let dc = all_counts[pos];
+                            let sb = &all_slot_blocks[pos];
+                            let (next, next_mem) = match sb.slot((ord % bsize) as usize)? {
+                                PostingSlot::DenseAll => {
+                                    cand = CandidateSet::Sparse { ids, _mem: ids_mem };
+                                    continue;
+                                }
+                                PostingSlot::Single(d) => {
+                                    let v = if ids.binary_search(&d).is_ok() {
+                                        vec![d]
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    (v, None)
+                                }
+                                PostingSlot::Pair(d0, d1) => {
+                                    let mut v = Vec::with_capacity(2);
+                                    if ids.binary_search(&d0).is_ok() {
+                                        v.push(d0);
+                                    }
+                                    if ids.binary_search(&d1).is_ok() {
+                                        v.push(d1);
+                                    }
+                                    (v, None)
+                                }
+                                PostingSlot::Inline { offset, len } => {
+                                    let inline_ids = sb.decode_inline(offset, len, dc as usize)?;
+                                    (intersect_sorted_u32(&ids, &inline_ids), None)
+                                }
+                                PostingSlot::ExternalPlist { offset, len } => {
+                                    let mem = self.reserve_memory(ids.len().saturating_mul(4))?;
+                                    if let Some(bytes) = preloaded_ext.get(&ord) {
+                                        let _decode = acquire_decode_permit()?;
+                                        let v = intersect_posting_v2_with_sorted(
+                                            &ids,
+                                            bytes,
+                                            self.row_count,
+                                        )?;
+                                        (v, mem)
+                                    } else {
+                                        let r = self.resolve_external_range(offset, len)?;
+                                        let v = self.intersect_external_ranged(r, &ids)?;
+                                        (v, mem)
+                                    }
+                                }
+                            };
+                            drop(ids);
+                            drop(ids_mem);
+                            cand = CandidateSet::Sparse {
+                                ids: next,
+                                _mem: next_mem,
+                            };
+                            continue;
+                        } else {
+                            // Small multi-ordinal leaf (e.g. `IN (2..16)` or numeric tag/string
+                            // `Or`): probe `ids` against each ordinal via skip-spans / bitset.
+                            let est_survived = leaf
+                                .len()
+                                .saturating_mul(ids.len())
+                                .min(leaf_sum_dc as usize);
+                            let survived_mem =
+                                self.reserve_memory(est_survived.saturating_mul(4))?;
+                            let mut survived = Vec::new();
+                            for &ord in leaf {
+                                check_read_cancelled()?;
+                                let pos = ord_idx(ord);
+                                let dc = all_counts[pos];
+                                let sb = &all_slot_blocks[pos];
+                                match sb.slot((ord % bsize) as usize)? {
+                                    PostingSlot::DenseAll => {
+                                        survived = ids.clone();
+                                        break;
+                                    }
+                                    PostingSlot::Single(d) => {
+                                        if ids.binary_search(&d).is_ok() {
+                                            survived.push(d);
+                                        }
+                                    }
+                                    PostingSlot::Pair(d0, d1) => {
+                                        if ids.binary_search(&d0).is_ok() {
+                                            survived.push(d0);
+                                        }
+                                        if ids.binary_search(&d1).is_ok() {
+                                            survived.push(d1);
+                                        }
+                                    }
+                                    PostingSlot::Inline { offset, len } => {
+                                        let inline_ids =
+                                            sb.decode_inline(offset, len, dc as usize)?;
+                                        survived.extend(intersect_sorted_u32(&ids, &inline_ids));
+                                    }
+                                    PostingSlot::ExternalPlist { offset, len } => {
+                                        if let Some(bytes) = preloaded_ext.get(&ord) {
+                                            let _decode = acquire_decode_permit()?;
+                                            survived.extend(intersect_posting_v2_with_sorted(
+                                                &ids,
+                                                bytes,
+                                                self.row_count,
+                                            )?);
+                                        } else {
+                                            let r = self.resolve_external_range(offset, len)?;
+                                            survived
+                                                .extend(self.intersect_external_ranged(r, &ids)?);
+                                        }
+                                    }
+                                }
+                            }
+                            survived.sort_unstable();
+                            survived.dedup();
+                            drop(ids);
+                            drop(ids_mem);
+                            cand = CandidateSet::Sparse {
+                                ids: survived,
+                                _mem: survived_mem,
+                            };
+                            continue;
+                        }
+                    }
+                    // Large multi-ordinal leaf -> promote `Sparse` into `Dense` bitset.
+                    let bits_mem = self.reserve_memory(n_words.saturating_mul(8))?;
+                    let mut bits = vec![0u64; n_words];
+                    let mut count = 0usize;
+                    for d in ids {
+                        let i = d as usize;
+                        if i >= n_rows {
+                            return Err(VixError::Malformed("postings doc id OOB".into()));
+                        }
+                        let mask = 1u64 << (i & 63);
+                        if bits[i >> 6] & mask == 0 {
+                            bits[i >> 6] |= mask;
+                            count += 1;
+                        }
+                    }
+                    drop(ids_mem);
+                    cand = CandidateSet::Dense {
+                        bits,
+                        count,
+                        _mem: bits_mem,
+                    };
+                }
+                CandidateSet::Complement {
+                    absent,
+                    _mem: absent_mem,
+                } => {
+                    if leaf.len() == 1 {
+                        let ord = leaf[0];
+                        let pos = ord_idx(ord);
+                        let dc = all_counts[pos];
+                        let sb = &all_slot_blocks[pos];
+                        match sb.slot((ord % bsize) as usize)? {
+                            PostingSlot::DenseAll => {
+                                cand = CandidateSet::Complement {
+                                    absent,
+                                    _mem: absent_mem,
+                                };
+                                continue;
+                            }
+                            PostingSlot::Single(d) => {
+                                if d >= self.row_count {
+                                    return Err(VixError::Malformed("postings doc id OOB".into()));
+                                }
+                                let v = if absent.binary_search(&d).is_err() {
+                                    vec![d]
+                                } else {
+                                    Vec::new()
+                                };
+                                drop(absent);
+                                drop(absent_mem);
+                                cand = CandidateSet::Sparse { ids: v, _mem: None };
+                                continue;
+                            }
+                            PostingSlot::Pair(d0, d1) => {
+                                if d0 >= self.row_count || d1 >= self.row_count {
+                                    return Err(VixError::Malformed("postings doc id OOB".into()));
+                                }
+                                let mut v = Vec::with_capacity(2);
+                                if absent.binary_search(&d0).is_err() {
+                                    v.push(d0);
+                                }
+                                if absent.binary_search(&d1).is_err() {
+                                    v.push(d1);
+                                }
+                                drop(absent);
+                                drop(absent_mem);
+                                cand = CandidateSet::Sparse { ids: v, _mem: None };
+                                continue;
+                            }
+                            PostingSlot::Inline { offset, len } => {
+                                let inline_ids = sb.decode_inline(offset, len, dc as usize)?;
+                                let filtered = diff_sorted_u32(&inline_ids, &absent);
+                                drop(absent);
+                                drop(absent_mem);
+                                cand = CandidateSet::Sparse {
+                                    ids: filtered,
+                                    _mem: None,
+                                };
+                                continue;
+                            }
+                            PostingSlot::ExternalPlist { offset, len } => {
+                                let (fetched_owned, _fetched_mem) =
+                                    if preloaded_ext.contains_key(&ord) {
+                                        (None, None)
+                                    } else {
+                                        let r = self.resolve_external_range(offset, len)?;
+                                        let b = self.plist_region.fetch_range(r)?;
+                                        let m = self.reserve_memory(b.len())?;
+                                        (Some(b), m)
+                                    };
+                                let bytes: &Bytes = fetched_owned
+                                    .as_ref()
+                                    .or_else(|| preloaded_ext.get(&ord))
+                                    .ok_or_else(|| {
+                                        VixError::Malformed("missing fetched plist_v2".into())
+                                    })?;
+
+                                // Complement ∩ Complement = Complement(absent_a ∪ absent_b): stays
+                                // KiB-sized without ever allocating a `Vec<u32>` or dense bitmap!
+                                if let Some(other_len) = posting_v2_complement_len(bytes)
+                                    && (other_len as usize) <= sparse_cap
+                                {
+                                    let other_mem = self
+                                        .reserve_memory((other_len as usize).saturating_mul(4))?;
+                                    let merged_mem = self.reserve_memory(
+                                        absent
+                                            .len()
+                                            .saturating_add(other_len as usize)
+                                            .saturating_mul(4),
+                                    )?;
+                                    let merged = {
+                                        let _decode = acquire_decode_permit()?;
+                                        let other_absent = decode_posting_v2_complement(
+                                            bytes,
+                                            self.row_count,
+                                            sparse_cap,
+                                        )?
+                                        .unwrap_or_default();
+                                        union_sorted_u32(&absent, &other_absent)
+                                    };
+                                    drop(other_mem);
+                                    drop(absent);
+                                    drop(absent_mem);
+                                    if merged.len() <= sparse_cap {
+                                        cand = CandidateSet::Complement {
+                                            absent: merged,
+                                            _mem: merged_mem,
+                                        };
+                                    } else {
+                                        let bits_mem =
+                                            self.reserve_memory(n_words.saturating_mul(8))?;
+                                        let mut bits = vec![u64::MAX; n_words];
+                                        if let Some(last) = bits.last_mut()
+                                            && !n_rows.is_multiple_of(64)
+                                        {
+                                            *last = (1u64 << (n_rows % 64)) - 1;
+                                        }
+                                        for d in merged {
+                                            let i = d as usize;
+                                            if i < n_rows {
+                                                bits[i >> 6] &= !(1u64 << (i & 63));
+                                            }
+                                        }
+                                        drop(merged_mem);
+                                        let count =
+                                            bits.iter().map(|w| w.count_ones() as usize).sum();
+                                        cand = CandidateSet::Dense {
+                                            bits,
+                                            count,
+                                            _mem: bits_mem,
+                                        };
+                                    }
+                                    continue;
+                                }
+
+                                // Complement ∩ Sparse = Sparse(present \ absent).
+                                if dc <= sparse_cap as u64
+                                    && bytes.first().copied()
+                                        != Some(super::postings_v2::POSTING_CODEC_DENSE_ALL)
+                                    && posting_v2_complement_len(bytes).is_none()
+                                {
+                                    let tmp_mem =
+                                        self.reserve_memory((dc as usize).saturating_mul(4))?;
+                                    let out_mem =
+                                        self.reserve_memory((dc as usize).saturating_mul(4))?;
+                                    let filtered = {
+                                        let _decode = acquire_decode_permit()?;
+                                        let ids = decode_posting_v2_all(bytes, self.row_count)?;
+                                        diff_sorted_u32(&ids, &absent)
+                                    };
+                                    drop(tmp_mem);
+                                    drop(absent);
+                                    drop(absent_mem);
+                                    cand = CandidateSet::Sparse {
+                                        ids: filtered,
+                                        _mem: out_mem,
+                                    };
+                                    continue;
+                                }
+
+                                // Complement ∩ Medium/High-density ExternalPlist -> stream into a
+                                // single `Dense` bitmap and clear `absent` bits in place.
+                                let bits_mem = self.reserve_memory(n_words.saturating_mul(8))?;
+                                let (bits, count) = {
+                                    let _decode = acquire_decode_permit()?;
+                                    let mut bits = vec![0u64; n_words];
+                                    union_posting_v2_into_bitset(bytes, self.row_count, &mut bits)?;
+                                    for &d in &absent {
+                                        let i = d as usize;
+                                        if i < n_rows {
+                                            bits[i >> 6] &= !(1u64 << (i & 63));
+                                        }
+                                    }
+                                    let count = bits.iter().map(|w| w.count_ones() as usize).sum();
+                                    (bits, count)
+                                };
+                                drop(absent);
+                                drop(absent_mem);
+                                cand = CandidateSet::Dense {
+                                    bits,
+                                    count,
+                                    _mem: bits_mem,
+                                };
+                                continue;
+                            }
+                        }
+                    }
+                    if leaf_sum_dc <= sparse_cap as u64 {
+                        let (leaf_ext, _leaf_ext_mem) =
+                            fetch_leaf_externals(leaf, &preloaded_ext)?;
+                        let (ids, ids_mem) =
+                            decode_sparse_leaf(leaf, leaf_sum_dc, &preloaded_ext, &leaf_ext)?;
+                        let out_mem = self.reserve_memory(ids.len().saturating_mul(4))?;
+                        let filtered = diff_sorted_u32(&ids, &absent);
+                        drop(ids);
+                        drop(ids_mem);
+                        drop(absent);
+                        drop(absent_mem);
+                        cand = CandidateSet::Sparse {
+                            ids: filtered,
+                            _mem: out_mem,
+                        };
+                        continue;
+                    }
+                    // Large multi-ordinal leaf against `Complement`: materialize `Dense` once
+                    // (fill 1s, clear `absent`) and fall through to streaming dense intersection.
+                    let bits_mem = self.reserve_memory(n_words.saturating_mul(8))?;
+                    let mut bits = vec![u64::MAX; n_words];
+                    if let Some(last) = bits.last_mut()
+                        && !n_rows.is_multiple_of(64)
+                    {
+                        *last = (1u64 << (n_rows % 64)) - 1;
+                    }
+                    for d in absent {
+                        let i = d as usize;
+                        if i < n_rows {
+                            bits[i >> 6] &= !(1u64 << (i & 63));
+                        }
+                    }
+                    drop(absent_mem);
+                    let count = bits.iter().map(|w| w.count_ones() as usize).sum();
+                    cand = CandidateSet::Dense {
+                        bits,
+                        count,
+                        _mem: bits_mem,
+                    };
+                }
+                CandidateSet::Dense { .. } => {}
+            }
+
+            // Dense streaming intersection (zero `decode_posting_v2_all` materialization).
+            let (leaf_ext, _leaf_ext_mem) = fetch_leaf_externals(leaf, &preloaded_ext)?;
+            if let CandidateSet::Dense {
+                ref mut bits,
+                ref mut count,
+                ..
+            } = cand
+            {
+                if leaf.len() == 1 {
+                    let ord = leaf[0];
                     let pos = ord_idx(ord);
                     let dc = all_counts[pos];
                     let sb = &all_slot_blocks[pos];
                     match sb.slot((ord % bsize) as usize)? {
-                        PostingSlot::DenseAll => {
-                            survived = candidates.clone();
-                            break;
-                        }
+                        PostingSlot::DenseAll => {}
                         PostingSlot::Single(d) => {
-                            if candidates.binary_search(&d).is_ok() {
-                                survived.push(d);
+                            let i = d as usize;
+                            if i >= n_rows {
+                                return Err(VixError::Malformed("postings doc id OOB".into()));
                             }
+                            let hit = (bits[i >> 6] & (1u64 << (i & 63))) != 0;
+                            next_bits_buf = None;
+                            cand = CandidateSet::Sparse {
+                                ids: if hit { vec![d] } else { Vec::new() },
+                                _mem: None,
+                            };
+                            continue;
                         }
                         PostingSlot::Pair(d0, d1) => {
-                            if candidates.binary_search(&d0).is_ok() {
-                                survived.push(d0);
+                            let mut v = Vec::with_capacity(2);
+                            for d in [d0, d1] {
+                                let i = d as usize;
+                                if i >= n_rows {
+                                    return Err(VixError::Malformed("postings doc id OOB".into()));
+                                }
+                                if (bits[i >> 6] & (1u64 << (i & 63))) != 0 {
+                                    v.push(d);
+                                }
                             }
-                            if candidates.binary_search(&d1).is_ok() {
-                                survived.push(d1);
-                            }
+                            next_bits_buf = None;
+                            cand = CandidateSet::Sparse { ids: v, _mem: None };
+                            continue;
                         }
                         PostingSlot::Inline { offset, len } => {
-                            let ids = sb.decode_inline(offset, len, dc as usize)?;
-                            survived.extend(intersect_sorted_u32(&candidates, &ids));
+                            let inline_ids = sb.decode_inline(offset, len, dc as usize)?;
+                            let mut v = Vec::with_capacity(inline_ids.len());
+                            for d in inline_ids {
+                                let i = d as usize;
+                                if i >= n_rows {
+                                    return Err(VixError::Malformed("postings doc id OOB".into()));
+                                }
+                                if (bits[i >> 6] & (1u64 << (i & 63))) != 0 {
+                                    v.push(d);
+                                }
+                            }
+                            next_bits_buf = None;
+                            cand = CandidateSet::Sparse { ids: v, _mem: None };
+                            continue;
                         }
-                        PostingSlot::ExternalPlist { offset, len } => {
-                            if let Some(bytes) = eager_map.get(&ord) {
-                                survived.extend(intersect_posting_v2_with_sorted(
-                                    &candidates,
-                                    bytes,
-                                    self.row_count,
-                                )?);
-                            } else {
-                                let r = self.resolve_external_range(offset, len)?;
-                                survived.extend(self.intersect_external_ranged(r, &candidates)?);
+                        PostingSlot::ExternalPlist { .. } => {
+                            let bytes = preloaded_ext
+                                .get(&ord)
+                                .or_else(|| leaf_ext.get(&ord))
+                                .ok_or_else(|| {
+                                    VixError::Malformed("missing fetched plist_v2".into())
+                                })?;
+                            let _decode = acquire_decode_permit()?;
+                            *count = intersect_posting_v2_into_bitset(bytes, self.row_count, bits)?;
+                        }
+                    }
+                } else {
+                    if next_bits_buf.is_none() {
+                        let mem = self.reserve_memory(n_words.saturating_mul(8))?;
+                        next_bits_buf = Some((vec![0u64; n_words], mem));
+                    }
+                    let (next_bits, _) = next_bits_buf.as_mut().unwrap();
+                    next_bits.fill(0);
+                    {
+                        let _decode = acquire_decode_permit()?;
+                        for (idx, &ord) in leaf.iter().enumerate() {
+                            if idx.is_multiple_of(256) {
+                                check_read_cancelled()?;
+                            }
+                            let pos = ord_idx(ord);
+                            let dc = all_counts[pos];
+                            let sb = &all_slot_blocks[pos];
+                            match sb.slot((ord % bsize) as usize)? {
+                                PostingSlot::DenseAll => {
+                                    next_bits.copy_from_slice(bits);
+                                    break;
+                                }
+                                PostingSlot::Single(d) => {
+                                    let i = d as usize;
+                                    if i < n_rows {
+                                        let mask = 1u64 << (i & 63);
+                                        if (bits[i >> 6] & mask) != 0 {
+                                            next_bits[i >> 6] |= mask;
+                                        }
+                                    }
+                                }
+                                PostingSlot::Pair(d0, d1) => {
+                                    for d in [d0, d1] {
+                                        let i = d as usize;
+                                        if i < n_rows {
+                                            let mask = 1u64 << (i & 63);
+                                            if (bits[i >> 6] & mask) != 0 {
+                                                next_bits[i >> 6] |= mask;
+                                            }
+                                        }
+                                    }
+                                }
+                                PostingSlot::Inline { offset, len } => {
+                                    for d in sb.decode_inline(offset, len, dc as usize)? {
+                                        let i = d as usize;
+                                        if i < n_rows {
+                                            let mask = 1u64 << (i & 63);
+                                            if (bits[i >> 6] & mask) != 0 {
+                                                next_bits[i >> 6] |= mask;
+                                            }
+                                        }
+                                    }
+                                }
+                                PostingSlot::ExternalPlist { .. } => {
+                                    let bytes = preloaded_ext
+                                        .get(&ord)
+                                        .or_else(|| leaf_ext.get(&ord))
+                                        .ok_or_else(|| {
+                                            VixError::Malformed("missing fetched plist_v2".into())
+                                        })?;
+                                    intersect_posting_v2_or_into_bitset(
+                                        bytes,
+                                        self.row_count,
+                                        bits,
+                                        next_bits,
+                                    )?;
+                                }
                             }
                         }
                     }
+                    let next_count: usize = next_bits.iter().map(|w| w.count_ones() as usize).sum();
+                    std::mem::swap(bits, next_bits);
+                    *count = next_count;
                 }
-                survived.sort_unstable();
-                survived.dedup();
-                candidates = survived;
+            }
+            drop(leaf_ext);
+            drop(_leaf_ext_mem);
+
+            // If a dense intersection shrank to a tiny candidate set and more leaves remain,
+            // compact back to `Sparse` and release the dense bitsets so subsequent large lazy
+            // leaves can use O(|ids|) ranged skip-span probes.
+            if has_more_leaves
+                && let CandidateSet::Dense { count, .. } = &cand
+                && *count > 0
+                && *count <= COMPACT_DENSE_TO_SPARSE_MAX
+                && let CandidateSet::Dense { bits, count, _mem } = cand
+            {
+                let ids_mem = self.reserve_memory(count.saturating_mul(4))?;
+                let mut ids = Vec::with_capacity(count);
+                for (wi, &word) in bits.iter().enumerate() {
+                    let mut w = word;
+                    let base = (wi * 64) as u32;
+                    while w != 0 {
+                        let tz = w.trailing_zeros();
+                        let doc = base + tz;
+                        if (doc as usize) < n_rows {
+                            ids.push(doc);
+                        }
+                        w &= w - 1;
+                    }
+                }
+                drop(bits);
+                drop(_mem);
+                next_bits_buf = None;
+                cand = CandidateSet::Sparse { ids, _mem: ids_mem };
             }
         }
 
-        let len = self.row_count as usize;
-        let mut builder = BooleanBufferBuilder::new(len);
-        builder.append_n(len, false);
-        for d in candidates {
-            if d >= self.row_count {
-                return Err(VixError::Malformed("intersected doc id OOB".into()));
-            }
-            builder.set_bit(d as usize, true);
+        // Release scratch buffers before reserving the output Arrow bitmap.
+        drop(next_bits_buf);
+        drop(preloaded_ext);
+        drop(preloaded_mem);
+
+        if cand.is_empty(n_rows) {
+            return Ok(Some(BooleanBuffer::new_unset(n_rows)));
         }
-        Ok(Some(builder.finish()))
+        let _out_mem = self.reserve_memory(n_rows.div_ceil(8))?;
+        let bm = match cand {
+            CandidateSet::Sparse { ids, .. } => sparse_to_boolean_buffer(&ids, n_rows)?,
+            CandidateSet::Complement { absent, .. } => {
+                complement_to_boolean_buffer(&absent, n_rows)?
+            }
+            CandidateSet::Dense { bits, .. } => bitset_to_boolean_buffer(&bits, n_rows),
+        };
+        Ok(Some(bm))
     }
 
     /// Load all term metadata + `plist_v2` + `dict_blocks_v2` in 3 contiguous reads for compaction merge.
@@ -2539,6 +3050,7 @@ impl VxiV2Reader {
         let total_len = (rel_range.end - rel_range.start) as usize;
         if total_len <= 64 * 1024 {
             let full = self.plist_region.fetch_range(rel_range)?;
+            let _decode = acquire_decode_permit()?;
             return intersect_posting_v2_with_sorted(candidates, &full, self.row_count);
         }
         let probe_len = total_len.min(16 * 1024);
@@ -2585,6 +3097,7 @@ impl VxiV2Reader {
                 for (c, bytes) in touched_chunks.into_iter().zip(fetched) {
                     chunk_map.insert(c, bytes);
                 }
+                let _decode = acquire_decode_permit()?;
                 let mut out = Vec::with_capacity(candidates.len().min(4096));
                 for &id in candidates {
                     let c = (id as usize) / BITSET_CHUNK_ROWS;
@@ -2622,6 +3135,7 @@ impl VxiV2Reader {
                 let total_span_bytes: usize = spans.iter().map(|(_, r)| r.end - r.start).sum();
                 if total_span_bytes * 100 >= total_len * 60 {
                     let full = self.plist_region.fetch_range(rel_range)?;
+                    let _decode = acquire_decode_permit()?;
                     return intersect_posting_v2_with_sorted(candidates, &full, self.row_count);
                 }
                 let ranges: Vec<Range<u64>> = spans
@@ -2633,6 +3147,7 @@ impl VxiV2Reader {
                 for ((span_idx, _), bytes) in spans.into_iter().zip(fetched) {
                     span_map.insert(span_idx, bytes);
                 }
+                let _decode = acquire_decode_permit()?;
                 let mut out = Vec::with_capacity(candidates.len().min(4096));
                 let mut decoded_span = Vec::with_capacity(super::PLIST_V2_SKIP_DOCS);
                 let mut cur_span: Option<usize> = None;
@@ -2710,6 +3225,7 @@ impl VxiV2Reader {
             let r0 = self.resolve_external_range(*off0, *len0)?;
             let r1 = self.resolve_external_range(*off1, *len1)?;
             let fetched = self.plist_region.fetch_many(vec![r0, r1], 64 * 1024)?;
+            let _decode = acquire_decode_permit()?;
             let mut c0 = PostingV2Cursor::from_plist(&fetched[0], self.row_count)?;
             let mut c1 = PostingV2Cursor::from_plist(&fetched[1], self.row_count)?;
             return intersect_two_postings_v2(&mut c0, &mut c1, Some(lim));
@@ -2737,11 +3253,16 @@ impl VxiV2Reader {
         let mut candidates = match &items[0].2 {
             PostingSlot::Single(d) => vec![*d],
             PostingSlot::Pair(d0, d1) => vec![*d0, *d1],
-            PostingSlot::DenseAll => (0..self.row_count).collect(),
+            PostingSlot::DenseAll => {
+                let _mem = self.reserve_memory((self.row_count as usize).saturating_mul(4))?;
+                (0..self.row_count).collect()
+            }
             PostingSlot::Inline { offset, len } => {
                 items[0].3.decode_inline(*offset, *len, items[0].1 as usize)?
             }
             PostingSlot::ExternalPlist { .. } => {
+                let _mem = self.reserve_memory((items[0].1 as usize).saturating_mul(4))?;
+                let _decode = acquire_decode_permit()?;
                 decode_posting_v2_all(&eager_bytes[&0], self.row_count)?
             }
         };
@@ -2779,6 +3300,7 @@ impl VxiV2Reader {
                 }
                 PostingSlot::ExternalPlist { offset, len } => {
                     if let Some(bytes) = eager_bytes.get(&i) {
+                        let _decode = acquire_decode_permit()?;
                         intersect_posting_v2_with_sorted(&candidates, bytes, self.row_count)?
                     } else {
                         let range = self.resolve_external_range(*offset, *len)?;
@@ -2951,6 +3473,8 @@ impl VxiV2Reader {
         }
         if !ext_ranges.is_empty() {
             let fetched = self.plist_region.fetch_many(ext_ranges, 256 * 1024)?;
+            let _mem = self.reserve_memory((estimated_docs as usize).saturating_mul(4))?;
+            let _decode = acquire_decode_permit()?;
             for bytes in fetched {
                 all_docs.extend(decode_posting_v2_all(&bytes, self.row_count)?);
             }
@@ -2976,4 +3500,119 @@ fn intersect_sorted_u32(a: &[u32], b: &[u32]) -> Vec<u32> {
         }
     }
     out
+}
+
+fn union_sorted_u32(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(a.len().saturating_add(b.len()));
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        let v = match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => {
+                let x = a[i];
+                i += 1;
+                x
+            }
+            std::cmp::Ordering::Greater => {
+                let x = b[j];
+                j += 1;
+                x
+            }
+            std::cmp::Ordering::Equal => {
+                let x = a[i];
+                i += 1;
+                j += 1;
+                x
+            }
+        };
+        if out.last().copied() != Some(v) {
+            out.push(v);
+        }
+    }
+    for &x in &a[i..] {
+        if out.last().copied() != Some(x) {
+            out.push(x);
+        }
+    }
+    for &x in &b[j..] {
+        if out.last().copied() != Some(x) {
+            out.push(x);
+        }
+    }
+    out
+}
+
+fn diff_sorted_u32(present: &[u32], absent: &[u32]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(present.len());
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < present.len() && j < absent.len() {
+        match present[i].cmp(&absent[j]) {
+            std::cmp::Ordering::Less => {
+                out.push(present[i]);
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out.extend_from_slice(&present[i..]);
+    out
+}
+
+fn bitset_to_boolean_buffer(bits: &[u64], n_rows: usize) -> BooleanBuffer {
+    let n_bytes = n_rows.div_ceil(8);
+    let mut buf = MutableBuffer::with_capacity(n_bytes);
+    let full_words = n_bytes / 8;
+    for &w in &bits[..full_words] {
+        buf.extend_from_slice(&w.to_le_bytes());
+    }
+    let rem_bytes = n_bytes % 8;
+    if rem_bytes > 0 {
+        let last = bits[full_words].to_le_bytes();
+        buf.extend_from_slice(&last[..rem_bytes]);
+    }
+    let rem_bits = n_rows & 7;
+    if rem_bits != 0
+        && let Some(last) = buf.as_slice_mut().last_mut()
+    {
+        *last &= (1u8 << rem_bits) - 1;
+    }
+    BooleanBuffer::new(Buffer::from(buf), 0, n_rows)
+}
+
+fn sparse_to_boolean_buffer(ids: &[u32], n_rows: usize) -> Result<BooleanBuffer> {
+    let n_bytes = n_rows.div_ceil(8);
+    let mut buf = MutableBuffer::from_len_zeroed(n_bytes);
+    let dst = buf.as_slice_mut();
+    for &d in ids {
+        let idx = d as usize;
+        if idx >= n_rows {
+            return Err(VixError::Malformed("postings doc id OOB".into()));
+        }
+        dst[idx >> 3] |= 1u8 << (idx & 7);
+    }
+    Ok(BooleanBuffer::new(Buffer::from(buf), 0, n_rows))
+}
+
+fn complement_to_boolean_buffer(absent: &[u32], n_rows: usize) -> Result<BooleanBuffer> {
+    let n_bytes = n_rows.div_ceil(8);
+    let mut buf = MutableBuffer::with_capacity(n_bytes);
+    buf.resize(n_bytes, 0xFF);
+    let dst = buf.as_slice_mut();
+    let rem_bits = n_rows & 7;
+    if rem_bits != 0
+        && let Some(last) = dst.last_mut()
+    {
+        *last = (1u8 << rem_bits) - 1;
+    }
+    for &d in absent {
+        let idx = d as usize;
+        if idx >= n_rows {
+            return Err(VixError::Malformed("postings doc id OOB".into()));
+        }
+        dst[idx >> 3] &= !(1u8 << (idx & 7));
+    }
+    Ok(BooleanBuffer::new(Buffer::from(buf), 0, n_rows))
 }

@@ -440,6 +440,9 @@ impl DictV2Index {
             .ok_or_else(|| {
                 VixError::Malformed(format!("dict_v3 decoded_len {decoded_len} exceeds cap"))
             })?;
+        let _raw_mem = crate::source::current_reader_memory_if_present()
+            .map(|mem| mem.reserve(decoded_len))
+            .transpose()?;
         let raw = zstd::bulk::decompress(compressed, decoded_len)
             .map_err(|e| VixError::Malformed(format!("dict_v3 zstd decode: {e}")))?;
         Self::parse_raw(&raw)

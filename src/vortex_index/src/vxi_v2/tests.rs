@@ -937,3 +937,612 @@ fn vxi_v2_multi_leaf_and_batches_small_external_plists_into_single_rtt() {
     let bm_err = rdr.postings_union_into(&err_ords, true).unwrap();
     assert_eq!(bm, &bm_svc & &bm_err);
 }
+
+#[test]
+fn vxi_v2_streaming_postings_parity_all_codecs_and_non_aligned_row_counts() {
+    use arrow::buffer::{BooleanBuffer, Buffer, MutableBuffer};
+
+    use crate::vxi_v2::postings_v2::{
+        count_posting_v2_filtered, decode_posting_v2_complement, intersect_posting_v2_into_bitset,
+        intersect_posting_v2_or_into_bitset, union_posting_v2_into_bitset,
+    };
+
+    for &row_count in &[1u32, 63, 64, 65, 4_097, 65_537, 150_003] {
+        let n = row_count as usize;
+        let n_words = n.div_ceil(64);
+
+        let all: Vec<u32> = (0..row_count).collect();
+        let high_freq: Vec<u32> = (0..row_count).filter(|&i| i % 500 != 17).collect();
+        let sparse: Vec<u32> = (0..row_count).step_by(97.min(n.max(1))).collect();
+        let medium: Vec<u32> = (0..row_count).filter(|&i| (i % 5) < 2).collect();
+
+        let cases: Vec<(&str, Vec<u32>, Vec<u8>)> = vec![
+            ("dense_all", all.clone(), encode_posting_v2(&all, row_count).unwrap()),
+            (
+                "complement",
+                high_freq.clone(),
+                encode_posting_v2(&high_freq, row_count).unwrap(),
+            ),
+            (
+                "sparse",
+                sparse.clone(),
+                encode_posting_v2(&sparse, row_count).unwrap(),
+            ),
+            (
+                "medium",
+                medium.clone(),
+                encode_posting_v2(&medium, row_count).unwrap(),
+            ),
+        ];
+
+        // Build a deterministic filter with a non-zero bit offset to exercise `BitChunks` alignment.
+        let padded_len = n + 13;
+        let mut fbuf = MutableBuffer::from_len_zeroed(padded_len.div_ceil(8));
+        for i in 0..padded_len {
+            if (i * 7 + 3) % 11 < 4 {
+                fbuf.as_slice_mut()[i >> 3] |= 1u8 << (i & 7);
+            }
+        }
+        let filter_full = BooleanBuffer::new(Buffer::from(fbuf), 0, padded_len);
+        let filter = filter_full.slice(13, n);
+
+        // Initial candidate bitset for in-place intersection & multi-ordinal OR-intersection.
+        let mut base_bits = vec![0u64; n_words];
+        for i in 0..n {
+            if (i % 3) != 1 {
+                base_bits[i >> 6] |= 1u64 << (i & 63);
+            }
+        }
+
+        for (label, expected_ids, encoded) in &cases {
+            // 1. union_posting_v2_into_bitset (into empty AND into pre-populated bitset)
+            let mut dst = vec![0u64; n_words];
+            union_posting_v2_into_bitset(encoded, row_count, &mut dst).unwrap();
+            let got: Vec<u32> = (0..n)
+                .filter(|&i| (dst[i >> 6] & (1u64 << (i & 63))) != 0)
+                .map(|i| i as u32)
+                .collect();
+            assert_eq!(got, *expected_ids, "union mismatch for {label} rows={row_count}");
+
+            let mut merged = base_bits.clone();
+            union_posting_v2_into_bitset(encoded, row_count, &mut merged).unwrap();
+            for i in 0..n {
+                let in_base = (base_bits[i >> 6] & (1u64 << (i & 63))) != 0;
+                let in_post = (dst[i >> 6] & (1u64 << (i & 63))) != 0;
+                let in_merged = (merged[i >> 6] & (1u64 << (i & 63))) != 0;
+                assert_eq!(
+                    in_merged,
+                    in_base || in_post,
+                    "union-into-nonempty mismatch at {i} for {label} rows={row_count}"
+                );
+            }
+
+            // 2. intersect_posting_v2_into_bitset (in-place)
+            let mut cand = base_bits.clone();
+            let cnt = intersect_posting_v2_into_bitset(encoded, row_count, &mut cand).unwrap();
+            let mut expected_cnt = 0usize;
+            for i in 0..n {
+                let exp = ((base_bits[i >> 6] & (1u64 << (i & 63))) != 0)
+                    && ((dst[i >> 6] & (1u64 << (i & 63))) != 0);
+                let actual = (cand[i >> 6] & (1u64 << (i & 63))) != 0;
+                assert_eq!(
+                    actual, exp,
+                    "in-place intersect mismatch at {i} for {label} rows={row_count}"
+                );
+                if exp {
+                    expected_cnt += 1;
+                }
+            }
+            assert_eq!(cnt, expected_cnt, "intersect count mismatch for {label} rows={row_count}");
+
+            // 3. intersect_posting_v2_or_into_bitset
+            let mut next = vec![0u64; n_words];
+            intersect_posting_v2_or_into_bitset(encoded, row_count, &base_bits, &mut next)
+                .unwrap();
+            assert_eq!(
+                next, cand,
+                "or-intersect mismatch for {label} rows={row_count}"
+            );
+
+            // 4. count_posting_v2_filtered (non-zero slice offset!)
+            let got_hits = count_posting_v2_filtered(encoded, row_count, &filter).unwrap();
+            let exp_hits = expected_ids
+                .iter()
+                .filter(|&&d| filter.value(d as usize))
+                .count() as u64;
+            assert_eq!(
+                got_hits, exp_hits,
+                "filtered count mismatch for {label} rows={row_count}"
+            );
+
+            // 5. decode_posting_v2_complement when complement-encoded
+            if encoded[0] == POSTING_CODEC_COMPLEMENT_BITPACK_SKIP {
+                let absent = decode_posting_v2_complement(encoded, row_count, n)
+                    .unwrap()
+                    .expect("complement blob must decode");
+                let exp_absent: Vec<u32> = (0..row_count)
+                    .filter(|d| expected_ids.binary_search(d).is_err())
+                    .collect();
+                assert_eq!(absent, exp_absent, "complement absent mismatch rows={row_count}");
+            }
+        }
+    }
+}
+
+#[test]
+fn vxi_v2_complement_x_complement_and_vpc_flow_query_shape_bounded_memory() {
+    use arrow::{
+        array::{Int64Array, RecordBatch, StringArray},
+        datatypes::{DataType, Field, Schema},
+    };
+
+    use crate::{
+        VixError, VixQuery, VixReadOperation, VixReader, VixWriter, VixWriterOptions,
+        with_read_operation,
+    };
+
+    struct TrackingBudget {
+        limit: AtomicUsize,
+        peak: AtomicUsize,
+    }
+    impl TrackingBudget {
+        fn new(limit: usize) -> Arc<Self> {
+            Arc::new(Self {
+                limit: AtomicUsize::new(limit),
+                peak: AtomicUsize::new(0),
+            })
+        }
+        fn reset_peak(&self) {
+            self.peak.store(0, Ordering::SeqCst);
+        }
+    }
+    impl VixReadOperation for TrackingBudget {
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+        fn check_memory(&self, owned_bytes: usize) -> crate::Result<()> {
+            self.peak.fetch_max(owned_bytes, Ordering::SeqCst);
+            if owned_bytes > self.limit.load(Ordering::SeqCst) {
+                return Err(VixError::Callback(anyhow::anyhow!(
+                    "budget exceeded: {owned_bytes} > {}",
+                    self.limit.load(Ordering::SeqCst)
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    // Reproduce the prod `aws_vpc_flow_logs` query shape at 120,000 rows:
+    // - `action`: 99.95% "ACCEPT" (ComplementBitPack4xSkip)
+    // - `srcport`: present on 99.97% rows, omitted (NULL) on 0.03% (KeyExists -> ComplementBitPack4xSkip)
+    // - `protocol`: 60% "6" (ChunkedBitset), 40% "17"
+    // - `dstaddr`, `interface_id`, `dstport`: sparse BitPack4xSkip
+    const ROWS: usize = 120_000;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("_timestamp", DataType::Int64, false),
+        Field::new("action", DataType::Utf8, false),
+        Field::new("srcport", DataType::Utf8, true),
+        Field::new("protocol", DataType::Utf8, false),
+        Field::new("dstaddr", DataType::Utf8, false),
+        Field::new("interface_id", DataType::Utf8, false),
+        Field::new("dstport", DataType::Utf8, false),
+    ]));
+
+    let actions: Vec<&str> = (0..ROWS)
+        .map(|i| if i % 2000 == 13 { "REJECT" } else { "ACCEPT" })
+        .collect();
+    let srcports: Vec<Option<String>> = (0..ROWS)
+        .map(|i| {
+            if i % 3500 == 7 {
+                None
+            } else if i % 19 == 0 {
+                Some("80".to_string())
+            } else if i % 23 == 0 {
+                Some("443".to_string())
+            } else {
+                Some(format!("{}", 10_000 + (i % 500)))
+            }
+        })
+        .collect();
+    let protocols: Vec<&str> = (0..ROWS)
+        .map(|i| if i % 5 < 3 { "6" } else { "17" })
+        .collect();
+    let dstaddrs: Vec<String> = (0..ROWS)
+        .map(|i| format!("10.0.{}.{}", (i / 250) % 2, i % 250))
+        .collect();
+    let enis: Vec<String> = (0..ROWS).map(|i| format!("eni-{:02}", i % 40)).collect();
+    let dstports: Vec<String> = (0..ROWS)
+        .map(|i| match i % 20 {
+            0 => "80".to_string(),
+            1 => "443".to_string(),
+            2 => "9180".to_string(),
+            3 => "9181".to_string(),
+            other => format!("{}", 20_000 + other),
+        })
+        .collect();
+
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from_iter_values(1..=ROWS as i64)),
+            Arc::new(StringArray::from(actions.clone())),
+            Arc::new(StringArray::from(srcports.clone())),
+            Arc::new(StringArray::from(protocols.clone())),
+            Arc::new(StringArray::from(dstaddrs.clone())),
+            Arc::new(StringArray::from(enis.clone())),
+            Arc::new(StringArray::from(dstports.clone())),
+        ],
+    )
+    .unwrap();
+
+    let mut writer = VixWriter::new(
+        &schema,
+        VixWriterOptions {
+            vxi_v2: true,
+            ..Default::default()
+        },
+        false,
+    );
+    writer
+        .push_batch_with_source(
+            &batch,
+            &StringArray::from_iter_values(std::iter::repeat_n("{}", ROWS)),
+            None,
+        )
+        .unwrap();
+    let (data_bytes, index_bytes) = writer.finish().unwrap();
+    let data_src = CountingSource::new(Bytes::from(data_bytes));
+    let index_src = CountingSource::new(Bytes::from(index_bytes.expect("vxi_v2 sidecar")));
+    let reader = VixReader::open_ranged_with_index_sidecar_first(
+        Arc::clone(&data_src) as Arc<dyn VixRangeSource>,
+        Some(Arc::clone(&index_src) as Arc<dyn VixRangeSource>),
+        true,
+    )
+    .unwrap();
+    assert!(reader.is_vxi_v2(), "writer must produce vxi_v2 sidecar");
+
+    let exact = |f: &str, v: &str| VixQuery::Exact {
+        field: f.to_string(),
+        token: v.as_bytes().to_vec(),
+    };
+
+    // 1. Worst-case Complement ∩ Complement (no selective IN leaf):
+    //    Must NOT expand either 99.95% posting into a `Vec<u32>` (which would be 480 KiB x 2)!
+    let dense_only_query = VixQuery::And(vec![
+        exact("action", "ACCEPT"),
+        VixQuery::KeyExists {
+            path: "srcport".to_string(),
+        },
+    ]);
+    let budget = TrackingBudget::new(usize::MAX);
+    let budget_op: Arc<dyn VixReadOperation> = budget.clone();
+    // Warm metadata caches once before measuring query delta.
+    let warm_bm = with_read_operation(Arc::clone(&budget_op), || reader.eval(&dense_only_query))
+        .unwrap();
+    let retained_after_warm = reader.memory_size();
+    budget.reset_peak();
+    let bm_dense = with_read_operation(Arc::clone(&budget_op), || reader.eval(&dense_only_query))
+        .unwrap();
+    assert_eq!(bm_dense, warm_bm);
+    for i in 0..ROWS {
+        let exp = actions[i] == "ACCEPT" && srcports[i].is_some();
+        assert_eq!(bm_dense.value(i), exp, "Complement x Complement mismatch at {i}");
+    }
+    let peak_delta = budget
+        .peak
+        .load(Ordering::SeqCst)
+        .saturating_sub(retained_after_warm);
+    let full_vec_u32_bytes = ROWS * std::mem::size_of::<u32>(); // 480 KiB
+    assert!(
+        peak_delta < full_vec_u32_bytes / 4,
+        "Complement x Complement delta {peak_delta} bytes should stay well below a single Vec<u32> ({full_vec_u32_bytes} bytes)"
+    );
+
+    // 1b. Tight `ZO_VIX_EVAL_MAX_BYTES`-style budget MUST refuse `vxi_v2` evaluation cleanly!
+    budget
+        .limit
+        .store(retained_after_warm + 1024, Ordering::SeqCst);
+    let refused = with_read_operation(Arc::clone(&budget_op), || reader.eval(&dense_only_query));
+    assert!(
+        refused.is_err(),
+        "vxi_v2 must honor ReaderMemory / ZO_VIX_EVAL_MAX_BYTES limit"
+    );
+    budget.limit.store(usize::MAX, Ordering::SeqCst);
+
+    // 2. Full VPC flow query shape (with `eval_and` pure-point `Or` lifting + `NOT IN`):
+    let vpc_query = VixQuery::And(vec![
+        exact("action", "ACCEPT"),
+        VixQuery::KeyExists {
+            path: "srcport".to_string(),
+        },
+        VixQuery::Or(vec![
+            exact("dstaddr", "10.0.0.10"),
+            exact("dstaddr", "10.0.1.25"),
+        ]),
+        VixQuery::Or(vec![
+            exact("interface_id", "eni-02"),
+            exact("interface_id", "eni-05"),
+        ]),
+        VixQuery::Or(vec![
+            exact("dstport", "80"),
+            exact("dstport", "443"),
+            exact("dstport", "9180"),
+            exact("dstport", "9181"),
+        ]),
+        exact("protocol", "6"),
+        VixQuery::Not(Box::new(VixQuery::Or(vec![
+            exact("srcport", "80"),
+            exact("srcport", "443"),
+        ]))),
+    ]);
+    let bm_vpc = with_read_operation(Arc::clone(&budget_op), || reader.eval(&vpc_query)).unwrap();
+    for i in 0..ROWS {
+        let exp = actions[i] == "ACCEPT"
+            && srcports[i].is_some()
+            && matches!(dstaddrs[i].as_str(), "10.0.0.10" | "10.0.1.25")
+            && matches!(enis[i].as_str(), "eni-02" | "eni-05")
+            && matches!(dstports[i].as_str(), "80" | "443" | "9180" | "9181")
+            && protocols[i] == "6"
+            && !matches!(srcports[i].as_deref(), Some("80") | Some("443"));
+        assert_eq!(bm_vpc.value(i), exp, "VPC flow query mismatch at row {i}");
+    }
+
+    // 3. Pure-point `Or` missing all arms short-circuits in dictionary wave (ZERO postings IO!).
+    let missing_in = VixQuery::And(vec![
+        exact("action", "ACCEPT"),
+        VixQuery::KeyExists {
+            path: "srcport".to_string(),
+        },
+        VixQuery::Or(vec![
+            exact("dstaddr", "192.0.2.1"),
+            exact("dstaddr", "192.0.2.2"),
+        ]),
+    ]);
+    // Open a fresh ranged reader so caches are cold, then verify `missing_in` reads <= 2 fetches
+    // (dict wave only — never touches terms_v2 or plist_v2!).
+    let fresh_idx = CountingSource::new(Bytes::clone(&index_src.data));
+    let fresh_reader = VixReader::open_ranged_with_index_sidecar_first(
+        Arc::clone(&data_src) as Arc<dyn VixRangeSource>,
+        Some(Arc::clone(&fresh_idx) as Arc<dyn VixRangeSource>),
+        true,
+    )
+    .unwrap();
+    fresh_idx.reset();
+    let bm_miss = fresh_reader.eval(&missing_in).unwrap();
+    assert_eq!(bm_miss.count_set_bits(), 0);
+    assert!(
+        fresh_idx.fetches() <= 1,
+        "missing lifted IN must short-circuit in 1 dict RTT with zero postings IO, got {} fetches",
+        fresh_idx.fetches()
+    );
+
+    // 4. Preserve exact `FieldNotIndexed` semantics when an `Or` references an unindexed field:
+    let absent_point_with_unindexed_or = VixQuery::And(vec![
+        exact("dstaddr", "192.0.2.99"),
+        VixQuery::Or(vec![
+            exact("no_such_field", "a"),
+            exact("no_such_field", "b"),
+        ]),
+    ]);
+    assert_eq!(
+        reader
+            .eval(&absent_point_with_unindexed_or)
+            .unwrap()
+            .count_set_bits(),
+        0,
+        "absent Exact point must still short-circuit before unindexed Or composite"
+    );
+    let present_point_with_unindexed_or = VixQuery::And(vec![
+        exact("action", "ACCEPT"),
+        VixQuery::Or(vec![
+            exact("no_such_field", "a"),
+            exact("no_such_field", "b"),
+        ]),
+    ]);
+    assert!(
+        reader.eval(&present_point_with_unindexed_or).is_err(),
+        "unindexed field in Or must still fail when preceding Exact points match"
+    );
+
+    // 5. Large Or (> 64 arms) stays in composites and produces exact parity.
+    let large_or_arms: Vec<VixQuery> = (0..70)
+        .map(|k| exact("dstaddr", &format!("10.0.0.{k}")))
+        .collect();
+    let large_or_query = VixQuery::And(vec![
+        exact("action", "ACCEPT"),
+        exact("protocol", "6"),
+        VixQuery::Or(large_or_arms),
+    ]);
+    let bm_large = reader.eval(&large_or_query).unwrap();
+    for i in 0..ROWS {
+        let in_70 = (i / 250) % 2 == 0 && (i % 250) < 70;
+        let exp = actions[i] == "ACCEPT" && protocols[i] == "6" && in_70;
+        assert_eq!(bm_large.value(i), exp, "large >64-arm Or mismatch at row {i}");
+    }
+}
+
+#[test]
+fn vxi_v2_decode_permit_bounds_concurrency_and_never_wraps_io() {
+    use std::{
+        cell::Cell,
+        sync::{Condvar, Mutex},
+        time::Duration,
+    };
+
+    use crate::{VixReadOperation, with_read_operation};
+
+    thread_local! {
+        static THREAD_IN_DECODE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    struct IoGuardSource {
+        data: Bytes,
+        io_during_decode: AtomicUsize,
+    }
+    impl VixRangeSource for IoGuardSource {
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+        fn fetch(&self, range: std::ops::Range<u64>) -> BoxFuture<'static, anyhow::Result<Bytes>> {
+            if THREAD_IN_DECODE.with(Cell::get) {
+                self.io_during_decode.fetch_add(1, Ordering::SeqCst);
+            }
+            futures::future::ready(Ok(
+                self.data.slice(range.start as usize..range.end as usize)
+            ))
+            .boxed()
+        }
+        fn fetch_many_sparse(
+            &self,
+            ranges: Vec<std::ops::Range<u64>>,
+            _max_gap: u64,
+        ) -> BoxFuture<'static, anyhow::Result<Vec<Bytes>>> {
+            if THREAD_IN_DECODE.with(Cell::get) {
+                self.io_during_decode.fetch_add(1, Ordering::SeqCst);
+            }
+            let out = ranges
+                .into_iter()
+                .map(|r| self.data.slice(r.start as usize..r.end as usize))
+                .collect();
+            futures::future::ready(Ok(out)).boxed()
+        }
+    }
+
+    struct BoundedDecodeOp {
+        limit: usize,
+        state: Mutex<usize>,
+        cv: Condvar,
+        peak: AtomicUsize,
+        acquisitions: AtomicUsize,
+    }
+    struct Permit {
+        op: Arc<BoundedDecodeOp>,
+    }
+    impl Drop for Permit {
+        fn drop(&mut self) {
+            THREAD_IN_DECODE.with(|c| c.set(false));
+            let mut used = self.op.state.lock().unwrap();
+            *used -= 1;
+            self.op.cv.notify_one();
+        }
+    }
+    impl VixReadOperation for BoundedDecodeOp {
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+        fn acquire_decode_permit(&self) -> crate::Result<Option<Box<dyn Send + Sync>>> {
+            unreachable!("use Arc-wrapped wrapper below")
+        }
+    }
+    struct ArcDecodeOp(Arc<BoundedDecodeOp>);
+    impl VixReadOperation for ArcDecodeOp {
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+        fn acquire_decode_permit(&self) -> crate::Result<Option<Box<dyn Send + Sync>>> {
+            let mut used = self.0.state.lock().unwrap();
+            while *used >= self.0.limit {
+                used = self.0.cv.wait(used).unwrap();
+            }
+            *used += 1;
+            self.0.peak.fetch_max(*used, Ordering::SeqCst);
+            self.0.acquisitions.fetch_add(1, Ordering::SeqCst);
+            drop(used);
+            THREAD_IN_DECODE.with(|c| c.set(true));
+            // Brief hold to ensure multiple contending threads actually overlap on the gate.
+            std::thread::sleep(Duration::from_millis(2));
+            Ok(Some(Box::new(Permit {
+                op: Arc::clone(&self.0),
+            })))
+        }
+    }
+
+    let row_count = 100_000u32;
+    let mut w = VxiV2Writer::new(row_count, VxiV2WriteOptions::default()).unwrap();
+    w.set_fields(&[FieldEntry {
+        name: "f".to_string(),
+        types: FieldTypeFlags::TERM,
+    }])
+    .unwrap();
+    let hf_a: Vec<u32> = (0..row_count).filter(|&i| i % 500 != 1).collect();
+    let hf_b: Vec<u32> = (0..row_count).filter(|&i| i % 700 != 2).collect();
+    let med: Vec<u32> = (0..row_count).filter(|&i| i % 3 == 0).collect();
+    let sparse: Vec<u32> = (0..row_count).step_by(400).collect();
+    w.push_term(&ckey(0, b"a_hf"), &hf_a).unwrap();
+    w.push_term(&ckey(0, b"b_hf"), &hf_b).unwrap();
+    w.push_term(&ckey(0, b"c_med"), &med).unwrap();
+    w.push_term(&ckey(0, b"d_sp"), &sparse).unwrap();
+    // Add padding so plist_v2 sits outside the eager tail and triggers ranged fetches.
+    for i in 0..1500u32 {
+        let p: Vec<u32> = (i..row_count).step_by(600).collect();
+        w.push_term(&ckey(0, format!("zpad-{i:04}").as_bytes()), &p)
+            .unwrap();
+    }
+    let fin = w.finish().unwrap();
+
+    let src = Arc::new(IoGuardSource {
+        data: Bytes::from(fin.sidecar_bytes),
+        io_during_decode: AtomicUsize::new(0),
+    });
+    let op_inner = Arc::new(BoundedDecodeOp {
+        limit: 2,
+        state: Mutex::new(0),
+        cv: Condvar::new(),
+        peak: AtomicUsize::new(0),
+        acquisitions: AtomicUsize::new(0),
+    });
+    let filter = arrow::buffer::BooleanBuffer::new_set(row_count as usize);
+    let hf_a_len = hf_a.len();
+    let sparse_len = sparse.len();
+
+    std::thread::scope(|s| {
+        for t in 0..12 {
+            let src = Arc::clone(&src);
+            let op = Arc::new(ArcDecodeOp(Arc::clone(&op_inner)));
+            let filter = filter.clone();
+            s.spawn(move || {
+                let rdr =
+                    VxiV2Reader::open_ranged(Arc::clone(&src) as Arc<dyn VixRangeSource>).unwrap();
+                with_read_operation(op as Arc<dyn VixReadOperation>, || match t % 3 {
+                    0 => {
+                        let bm = rdr
+                            .intersect_ordinal_leaves(&[&[0u64][..], &[1u64][..], &[2u64][..]])
+                            .unwrap()
+                            .unwrap();
+                        assert!(bm.count_set_bits() > 0);
+                    }
+                    1 => {
+                        let bm = rdr
+                            .intersect_ordinal_leaves(&[&[3u64][..], &[2u64, 0u64][..]])
+                            .unwrap()
+                            .unwrap();
+                        assert_eq!(bm.count_set_bits(), sparse_len);
+                    }
+                    _ => {
+                        let (_, hits) = rdr
+                            .count_ordinals_filtered(&[0, 1, 2, 3], &filter)
+                            .unwrap();
+                        assert_eq!(hits[0], hf_a_len as u64);
+                        assert_eq!(hits[3], sparse_len as u64);
+                    }
+                });
+            });
+        }
+    });
+
+    assert!(
+        op_inner.acquisitions.load(Ordering::SeqCst) >= 12,
+        "decode gate must be acquired across concurrent workers"
+    );
+    assert!(
+        op_inner.peak.load(Ordering::SeqCst) <= 2,
+        "decode concurrency exceeded gate limit 2: peak={}",
+        op_inner.peak.load(Ordering::SeqCst)
+    );
+    assert_eq!(
+        src.io_during_decode.load(Ordering::SeqCst),
+        0,
+        "blocking IO must never run while holding a decode permit"
+    );
+    assert_eq!(*op_inner.state.lock().unwrap(), 0, "all permits released");
+}
