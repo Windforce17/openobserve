@@ -21,14 +21,15 @@ use config::{get_config, metrics};
 use futures::{StreamExt, stream::BoxStream};
 use object_store::{
     CopyOptions, Error, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result, limit::LimitStore,
-    path::Path,
+    ObjectStore, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
+    limit::LimitStore, path::Path,
 };
 
 use crate::storage::CONCURRENT_REQUESTS;
 
 // test only
 const TEST_FILE: &str = "o2_test/check.txt";
+const COS_FORBID_OVERWRITE_HEADER: &str = "x-cos-forbid-overwrite";
 
 #[derive(Debug)]
 pub struct StorageConfig {
@@ -44,6 +45,20 @@ pub struct StorageConfig {
 
 pub struct Remote {
     client: LimitStore<Box<dyn object_store::ObjectStore>>,
+    /// Dedicated S3 client for Tencent Cloud COS `PutMode::Create` (`put_if_absent`).
+    ///
+    /// COS ignores S3 `If-None-Match: *` and overwrites existing objects with `200 OK`.
+    /// Sending `x-cos-forbid-overwrite: true` on a create-only client enforces atomic
+    /// create semantics (`409 Conflict` -> `object_store::Error::AlreadyExists`) without
+    /// affecting `PutMode::Overwrite` or forking `object_store`.
+    ///
+    /// Preconditions:
+    /// 1. The COS bucket must NOT have versioning enabled (versioned buckets ignore
+    ///    `x-cos-forbid-overwrite`).
+    /// 2. Relies on `object_store` 0.14.2 NOT setting `.retry_on_conflict(true)` on
+    ///    `PutMode::Create` (guarded by unit test
+    ///    `cos_put_create_sends_forbid_overwrite_and_maps_409_without_retry`).
+    create_client: Option<LimitStore<Box<dyn object_store::ObjectStore>>>,
     bucket_prefix: String,
 }
 
@@ -54,8 +69,17 @@ impl Remote {
 
     pub fn new(config: StorageConfig) -> Self {
         let bucket_prefix = config.bucket_prefix.clone();
+        let create_client = if config::is_cos_endpoint(&config.provider, &config.server_url) {
+            Some(LimitStore::new(
+                init_cos_create_client(&config),
+                CONCURRENT_REQUESTS,
+            ))
+        } else {
+            None
+        };
         Self {
-            client: LimitStore::new(init_client(config), CONCURRENT_REQUESTS),
+            client: LimitStore::new(init_client(&config), CONCURRENT_REQUESTS),
+            create_client,
             bucket_prefix,
         }
     }
@@ -93,8 +117,12 @@ impl ObjectStore for Remote {
         let start = std::time::Instant::now();
         let file = location.to_string();
         let data_size = payload.content_length();
-        match self
-            .client
+        let target_client = if matches!(opts.mode, PutMode::Create) {
+            self.create_client.as_ref().unwrap_or(&self.client)
+        } else {
+            &self.client
+        };
+        match target_client
             .put_opts(&(self.format_key(&file).into()), payload, opts)
             .await
         {
@@ -227,14 +255,34 @@ impl ObjectStore for Remote {
     }
 }
 
-fn init_aws_config(config: StorageConfig) -> object_store::Result<object_store::aws::AmazonS3> {
+fn cos_forbid_overwrite_headers() -> reqwest::header::HeaderMap {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::HeaderName::from_static(COS_FORBID_OVERWRITE_HEADER),
+        reqwest::header::HeaderValue::from_static("true"),
+    );
+    headers
+}
+
+fn init_aws_config(config: &StorageConfig) -> object_store::Result<object_store::aws::AmazonS3> {
+    init_aws_config_with_headers(config, None)
+}
+
+fn init_aws_config_with_headers(
+    config: &StorageConfig,
+    default_headers: Option<reqwest::header::HeaderMap>,
+) -> object_store::Result<object_store::aws::AmazonS3> {
     let cfg = get_config();
+    let is_cos = config::is_cos_endpoint(&config.provider, &config.server_url);
     let mut opts = object_store::ClientOptions::default()
         .with_connect_timeout(std::time::Duration::from_secs(cfg.s3.connect_timeout))
         .with_timeout(std::time::Duration::from_secs(cfg.s3.request_timeout))
         .with_allow_invalid_certificates(cfg.s3.allow_invalid_certificates)
         .with_http2_keep_alive_timeout(Duration::from_secs(cfg.s3.keepalive_timeout))
         .with_allow_http(true);
+    if let Some(headers) = default_headers {
+        opts = opts.with_default_headers(headers);
+    }
     if cfg.s3.feature_http1_only {
         opts = opts.with_http1_only();
     }
@@ -244,7 +292,7 @@ fn init_aws_config(config: StorageConfig) -> object_store::Result<object_store::
     if cfg.s3.max_idle_per_host > 0 {
         opts = opts.with_pool_max_idle_per_host(cfg.s3.max_idle_per_host)
     }
-    let force_hosted_style = cfg.s3.feature_force_hosted_style;
+    let force_hosted_style = cfg.s3.feature_force_hosted_style || is_cos;
     let retry_config = object_store::RetryConfig {
         max_retries: cfg.s3.max_retries,
         // this value is from the default arrow-rs object
@@ -259,7 +307,12 @@ fn init_aws_config(config: StorageConfig) -> object_store::Result<object_store::
         .with_virtual_hosted_style_request(force_hosted_style)
         .with_disable_bulk_delete(!cfg.s3.feature_bulk_delete);
     if !config.server_url.is_empty() {
-        builder = builder.with_endpoint(&config.server_url);
+        let endpoint = if is_cos {
+            config::normalize_cos_endpoint(&config.server_url, &config.bucket_name)
+        } else {
+            config.server_url.clone()
+        };
+        builder = builder.with_endpoint(endpoint);
     }
     if !config.region_name.is_empty() {
         builder = builder.with_region(&config.region_name);
@@ -274,7 +327,7 @@ fn init_aws_config(config: StorageConfig) -> object_store::Result<object_store::
 }
 
 fn init_azure_config(
-    config: StorageConfig,
+    config: &StorageConfig,
 ) -> object_store::Result<object_store::azure::MicrosoftAzure> {
     let cfg = get_config();
     let mut builder = object_store::azure::MicrosoftAzureBuilder::from_env()
@@ -298,7 +351,7 @@ fn init_azure_config(
 }
 
 fn init_gcp_config(
-    config: StorageConfig,
+    config: &StorageConfig,
 ) -> object_store::Result<object_store::gcp::GoogleCloudStorage> {
     let cfg = get_config();
     let mut builder = object_store::gcp::GoogleCloudStorageBuilder::from_env()
@@ -320,18 +373,27 @@ pub fn build_signer(
 ) -> object_store::Result<Box<dyn object_store::signer::Signer + Send + Sync>> {
     let provider = config.provider.to_lowercase();
     match provider.as_str() {
-        "aws" | "s3" | "" => init_aws_config(config)
+        "aws" | "s3" | "" => init_aws_config(&config)
             .map(|s| Box::new(s) as Box<dyn object_store::signer::Signer + Send + Sync>),
-        "gcs" | "gcp" => init_gcp_config(config)
+        "gcs" | "gcp" => init_gcp_config(&config)
             .map(|s| Box::new(s) as Box<dyn object_store::signer::Signer + Send + Sync>),
-        "azure" => init_azure_config(config)
+        "azure" => init_azure_config(&config)
             .map(|s| Box::new(s) as Box<dyn object_store::signer::Signer + Send + Sync>),
-        _ => init_aws_config(config)
+        _ => init_aws_config(&config)
             .map(|s| Box::new(s) as Box<dyn object_store::signer::Signer + Send + Sync>),
     }
 }
 
-fn init_client(config: StorageConfig) -> Box<dyn object_store::ObjectStore> {
+fn init_cos_create_client(config: &StorageConfig) -> Box<dyn object_store::ObjectStore> {
+    match init_aws_config_with_headers(config, Some(cos_forbid_overwrite_headers())) {
+        Ok(client) => Box::new(client),
+        Err(e) => {
+            panic!("cos create-only client init config error: {e:?}");
+        }
+    }
+}
+
+fn init_client(config: &StorageConfig) -> Box<dyn object_store::ObjectStore> {
     if get_config().common.print_key_config {
         log::info!("s3 init config: {config:?}");
     }
@@ -404,6 +466,7 @@ mod tests {
                 ),
                 CONCURRENT_REQUESTS,
             ),
+            create_client: None,
             bucket_prefix: prefix.to_string(),
         }
     }
@@ -452,6 +515,263 @@ mod tests {
             "my-bucket/files/foo.parquet"
         );
     }
+
+    #[derive(Debug, Clone)]
+    struct CapturedRequest {
+        method: String,
+        path: String,
+        headers: std::collections::HashMap<String, String>,
+    }
+
+    async fn spawn_mock_cos_server(
+        responses: Vec<(u16, &'static str, &'static str)>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<CapturedRequest>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let addr = listener.local_addr().expect("local addr");
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured_bg = captured.clone();
+        let queue = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(
+            responses,
+        )));
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let captured_conn = captured_bg.clone();
+                let queue_conn = queue.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut tmp = [0u8; 1024];
+                    let header_end = loop {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos;
+                        }
+                        match socket.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                    let mut lines = head.split("\r\n");
+                    let req_line = lines.next().unwrap_or_default();
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or_default().to_string();
+                    let path = parts.next().unwrap_or_default().to_string();
+                    let mut headers = std::collections::HashMap::new();
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                        }
+                    }
+                    let content_len: usize = headers
+                        .get("content-length")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    let total_len = header_end + 4 + content_len;
+                    while buf.len() < total_len {
+                        match socket.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    buf.drain(..total_len);
+
+                    captured_conn.lock().unwrap().push(CapturedRequest {
+                        method,
+                        path,
+                        headers,
+                    });
+
+                    let (status, reason, body) = queue_conn
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or((500, "Internal Server Error", "unexpected extra request"));
+                    let resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\n\
+                         Content-Type: application/xml\r\n\
+                         Content-Length: {}\r\n\
+                         ETag: \"mock-etag\"\r\n\
+                         Connection: close\r\n\
+                         \r\n\
+                         {body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        (format!("http://{addr}"), captured, handle)
+    }
+
+    fn mock_storage_config(provider: &str, server_url: String) -> StorageConfig {
+        StorageConfig {
+            name: "default".to_string(),
+            provider: provider.to_string(),
+            server_url,
+            region_name: "ap-beijing".to_string(),
+            access_key: "test-ak".to_string(),
+            secret_key: "test-sk".to_string(),
+            bucket_name: "example-bucket-1250000000".to_string(),
+            bucket_prefix: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn cos_put_create_sends_forbid_overwrite_and_maps_409_without_retry() {
+        const COS_409_BODY: &str = "<?xml version='1.0' encoding='utf-8'?>\
+            <Error><Code>FileAlreadyExists</Code><Message>File already exists.</Message></Error>";
+        let (endpoint, captured, server) = spawn_mock_cos_server(vec![
+            (200, "OK", ""),
+            (409, "Conflict", COS_409_BODY),
+            (200, "OK", ""),
+        ])
+        .await;
+
+        let remote = Remote::new(mock_storage_config("cos", endpoint));
+        let key = Path::from("o2_test/sidecar.vix");
+
+        // 1) PutMode::Create succeeds with x-cos-forbid-overwrite signed in SigV4
+        remote
+            .put_opts(
+                &key,
+                Bytes::from_static(b"v1").into(),
+                PutOptions {
+                    mode: PutMode::Create,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("first create should succeed");
+
+        // 2) PutMode::Create on 409 Conflict immediately returns AlreadyExists without retry
+        let err = remote
+            .put_opts(
+                &key,
+                Bytes::from_static(b"v2").into(),
+                PutOptions {
+                    mode: PutMode::Create,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("duplicate create must return AlreadyExists");
+        assert!(
+            matches!(err, object_store::Error::AlreadyExists { .. }),
+            "expected AlreadyExists, got: {err:?}"
+        );
+
+        // 3) PutMode::Overwrite must NOT send x-cos-forbid-overwrite
+        remote
+            .put_opts(
+                &key,
+                Bytes::from_static(b"v3").into(),
+                PutOptions {
+                    mode: PutMode::Overwrite,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("overwrite should succeed");
+
+        server.abort();
+
+        let reqs = captured.lock().unwrap().clone();
+        // Exactly 3 requests total: guards against object_store >= 0.14.3 adding
+        // `.retry_on_conflict(true)` on PutMode::Create and retrying 409 Conflict.
+        assert_eq!(reqs.len(), 3, "409 Conflict must not be retried: {reqs:?}");
+
+        // Virtual-hosted style must be forced for COS (no /<bucket>/ prefix in path)
+        for req in &reqs {
+            assert_eq!(req.method, "PUT");
+            assert_eq!(req.path, "/o2_test/sidecar.vix");
+        }
+
+        for create_req in [&reqs[0], &reqs[1]] {
+            assert_eq!(
+                create_req
+                    .headers
+                    .get(COS_FORBID_OVERWRITE_HEADER)
+                    .map(String::as_str),
+                Some("true")
+            );
+            let auth = create_req
+                .headers
+                .get("authorization")
+                .expect("SigV4 authorization header");
+            assert!(
+                auth.contains(COS_FORBID_OVERWRITE_HEADER),
+                "x-cos-forbid-overwrite must be included in SigV4 SignedHeaders: {auth}"
+            );
+        }
+
+        assert!(
+            !reqs[2].headers.contains_key(COS_FORBID_OVERWRITE_HEADER),
+            "PutMode::Overwrite must not carry x-cos-forbid-overwrite"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_cos_put_create_does_not_send_forbid_overwrite() {
+        let (endpoint, captured, server) = spawn_mock_cos_server(vec![(200, "OK", "")]).await;
+        let remote = Remote::new(mock_storage_config("aws", endpoint));
+        let key = Path::from("o2_test/non_cos.vix");
+
+        remote
+            .put_opts(
+                &key,
+                Bytes::from_static(b"data").into(),
+                PutOptions {
+                    mode: PutMode::Create,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("non-cos create should succeed");
+
+        server.abort();
+
+        let reqs = captured.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 1);
+        assert!(!reqs[0].headers.contains_key(COS_FORBID_OVERWRITE_HEADER));
+        assert_eq!(
+            reqs[0].headers.get("if-none-match").map(String::as_str),
+            Some("*")
+        );
+    }
+
+    #[tokio::test]
+    async fn build_signer_normalizes_cos_endpoint_to_virtual_hosted() {
+        let signer = build_signer(mock_storage_config(
+            "cos",
+            "https://cos.ap-beijing.myqcloud.com/".to_string(),
+        ))
+        .expect("build COS signer");
+        let url = signer
+            .signed_url(
+                reqwest::Method::GET,
+                &Path::from("files/test.parquet"),
+                Duration::from_secs(60),
+            )
+            .await
+            .expect("sign COS url");
+        assert_eq!(
+            url.host_str(),
+            Some("example-bucket-1250000000.cos.ap-beijing.myqcloud.com")
+        );
+        assert_eq!(url.path(), "/files/test.parquet");
+    }
 }
 
 #[cfg(test)]
@@ -465,6 +785,7 @@ mod download_io_metrics_tests {
         // Construct Remote around memory directly. Never initialize an S3 client.
         let remote = Remote {
             client: LimitStore::new(Box::new(InMemory::new()), 8),
+            create_client: None,
             bucket_prefix: String::new(),
         };
         let org = format!("download-head-test-{}", config::ider::generate());

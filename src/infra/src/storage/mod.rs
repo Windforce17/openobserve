@@ -233,8 +233,13 @@ async fn put_multipart(account: &str, file: &str, data: bytes::Bytes) -> Result<
     Ok(())
 }
 
-fn compliance_attributes() -> Attributes {
-    match get_config().s3.provider.as_str() {
+fn compliance_attributes_for(provider: &str, server_url: &str) -> Attributes {
+    if config::is_cos_endpoint(provider, server_url) {
+        // Multi-AZ COS buckets reject single-AZ storage classes (e.g. STANDARD_IA)
+        // with `400 SAZOperationNotSupportOnMAZBucket`.
+        return Attributes::new();
+    }
+    match provider {
         "aws" | "s3" => Attributes::from_iter([(
             Attribute::StorageClass,
             AttributeValue::from("STANDARD_IA".to_string()),
@@ -249,6 +254,11 @@ fn compliance_attributes() -> Attributes {
         )]),
         _ => Attributes::new(),
     }
+}
+
+fn compliance_attributes() -> Attributes {
+    let s3 = &get_config().s3;
+    compliance_attributes_for(s3.provider.as_str(), s3.server_url.as_str())
 }
 
 /// Stream a LOCAL file to object storage without materializing it in
@@ -690,5 +700,22 @@ mod tests {
             source: Box::new(std::io::Error::other("503 slow down")),
         };
         assert!(!is_not_found_error(&anyhow::Error::from(generic)));
+    }
+
+    #[test]
+    fn test_compliance_attributes_skips_storage_class_for_cos() {
+        assert!(
+            compliance_attributes_for("cos", "https://b-123.cos.ap-beijing.myqcloud.com")
+                .is_empty()
+        );
+        assert!(
+            compliance_attributes_for("aws", "https://b-123.cos.ap-beijing.myqcloud.com")
+                .is_empty()
+        );
+        let aws = compliance_attributes_for("aws", "https://s3.us-east-1.amazonaws.com");
+        assert_eq!(
+            aws.get(&Attribute::StorageClass),
+            Some(&AttributeValue::from("STANDARD_IA".to_string()))
+        );
     }
 }

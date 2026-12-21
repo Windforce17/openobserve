@@ -6034,6 +6034,50 @@ fn check_sns_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
     Ok(())
 }
 
+/// Returns true when the configured provider or endpoint targets Tencent Cloud COS.
+pub fn is_cos_endpoint(provider: &str, server_url: &str) -> bool {
+    provider.trim().eq_ignore_ascii_case("cos") || is_cos_url(server_url)
+}
+
+fn is_cos_url(server_url: &str) -> bool {
+    url::Url::parse(server_url.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .is_some_and(|host| host == "myqcloud.com" || host.ends_with(".myqcloud.com"))
+}
+
+/// Normalizes a Tencent Cloud COS endpoint for virtual-hosted-style requests.
+///
+/// COS rejects path-style requests (`403 PathStyleDomainForbidden`), and
+/// `object_store`'s `AmazonS3Builder` uses custom virtual-hosted endpoints
+/// verbatim without prepending the bucket name. When `server_url` points to a
+/// `.myqcloud.com` host that does not yet start with `<bucket>.`, this prepends
+/// `<bucket>.` and trims trailing slashes. Non-COS hosts (such as loopback
+/// addresses in tests or custom CNAME domains) only have trailing slashes
+/// trimmed.
+pub fn normalize_cos_endpoint(server_url: &str, bucket_name: &str) -> String {
+    let trimmed = server_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() || bucket_name.is_empty() {
+        return trimmed.to_string();
+    }
+    let Ok(mut parsed) = url::Url::parse(trimmed) else {
+        return trimmed.to_string();
+    };
+    let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return trimmed.to_string();
+    };
+    if host.ends_with(".myqcloud.com") {
+        let bucket_prefix = format!("{}.", bucket_name.to_ascii_lowercase());
+        if !host.starts_with(&bucket_prefix) {
+            let new_host = format!("{bucket_name}.{host}");
+            if parsed.set_host(Some(&new_host)).is_ok() {
+                return parsed.as_str().trim_end_matches('/').to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
 fn check_s3_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
     // Ensure each bucket prefix ends with '/' for multi-bucket configurations
     if !cfg.s3.bucket_prefix.is_empty() {
@@ -6052,6 +6096,7 @@ fn check_s3_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
             .collect();
         cfg.s3.bucket_prefix = prefixes.join(",");
     }
+    let is_single_account = !cfg.s3.server_url.contains(',') && !cfg.s3.bucket_name.contains(',');
     if cfg.s3.provider.is_empty() {
         if cfg.s3.server_url.contains(".googleapis.com") {
             cfg.s3.provider = "gcs".to_string();
@@ -6067,12 +6112,23 @@ fn check_s3_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
                     .server_url
                     .replace("://", &format!("://{}.", cfg.s3.bucket_name));
             }
+        } else if is_single_account && is_cos_url(&cfg.s3.server_url) {
+            cfg.s3.provider = "cos".to_string();
         } else {
             cfg.s3.provider = "aws".to_string();
         }
     }
     cfg.s3.provider = cfg.s3.provider.to_lowercase();
-    if cfg.s3.provider.eq("swift") {
+    if is_single_account && is_cos_endpoint(&cfg.s3.provider, &cfg.s3.server_url) {
+        cfg.s3.server_url = normalize_cos_endpoint(&cfg.s3.server_url, &cfg.s3.bucket_name);
+    }
+    let has_cos = cfg
+        .s3
+        .provider
+        .split(',')
+        .any(|p| p.trim().eq_ignore_ascii_case("cos"))
+        || cfg.s3.server_url.split(',').any(is_cos_url);
+    if cfg.s3.provider.eq("swift") || has_cos {
         unsafe { std::env::set_var("AWS_EC2_METADATA_DISABLED", "true") };
     }
 
@@ -8182,6 +8238,57 @@ mod tests {
         cfg.s3.keepalive_timeout = 0;
         check_s3_config(&mut cfg).unwrap();
         assert_eq!(cfg.s3.keepalive_timeout, 20);
+    }
+
+    #[test]
+    fn test_check_s3_config_cos_autodetect_and_normalize() {
+        let mut cfg = Config::default();
+        cfg.s3.provider = String::new();
+        cfg.s3.bucket_name = "example-bucket-1250000000".to_string();
+        cfg.s3.server_url = "https://cos.ap-beijing.myqcloud.com/".to_string();
+        cfg.s3.feature_force_hosted_style = false;
+
+        check_s3_config(&mut cfg).unwrap();
+        assert_eq!(cfg.s3.provider, "cos");
+        assert!(!cfg.s3.feature_force_hosted_style);
+        assert_eq!(
+            cfg.s3.server_url,
+            "https://example-bucket-1250000000.cos.ap-beijing.myqcloud.com"
+        );
+    }
+
+    #[test]
+    fn test_check_s3_config_cos_explicit_provider_keeps_full_bucket_host() {
+        let mut cfg = Config::default();
+        cfg.s3.provider = "COS".to_string();
+        cfg.s3.bucket_name = "example-bucket-1250000000".to_string();
+        cfg.s3.server_url =
+            "https://example-bucket-1250000000.cos.ap-beijing.myqcloud.com/".to_string();
+        cfg.s3.feature_force_hosted_style = false;
+
+        check_s3_config(&mut cfg).unwrap();
+        assert_eq!(cfg.s3.provider, "cos");
+        assert!(!cfg.s3.feature_force_hosted_style);
+        assert_eq!(
+            cfg.s3.server_url,
+            "https://example-bucket-1250000000.cos.ap-beijing.myqcloud.com"
+        );
+    }
+
+    #[test]
+    fn test_normalize_cos_endpoint_preserves_non_cos_hosts() {
+        assert_eq!(
+            normalize_cos_endpoint("http://127.0.0.1:8080/", "bucket-123"),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            normalize_cos_endpoint("https://cos-cname.internal.example.com/", "bucket-123"),
+            "https://cos-cname.internal.example.com"
+        );
+        assert_eq!(
+            normalize_cos_endpoint("https://cos-internal.ap-beijing.myqcloud.com", "bucket-123"),
+            "https://bucket-123.cos-internal.ap-beijing.myqcloud.com"
+        );
     }
 
     #[test]
