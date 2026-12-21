@@ -38,7 +38,8 @@ use super::{
         decode_posting_v2_complement, decode_skip_span, intersect_posting_v2_into_bitset,
         intersect_posting_v2_or_into_bitset, intersect_posting_v2_with_sorted,
         intersect_two_postings_v2, parse_posting_v2_header, posting_v2_complement_len,
-        posting_v2_header_len, skip_span_ranges_for_targets, union_posting_v2_into_bitset,
+        posting_v2_header_len, skip_span_ranges_for_targets, subtract_posting_v2_from_bitset,
+        subtract_posting_v2_from_sorted, union_posting_v2_into_bitset,
     },
     terms_v2::{DecodedSlotBlock, PostingSlot, TermsV2Dir, decode_doc_count_block},
 };
@@ -3209,11 +3210,36 @@ impl VxiV2Reader {
         rel_range: Range<u64>,
         candidates: &[u32],
     ) -> Result<Vec<u32>> {
+        self.probe_external_ranged(rel_range, candidates, true)
+    }
+
+    /// Ranged skip-span subtraction (`candidates \ posting`) of a large external `plist_v2`.
+    fn subtract_external_ranged(
+        &self,
+        rel_range: Range<u64>,
+        candidates: &[u32],
+    ) -> Result<Vec<u32>> {
+        self.probe_external_ranged(rel_range, candidates, false)
+    }
+
+    fn probe_external_ranged(
+        &self,
+        rel_range: Range<u64>,
+        candidates: &[u32],
+        keep_matching: bool,
+    ) -> Result<Vec<u32>> {
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
         let total_len = (rel_range.end - rel_range.start) as usize;
         if total_len <= 64 * 1024 {
             let full = self.plist_region.fetch_range(rel_range)?;
             let _decode = acquire_decode_permit()?;
-            return intersect_posting_v2_with_sorted(candidates, &full, self.row_count);
+            return if keep_matching {
+                intersect_posting_v2_with_sorted(candidates, &full, self.row_count)
+            } else {
+                subtract_posting_v2_from_sorted(candidates, &full, self.row_count)
+            };
         }
         let probe_len = total_len.min(16 * 1024);
         let mut head = self
@@ -3230,7 +3256,11 @@ impl VxiV2Reader {
         }
         let header = parse_posting_v2_header(&head)?;
         match header {
-            PostingV2Header::DenseAll => Ok(candidates.to_vec()),
+            PostingV2Header::DenseAll => Ok(if keep_matching {
+                candidates.to_vec()
+            } else {
+                Vec::new()
+            }),
             PostingV2Header::ChunkedBitset {
                 row_count,
                 chunk_tags,
@@ -3245,27 +3275,29 @@ impl VxiV2Reader {
                     }
                 }
                 let total = row_count as usize;
-                let mut ranges = Vec::with_capacity(touched_chunks.len());
-                for &c in &touched_chunks {
-                    let chunk_rows =
-                        BITSET_CHUNK_ROWS.min(total.saturating_sub(c * BITSET_CHUNK_ROWS));
-                    let nbytes = chunk_rows.div_ceil(8) as u64;
-                    let s = rel_range.start + chunk_offsets[c] as u64;
-                    ranges.push(s..s + nbytes);
-                }
-                let fetched = self.plist_region.fetch_many(ranges, 64 * 1024)?;
                 let mut chunk_map: HashMap<usize, Bytes> =
                     HashMap::with_capacity(touched_chunks.len());
-                for (c, bytes) in touched_chunks.into_iter().zip(fetched) {
-                    chunk_map.insert(c, bytes);
+                if !touched_chunks.is_empty() {
+                    let mut ranges = Vec::with_capacity(touched_chunks.len());
+                    for &c in &touched_chunks {
+                        let chunk_rows =
+                            BITSET_CHUNK_ROWS.min(total.saturating_sub(c * BITSET_CHUNK_ROWS));
+                        let nbytes = chunk_rows.div_ceil(8) as u64;
+                        let s = rel_range.start + chunk_offsets[c] as u64;
+                        ranges.push(s..s + nbytes);
+                    }
+                    let fetched = self.plist_region.fetch_many(ranges, 64 * 1024)?;
+                    for (c, bytes) in touched_chunks.into_iter().zip(fetched) {
+                        chunk_map.insert(c, bytes);
+                    }
                 }
                 let _decode = acquire_decode_permit()?;
                 let mut out = Vec::with_capacity(candidates.len().min(4096));
                 for &id in candidates {
                     let c = (id as usize) / BITSET_CHUNK_ROWS;
-                    match chunk_tags.get(c).copied().unwrap_or(0) {
-                        0 => {}
-                        1 => out.push(id),
+                    let matched = match chunk_tags.get(c).copied().unwrap_or(0) {
+                        0 => false,
+                        1 => true,
                         2 => {
                             let local = (id as usize) % BITSET_CHUNK_ROWS;
                             let byte = *chunk_map
@@ -3274,11 +3306,16 @@ impl VxiV2Reader {
                                 .ok_or_else(|| {
                                     VixError::Malformed("plist_v2 ranged bitset byte OOB".into())
                                 })?;
-                            if (byte >> (local & 7)) & 1 != 0 {
-                                out.push(id);
-                            }
+                            ((byte >> (local & 7)) & 1) != 0
                         }
-                        _ => {}
+                        other => {
+                            return Err(VixError::Malformed(format!(
+                                "invalid bitset chunk tag {other}"
+                            )));
+                        }
+                    };
+                    if matched == keep_matching {
+                        out.push(id);
                     }
                 }
                 Ok(out)
@@ -3289,16 +3326,31 @@ impl VxiV2Reader {
                 ref skips,
                 ..
             } => {
+                if list_count == 0 {
+                    return Ok(if complement == keep_matching {
+                        candidates.to_vec()
+                    } else {
+                        Vec::new()
+                    });
+                }
                 let spans = skip_span_ranges_for_targets(&header, total_len, candidates)
                     .ok_or_else(|| VixError::Malformed("plist_v2 invalid skip ranges".into()))?;
                 if spans.is_empty() {
-                    return Ok(Vec::new());
+                    return Ok(if complement == keep_matching {
+                        candidates.to_vec()
+                    } else {
+                        Vec::new()
+                    });
                 }
                 let total_span_bytes: usize = spans.iter().map(|(_, r)| r.end - r.start).sum();
                 if total_span_bytes * 100 >= total_len * 60 {
                     let full = self.plist_region.fetch_range(rel_range)?;
                     let _decode = acquire_decode_permit()?;
-                    return intersect_posting_v2_with_sorted(candidates, &full, self.row_count);
+                    return if keep_matching {
+                        intersect_posting_v2_with_sorted(candidates, &full, self.row_count)
+                    } else {
+                        subtract_posting_v2_from_sorted(candidates, &full, self.row_count)
+                    };
                 }
                 let ranges: Vec<Range<u64>> = spans
                     .iter()
@@ -3313,7 +3365,10 @@ impl VxiV2Reader {
                 let mut out = Vec::with_capacity(candidates.len().min(4096));
                 let mut decoded_span = Vec::with_capacity(super::PLIST_V2_SKIP_DOCS);
                 let mut cur_span: Option<usize> = None;
-                for &target in candidates {
+                for (ci, &target) in candidates.iter().enumerate() {
+                    if ci.is_multiple_of(4096) {
+                        check_read_cancelled()?;
+                    }
                     let span = skips.partition_point(|s| s.last_doc_id < target);
                     if cur_span != Some(span) {
                         let slice = span_map
@@ -3323,13 +3378,290 @@ impl VxiV2Reader {
                         cur_span = Some(span);
                     }
                     let present = decoded_span.binary_search(&target).is_ok();
-                    if present ^ complement {
+                    if (present ^ complement) == keep_matching {
                         out.push(target);
                     }
                 }
                 Ok(out)
             }
         }
+    }
+
+    /// Subtract the union of `neg_ords` postings from an existing non-empty `acc` bitmap
+    /// (`acc \ ⋃ post(ord)`), using zero-I/O inline slots first, ranged skip-span / bitset-chunk
+    /// probing for sparse `acc`, and streaming in-place bitset subtraction for dense `acc`.
+    pub fn subtract_ordinals_from_bitmap(
+        &self,
+        acc: &BooleanBuffer,
+        neg_ords: &[u64],
+    ) -> Result<BooleanBuffer> {
+        let n_rows = self.row_count as usize;
+        if neg_ords.is_empty() {
+            return Ok(acc.clone());
+        }
+        let cand_count = acc.count_set_bits();
+        if cand_count == 0 {
+            return Ok(BooleanBuffer::new_unset(n_rows));
+        }
+        for &ord in neg_ords {
+            if ord >= u64::from(self.term_count) {
+                return Err(VixError::OrdinalOutOfRange {
+                    ordinal: ord,
+                    term_count: u64::from(self.term_count),
+                });
+            }
+        }
+
+        let (counts, slot_blocks) = self.load_doc_counts_and_slots_batched(neg_ords)?;
+        let bsize = u64::from(self.terms_dir.block_ordinals);
+
+        // Separate zero-IO inline slots from external plists; short-circuit immediately on DenseAll.
+        enum InlineSlot {
+            Single(u32),
+            Pair(u32, u32),
+            Inline {
+                block_idx: usize,
+                offset: u32,
+                len: u32,
+                doc_count: usize,
+            },
+        }
+        let mut inline_items: Vec<InlineSlot> = Vec::new();
+        let mut ext_items: Vec<(u64, Range<u64>)> = Vec::new();
+        for (idx, (&ord, &dc)) in neg_ords.iter().zip(counts.iter()).enumerate() {
+            let slot = slot_blocks[idx].slot((ord % bsize) as usize)?;
+            if matches!(slot, PostingSlot::DenseAll)
+                || (dc == u64::from(self.row_count) && dc > 0)
+            {
+                return Ok(BooleanBuffer::new_unset(n_rows));
+            }
+            if dc == 0 {
+                continue;
+            }
+            match slot {
+                PostingSlot::DenseAll => unreachable!("checked above"),
+                PostingSlot::Single(d) => inline_items.push(InlineSlot::Single(d)),
+                PostingSlot::Pair(d0, d1) => inline_items.push(InlineSlot::Pair(d0, d1)),
+                PostingSlot::Inline { offset, len } => inline_items.push(InlineSlot::Inline {
+                    block_idx: idx,
+                    offset,
+                    len,
+                    doc_count: dc as usize,
+                }),
+                PostingSlot::ExternalPlist { offset, len } => {
+                    let r = self.resolve_external_range(offset, len)?;
+                    ext_items.push((r.end - r.start, r));
+                }
+            }
+        }
+        if inline_items.is_empty() && ext_items.is_empty() {
+            return Ok(acc.clone());
+        }
+
+        let sparse_cap = (n_rows / 64).max(256);
+        if cand_count <= sparse_cap {
+            let _cand_mem = self.reserve_memory(cand_count.saturating_mul(4))?;
+            let mut candidates: Vec<u32> = acc.set_indices().map(|i| i as u32).collect();
+            if !inline_items.is_empty() {
+                let inline_doc_total: usize = inline_items
+                    .iter()
+                    .map(|item| match *item {
+                        InlineSlot::Single(_) => 1,
+                        InlineSlot::Pair(_, _) => 2,
+                        InlineSlot::Inline { doc_count, .. } => doc_count,
+                    })
+                    .sum();
+                let _excl_mem = self.reserve_memory(inline_doc_total.saturating_mul(4))?;
+                let mut excluded: Vec<u32> = Vec::with_capacity(inline_doc_total);
+                let push_checked = |d: u32, excluded: &mut Vec<u32>| -> Result<()> {
+                    if (d as usize) >= n_rows {
+                        return Err(VixError::Malformed("postings doc id OOB".into()));
+                    }
+                    excluded.push(d);
+                    Ok(())
+                };
+                for item in &inline_items {
+                    match *item {
+                        InlineSlot::Single(d) => push_checked(d, &mut excluded)?,
+                        InlineSlot::Pair(d0, d1) => {
+                            push_checked(d0, &mut excluded)?;
+                            push_checked(d1, &mut excluded)?;
+                        }
+                        InlineSlot::Inline {
+                            block_idx,
+                            offset,
+                            len,
+                            doc_count,
+                        } => {
+                            for d in slot_blocks[block_idx].decode_inline(
+                                offset, len, doc_count,
+                            )? {
+                                push_checked(d, &mut excluded)?;
+                            }
+                        }
+                    }
+                }
+                excluded.sort_unstable();
+                excluded.dedup();
+                candidates = diff_sorted_u32(&candidates, &excluded);
+                if candidates.is_empty() {
+                    return Ok(BooleanBuffer::new_unset(n_rows));
+                }
+            }
+
+            if !ext_items.is_empty() {
+                // Sort ascending by encoded byte length: tiny `ComplementBitPack4xSkip` (high-freq
+                // terms) and compact plists run first, shrinking `candidates` fastest at minimal I/O.
+                ext_items.sort_by_key(|(len, _)| *len);
+                candidates = self.subtract_ext_items_sparse(candidates, &ext_items)?;
+            }
+            return sparse_to_boolean_buffer(&candidates, n_rows);
+        }
+
+        // Dense `acc`: stream-subtract in-place into a mutable bitset (zero Vec<u32> expansion).
+        let n_words = n_rows.div_ceil(64);
+        let _bits_mem = self.reserve_memory(n_words.saturating_mul(8))?;
+        let mut bits = boolean_buffer_to_bitset(acc, n_rows);
+        let mut remaining = cand_count;
+        let clear_doc = |d: u32, bits: &mut [u64], remaining: &mut usize| -> Result<()> {
+            let i = d as usize;
+            if i >= n_rows {
+                return Err(VixError::Malformed("postings doc id OOB".into()));
+            }
+            let mask = 1u64 << (i & 63);
+            if bits[i >> 6] & mask != 0 {
+                bits[i >> 6] &= !mask;
+                *remaining -= 1;
+            }
+            Ok(())
+        };
+        for item in &inline_items {
+            match *item {
+                InlineSlot::Single(d) => clear_doc(d, &mut bits, &mut remaining)?,
+                InlineSlot::Pair(d0, d1) => {
+                    clear_doc(d0, &mut bits, &mut remaining)?;
+                    clear_doc(d1, &mut bits, &mut remaining)?;
+                }
+                InlineSlot::Inline {
+                    block_idx,
+                    offset,
+                    len,
+                    doc_count,
+                } => {
+                    for d in slot_blocks[block_idx].decode_inline(offset, len, doc_count)? {
+                        clear_doc(d, &mut bits, &mut remaining)?;
+                    }
+                }
+            }
+            if remaining == 0 {
+                return Ok(BooleanBuffer::new_unset(n_rows));
+            }
+        }
+
+        if !ext_items.is_empty() {
+            ext_items.sort_by_key(|(len, _)| *len);
+            // Process compact external postings (`<= 64 KiB`, e.g. tiny high-frequency
+            // `ComplementBitPack4xSkip`) before large `> 64 KiB` postings so that if compact
+            // exclusions crush `remaining` below `sparse_cap`, the remaining large postings
+            // transition to ranged skip-span / bitset-chunk probing instead of full fetches.
+            const COMPACT_DENSE_SPLIT: u64 = 64 * 1024;
+            const DENSE_BATCH_BYTES: u64 = 4 * 1024 * 1024;
+            let split = ext_items.partition_point(|(len, _)| *len <= COMPACT_DENSE_SPLIT);
+            let mut pos = 0usize;
+            while pos < ext_items.len() && remaining > 0 {
+                check_read_cancelled()?;
+                if pos >= split && remaining <= sparse_cap {
+                    let _cand_mem = self.reserve_memory(remaining.saturating_mul(4))?;
+                    let mut candidates = Vec::with_capacity(remaining);
+                    for (wi, &word) in bits.iter().enumerate() {
+                        let mut w = word;
+                        let base = wi * 64;
+                        while w != 0 {
+                            let tz = w.trailing_zeros() as usize;
+                            let row = base + tz;
+                            if row < n_rows {
+                                candidates.push(row as u32);
+                            }
+                            w &= w - 1;
+                        }
+                    }
+                    candidates = self.subtract_ext_items_sparse(candidates, &ext_items[pos..])?;
+                    return sparse_to_boolean_buffer(&candidates, n_rows);
+                }
+                let limit_pos = if pos < split { split } else { ext_items.len() };
+                let mut batch_ranges: Vec<Range<u64>> = Vec::new();
+                let mut batch_bytes = 0u64;
+                while pos < limit_pos {
+                    let (rlen, ref r) = ext_items[pos];
+                    if !batch_ranges.is_empty()
+                        && batch_bytes.saturating_add(rlen) > DENSE_BATCH_BYTES
+                    {
+                        break;
+                    }
+                    batch_bytes = batch_bytes.saturating_add(rlen);
+                    batch_ranges.push(r.clone());
+                    pos += 1;
+                }
+                let fetched = self.plist_region.fetch_many(batch_ranges, 256 * 1024)?;
+                let fetched_bytes: usize = fetched.iter().map(Bytes::len).sum();
+                let _fetched_mem = self.reserve_memory(fetched_bytes)?;
+                let _decode = acquire_decode_permit()?;
+                for bytes in &fetched {
+                    check_read_cancelled()?;
+                    remaining = subtract_posting_v2_from_bitset(bytes, self.row_count, &mut bits)?;
+                    if remaining == 0 {
+                        return Ok(BooleanBuffer::new_unset(n_rows));
+                    }
+                }
+            }
+        }
+        Ok(bitset_to_boolean_buffer(&bits, n_rows))
+    }
+
+    /// Subtract sorted external `plist_v2` ranges from a sparse sorted `candidates` vector:
+    /// batch compact ranges (`<= 64 KiB`, up to 512 KiB) in 1 RTT, then lazily probe large
+    /// ranges via skip-span / bitset-chunk partial reads.
+    fn subtract_ext_items_sparse(
+        &self,
+        mut candidates: Vec<u32>,
+        ext_items: &[(u64, Range<u64>)],
+    ) -> Result<Vec<u32>> {
+        const EAGER_SUBTRACT_ITEM_MAX: u64 = 64 * 1024;
+        const EAGER_SUBTRACT_BUDGET: u64 = 512 * 1024;
+        let mut eager_ranges: Vec<Range<u64>> = Vec::new();
+        let mut eager_bytes = 0u64;
+        let mut lazy_ranges: Vec<Range<u64>> = Vec::new();
+        for &(rlen, ref r) in ext_items {
+            if rlen <= EAGER_SUBTRACT_ITEM_MAX
+                && eager_bytes.saturating_add(rlen) <= EAGER_SUBTRACT_BUDGET
+            {
+                eager_bytes = eager_bytes.saturating_add(rlen);
+                eager_ranges.push(r.clone());
+            } else {
+                lazy_ranges.push(r.clone());
+            }
+        }
+        if !eager_ranges.is_empty() {
+            let fetched = self.plist_region.fetch_many(eager_ranges, 256 * 1024)?;
+            let total_fetched: usize = fetched.iter().map(Bytes::len).sum();
+            let _fetched_mem = self.reserve_memory(total_fetched)?;
+            let _decode = acquire_decode_permit()?;
+            for bytes in &fetched {
+                check_read_cancelled()?;
+                candidates = subtract_posting_v2_from_sorted(&candidates, bytes, self.row_count)?;
+                if candidates.is_empty() {
+                    return Ok(Vec::new());
+                }
+            }
+        }
+        for range in lazy_ranges {
+            check_read_cancelled()?;
+            if candidates.is_empty() {
+                break;
+            }
+            candidates = self.subtract_external_ranged(range, &candidates)?;
+        }
+        Ok(candidates)
     }
 
     /// Evaluate a conjunction of exact `(field, token)` terms with optional `limit` early-stop.
@@ -3723,7 +4055,7 @@ fn diff_sorted_u32(present: &[u32], absent: &[u32]) -> Vec<u32> {
     out
 }
 
-fn bitset_to_boolean_buffer(bits: &[u64], n_rows: usize) -> BooleanBuffer {
+pub(crate) fn bitset_to_boolean_buffer(bits: &[u64], n_rows: usize) -> BooleanBuffer {
     let n_bytes = n_rows.div_ceil(8);
     let mut buf = MutableBuffer::with_capacity(n_bytes);
     let full_words = n_bytes / 8;
@@ -3742,6 +4074,37 @@ fn bitset_to_boolean_buffer(bits: &[u64], n_rows: usize) -> BooleanBuffer {
         *last &= (1u8 << rem_bits) - 1;
     }
     BooleanBuffer::new(Buffer::from(buf), 0, n_rows)
+}
+
+pub(crate) fn boolean_buffer_to_bitset(bm: &BooleanBuffer, n_rows: usize) -> Vec<u64> {
+    let n_words = n_rows.div_ceil(64);
+    let mut bits = vec![0u64; n_words];
+    if bm.offset() == 0 {
+        let src = bm.values();
+        let effective_rows = bm.len().min(n_rows);
+        let n_bytes = effective_rows.div_ceil(8).min(src.len());
+        let full_words = n_bytes / 8;
+        for w in 0..full_words {
+            bits[w] = u64::from_le_bytes(src[w * 8..w * 8 + 8].try_into().unwrap());
+        }
+        let rem = n_bytes % 8;
+        if rem > 0 {
+            let mut tail = [0u8; 8];
+            tail[..rem].copy_from_slice(&src[full_words * 8..full_words * 8 + rem]);
+            bits[full_words] = u64::from_le_bytes(tail);
+        }
+        if !effective_rows.is_multiple_of(64) && effective_rows > 0 {
+            let last_word = (effective_rows - 1) / 64;
+            bits[last_word] &= (1u64 << (effective_rows % 64)) - 1;
+        }
+    } else {
+        for idx in bm.set_indices() {
+            if idx < n_rows {
+                bits[idx >> 6] |= 1u64 << (idx & 63);
+            }
+        }
+    }
+    bits
 }
 
 fn sparse_to_boolean_buffer(ids: &[u32], n_rows: usize) -> Result<BooleanBuffer> {

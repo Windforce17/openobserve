@@ -1473,12 +1473,56 @@ mod tests {
             (
                 "SELECT count(*) from t where ok = false",
                 Some(IndexCondition {
-                    conditions: vec![Condition::Not(Box::new(Condition::NumericCmp(
+                    conditions: vec![Condition::NumericCmp(
+                        "ok".to_string(),
+                        vec!["false".to_string()],
+                        false,
+                        NumericKind::Bool,
+                    )],
+                }),
+            ),
+            (
+                "SELECT count(*) from t where NOT ok",
+                Some(IndexCondition {
+                    conditions: vec![Condition::NumericCmp(
+                        "ok".to_string(),
+                        vec!["false".to_string()],
+                        false,
+                        NumericKind::Bool,
+                    )],
+                }),
+            ),
+            (
+                "SELECT count(*) from t where ok != true",
+                Some(IndexCondition {
+                    conditions: vec![Condition::NumericCmp(
+                        "ok".to_string(),
+                        vec!["false".to_string()],
+                        false,
+                        NumericKind::Bool,
+                    )],
+                }),
+            ),
+            (
+                "SELECT count(*) from t where ok != false",
+                Some(IndexCondition {
+                    conditions: vec![Condition::NumericCmp(
                         "ok".to_string(),
                         vec!["true".to_string()],
                         false,
                         NumericKind::Bool,
-                    )))],
+                    )],
+                }),
+            ),
+            (
+                "SELECT count(*) from t where ok NOT IN (true)",
+                Some(IndexCondition {
+                    conditions: vec![Condition::NumericCmp(
+                        "ok".to_string(),
+                        vec!["false".to_string()],
+                        false,
+                        NumericKind::Bool,
+                    )],
                 }),
             ),
             // numeric-looking literal on a STRING field keeps string
@@ -1505,6 +1549,43 @@ mod tests {
             );
             let _plan = physical_plan.rewrite(&mut rewriter).unwrap().data;
             assert_eq!(index_condition.lock().clone(), expected, "sql: {sql}");
+        }
+
+        // Verify `ok = false` removes `FilterExec` when filter removal is
+        // enabled (exact positive boolean probe, `can_remove_filter() == true`).
+        for sql in [
+            "SELECT name FROM t WHERE ok = false",
+            "SELECT name FROM t WHERE ok != true",
+        ] {
+            let plan = ctx.state().create_logical_plan(sql).await.unwrap();
+            let physical_plan = ctx.state().create_physical_plan(&plan).await.unwrap();
+            let index_condition = Arc::new(Mutex::new(None));
+            let mut rewriter = IndexOptimizer::new_with_config(
+                index_fields.clone(),
+                index_condition.clone(),
+                false,
+                true,
+            );
+            let rewritten = physical_plan.rewrite(&mut rewriter).unwrap().data;
+            let plan_str = datafusion::physical_plan::displayable(rewritten.as_ref())
+                .indent(true)
+                .to_string();
+            assert!(
+                !plan_str.contains("FilterExec"),
+                "expected FilterExec removed for {sql}, got:\n{plan_str}"
+            );
+            assert_eq!(
+                index_condition.lock().clone(),
+                Some(IndexCondition {
+                    conditions: vec![Condition::NumericCmp(
+                        "ok".to_string(),
+                        vec!["false".to_string()],
+                        false,
+                        NumericKind::Bool,
+                    )],
+                }),
+                "sql: {sql}"
+            );
         }
     }
 

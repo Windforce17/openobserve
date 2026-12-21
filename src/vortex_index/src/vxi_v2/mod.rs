@@ -38,6 +38,7 @@ pub use postings_v2::{
     PostingV2Header, SkipEntry, decode_posting_v2_all, encode_posting_v2,
     for_each_in_range_posting_v2, intersect_posting_v2_with_sorted, intersect_two_postings_v2,
     parse_posting_v2_header, posting_v2_header_len, rank_at_posting_v2,
+    subtract_posting_v2_from_bitset, subtract_posting_v2_from_sorted,
 };
 pub use reader::{ContainsEvalOutcome, V2PlistHandle, VxiV2MergeTable, VxiV2Reader};
 pub use terms_v2::{PostingSlot, TermsV2Dir};

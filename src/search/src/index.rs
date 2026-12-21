@@ -769,7 +769,7 @@ impl Condition {
                     if let Some(kind) = numeric_kind(&field) {
                         let value = normalize_numeric_literal(kind, &value)
                             .expect("literal gated by is_expr_valid_for_index");
-                        Condition::NumericCmp(field, vec![value], negated, kind)
+                        normalize_numeric_cmp(field, vec![value], negated, kind)
                     } else if negated {
                         Condition::NotEqual(field, value)
                     } else {
@@ -784,14 +784,14 @@ impl Condition {
             let field = get_physical_column_name(expr.expr()).to_string();
             let values: Vec<String> = expr.list().iter().map(get_physical_value).collect();
             if let Some(kind) = numeric_kind(&field) {
-                let values = values
+                let values: Vec<String> = values
                     .iter()
                     .map(|value| {
                         normalize_numeric_literal(kind, value)
                             .expect("literals gated by is_expr_valid_for_index")
                     })
                     .collect();
-                Condition::NumericCmp(field, values, expr.negated(), kind)
+                normalize_numeric_cmp(field, values, expr.negated(), kind)
             } else {
                 Condition::In(field, values, expr.negated())
             }
@@ -848,10 +848,38 @@ impl Condition {
         } else if let Some(expr) = expr.downcast_ref::<IsNullExpr>() {
             Condition::IsNull(get_physical_column_name(expr.arg()).to_string())
         } else if let Some(expr) = expr.downcast_ref::<NotExpr>() {
-            Condition::Not(Box::new(Condition::from_physical_expr(
-                expr.arg(),
-                index_fields,
-            )))
+            // DataFusion simplifies `bool_field = false` into `NOT bool_field`
+            // (`NotExpr(Column)`). Under SQL three-valued logic (`NOT NULL` ->
+            // `NULL`, `NOT true` -> `false`, `NOT false` -> `true`), negating a
+            // Boolean column or single-value positive Boolean probe is exact as
+            // the complementary positive probe — avoiding `Condition::Not`'s
+            // `has_skipped = true` fallback and unlocking filter removal and
+            // aggregate fast paths.
+            if let Some(col) = expr.arg().downcast_ref::<Column>()
+                && numeric_kind(col.name()) == Some(NumericKind::Bool)
+            {
+                Condition::NumericCmp(
+                    col.name().to_string(),
+                    vec!["false".to_string()],
+                    false,
+                    NumericKind::Bool,
+                )
+            } else {
+                let inner = Condition::from_physical_expr(expr.arg(), index_fields);
+                if !is_physical_column(expr.arg())
+                    && let Condition::NumericCmp(field, values, false, NumericKind::Bool) = &inner
+                    && let Some(flipped) = flip_single_bool_value(values)
+                {
+                    Condition::NumericCmp(
+                        field.clone(),
+                        vec![flipped.to_string()],
+                        false,
+                        NumericKind::Bool,
+                    )
+                } else {
+                    Condition::Not(Box::new(inner))
+                }
+            }
         } else if is_physical_column(expr) {
             // a bare boolean column as a predicate: DataFusion's
             // simplification of `bool_field = true` (gated to Boolean index
@@ -1786,6 +1814,45 @@ fn get_physical_column_name(expr: &Arc<dyn PhysicalExpr>) -> &str {
 
 fn is_physical_value(expr: &Arc<dyn PhysicalExpr>) -> bool {
     expr.downcast_ref::<Literal>().is_some()
+}
+
+/// If `values` contains only `"true"` (or only `"false"`), return its boolean
+/// complement. Multi-value or empty sets return `None`.
+fn flip_single_bool_value(values: &[String]) -> Option<&'static str> {
+    if values.is_empty() {
+        return None;
+    }
+    if values.iter().all(|v| v == "true") {
+        Some("false")
+    } else if values.iter().all(|v| v == "false") {
+        Some("true")
+    } else {
+        None
+    }
+}
+
+/// Normalize negated single-value boolean comparisons into their exact positive
+/// counterpart (`ok != true` / `ok NOT IN (true)` -> `ok = false`, and
+/// symmetrically for `false`). Under `json_get_bool`, uncoercible drift values
+/// project to `NULL`, so SQL 3VL makes `col != true` identical to `col = false`.
+fn normalize_numeric_cmp(
+    field: String,
+    values: Vec<String>,
+    negated: bool,
+    kind: NumericKind,
+) -> Condition {
+    if negated
+        && kind == NumericKind::Bool
+        && let Some(flipped) = flip_single_bool_value(&values)
+    {
+        return Condition::NumericCmp(
+            field,
+            vec![flipped.to_string()],
+            false,
+            NumericKind::Bool,
+        );
+    }
+    Condition::NumericCmp(field, values, negated, kind)
 }
 
 fn get_physical_value(expr: &Arc<dyn PhysicalExpr>) -> String {
@@ -4669,6 +4736,142 @@ mod tests {
                 &fields
             ),
             Condition::Equal("svc".into(), "38".into())
+        );
+    }
+
+    #[test]
+    fn test_from_physical_expr_normalizes_negated_bool_to_positive_probe() {
+        let fields: HashMap<String, DataType> = [
+            ("ok".to_string(), DataType::Boolean),
+            ("code".to_string(), DataType::Int64),
+            ("svc".to_string(), DataType::Utf8),
+        ]
+        .into_iter()
+        .collect();
+        let ok_col: Arc<dyn PhysicalExpr> = Arc::new(Column::new("ok", 0));
+        let bin = |op: Operator, val: bool| -> Arc<dyn PhysicalExpr> {
+            Arc::new(BinaryExpr::new(
+                Arc::clone(&ok_col),
+                op,
+                Arc::new(Literal::new(ScalarValue::Boolean(Some(val)))),
+            ))
+        };
+        let schema = arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("ok", DataType::Boolean, true),
+            arrow_schema::Field::new("code", DataType::Int64, true),
+            arrow_schema::Field::new("svc", DataType::Utf8, true),
+        ]);
+        let in_list = |vals: &[bool], negated: bool| -> Arc<dyn PhysicalExpr> {
+            let list: Vec<Arc<dyn PhysicalExpr>> = vals
+                .iter()
+                .map(|&v| Arc::new(Literal::new(ScalarValue::Boolean(Some(v)))) as _)
+                .collect();
+            Arc::new(InListExpr::try_new(Arc::clone(&ok_col), list, negated, &schema).unwrap())
+        };
+
+        let expected_false =
+            Condition::NumericCmp("ok".into(), vec!["false".into()], false, NumericKind::Bool);
+        let expected_true =
+            Condition::NumericCmp("ok".into(), vec!["true".into()], false, NumericKind::Bool);
+
+        // DataFusion's simplification of `ok = false` (`NotExpr(Column)`)
+        let not_ok: Arc<dyn PhysicalExpr> = Arc::new(NotExpr::new(Arc::clone(&ok_col)));
+        let cond = Condition::from_physical_expr(&not_ok, &fields);
+        assert_eq!(cond, expected_false);
+        assert!(cond.can_remove_filter());
+        assert_eq!(
+            format!("{}", cond.to_physical_expr(&schema, &[]).unwrap()),
+            "ok@0 = false"
+        );
+        let tok = |_: &str| Vec::<String>::new();
+        assert_eq!(
+            cond.to_vix_query(&tok).unwrap(),
+            VixQuery::Or(vec![
+                VixQuery::Exact {
+                    field: "ok".into(),
+                    token: numeric_value_token("false"),
+                },
+                VixQuery::Exact {
+                    field: "ok".into(),
+                    token: b"false".to_vec(),
+                },
+            ])
+        );
+
+        // `ok != true`, `ok != false`, `ok NOT IN (true)`, `ok NOT IN (false)`, duplicates
+        assert_eq!(
+            Condition::from_physical_expr(&bin(Operator::NotEq, true), &fields),
+            expected_false
+        );
+        assert_eq!(
+            Condition::from_physical_expr(&bin(Operator::NotEq, false), &fields),
+            expected_true
+        );
+        assert_eq!(
+            Condition::from_physical_expr(&in_list(&[true], true), &fields),
+            expected_false
+        );
+        assert_eq!(
+            Condition::from_physical_expr(&in_list(&[true, true], true), &fields),
+            expected_false
+        );
+        assert_eq!(
+            Condition::from_physical_expr(&in_list(&[false], true), &fields),
+            expected_true
+        );
+
+        // Explicit `NOT (ok = true)`, `NOT (ok = false)`, `NOT (ok != true)`, `NOT NOT ok`
+        let not_expr = |arg: Arc<dyn PhysicalExpr>| -> Arc<dyn PhysicalExpr> {
+            Arc::new(NotExpr::new(arg))
+        };
+        assert_eq!(
+            Condition::from_physical_expr(&not_expr(bin(Operator::Eq, true)), &fields),
+            expected_false
+        );
+        assert_eq!(
+            Condition::from_physical_expr(&not_expr(bin(Operator::Eq, false)), &fields),
+            expected_true
+        );
+        assert_eq!(
+            Condition::from_physical_expr(&not_expr(bin(Operator::NotEq, true)), &fields),
+            expected_true
+        );
+        assert_eq!(
+            Condition::from_physical_expr(&not_expr(not_ok), &fields),
+            expected_true
+        );
+
+        // Multi-value negated bool (`ok NOT IN (true, false)`) stays negated
+        let both_neg = Condition::from_physical_expr(&in_list(&[true, false], true), &fields);
+        assert_eq!(
+            both_neg,
+            Condition::NumericCmp(
+                "ok".into(),
+                vec!["true".into(), "false".into()],
+                true,
+                NumericKind::Bool
+            )
+        );
+        assert!(!both_neg.can_remove_filter());
+
+        // `NotExpr` over `CastExpr(Column)` does not normalize blindly
+        let cast_ok: Arc<dyn PhysicalExpr> =
+            Arc::new(CastExpr::new(Arc::clone(&ok_col), DataType::Boolean, None));
+        let not_cast: Arc<dyn PhysicalExpr> = Arc::new(NotExpr::new(cast_ok));
+        assert!(matches!(
+            Condition::from_physical_expr(&not_cast, &fields),
+            Condition::Not(_)
+        ));
+
+        // Non-boolean `!=` keeps negated NumericCmp / NotEqual semantics
+        let code_neq: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("code", 1)),
+            Operator::NotEq,
+            Arc::new(Literal::new(ScalarValue::Int64(Some(38)))),
+        ));
+        assert_eq!(
+            Condition::from_physical_expr(&code_neq, &fields),
+            Condition::NumericCmp("code".into(), vec!["38".into()], true, NumericKind::Int)
         );
     }
 

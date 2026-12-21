@@ -516,6 +516,81 @@ pub(crate) struct WalkPlan<'q> {
     pub(crate) walk_bytes: u64,
 }
 
+enum PointNotTerm<'q> {
+    Exact { field: &'q str, token: &'q [u8] },
+    KeyExists { path: &'q str },
+}
+
+/// Whether `query` is a point negation (`Not(Exact)`, `Not(KeyExists)`, or `Not(Or([..]))`
+/// over `Exact`/`KeyExists` leaves) eligible for lazy batched anti-intersect in `eval_and`.
+fn is_point_not_query(query: &VixQuery) -> bool {
+    let VixQuery::Not(inner) = query else {
+        return false;
+    };
+    let mut stack = vec![inner.as_ref()];
+    while let Some(node) = stack.pop() {
+        match node {
+            VixQuery::Exact { .. } | VixQuery::KeyExists { .. } => {}
+            VixQuery::Or(arms) => {
+                for arm in arms {
+                    stack.push(arm);
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn collect_point_not_terms<'q>(
+    query: &'q VixQuery,
+    out: &mut Admitted<Vec<PointNotTerm<'q>>>,
+) -> Result<bool> {
+    let VixQuery::Not(inner) = query else {
+        return Ok(false);
+    };
+    let mut stack = vec![inner.as_ref()];
+    while let Some(node) = stack.pop() {
+        match node {
+            VixQuery::Exact { field, token } => {
+                out.push(PointNotTerm::Exact {
+                    field: field.as_str(),
+                    token: token.as_slice(),
+                })?;
+            }
+            VixQuery::KeyExists { path } => {
+                out.push(PointNotTerm::KeyExists {
+                    path: path.as_str(),
+                })?;
+            }
+            VixQuery::Or(arms) => {
+                for arm in arms.iter().rev() {
+                    stack.push(arm);
+                }
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+fn collect_bitset_doc_ids(bits: &[u64], n_rows: usize, count_hint: usize) -> Vec<u32> {
+    let mut ids = Vec::with_capacity(count_hint);
+    for (word_idx, &word) in bits.iter().enumerate() {
+        let mut w = word;
+        let base = word_idx * 64;
+        while w != 0 {
+            let tz = w.trailing_zeros() as usize;
+            let row = base + tz;
+            if row < n_rows {
+                ids.push(row as u32);
+            }
+            w &= w - 1;
+        }
+    }
+    ids
+}
+
 /// One terms-table cell as read by the batched AND intersection.
 enum TermCell {
     /// `doc_count == 0`: nothing to decode.
@@ -6821,7 +6896,41 @@ impl VixReader {
             }
             acc = Some(next);
         }
+        // Partition composites into point-negations (`Not(Exact | KeyExists | Or([..]))`)
+        // and general composites. By De Morgan's law, when a prior wave (or another composite)
+        // has already narrowed `acc`, all point-negations collapse into ONE lazy batched
+        // dictionary lookup + ranged anti-intersect (`acc \ ⋃ post(ord)`), paying 0 postings IO
+        // for absent negated terms and only touched skip-spans / bitset chunks for large lists.
+        let mut point_nots = self.query_vec::<(&VixQuery, usize)>(composites.value.len())?;
+        let mut other_composites = self.query_vec::<(&VixQuery, usize)>(composites.value.len())?;
         for &(sub, scope_index) in composites.value.iter() {
+            if is_point_not_query(sub) {
+                point_nots.push((sub, scope_index))?;
+            } else {
+                other_composites.push((sub, scope_index))?;
+            }
+        }
+
+        // When `other_composites` is non-empty and `acc` is still dense (for example, `KeyExists`
+        // from `col != 'x'` paired with a selective `Or`), let `other_composites` narrow `acc`
+        // first so `subtract_point_nots` can use sparse ranged probing instead of full fetches.
+        let sparse_not_cap = (len / 64).max(256);
+        if !point_nots.value.is_empty()
+            && (other_composites.value.is_empty()
+                || acc
+                    .as_ref()
+                    .is_some_and(|prev| prev.count_set_bits() <= sparse_not_cap))
+            && let Some(prev) = acc.take()
+        {
+            let next = self.subtract_point_nots(prev, &point_nots.value)?;
+            if next.count_set_bits() == 0 {
+                return Ok(next);
+            }
+            acc = Some(next);
+            point_nots.value.clear();
+        }
+
+        for &(sub, scope_index) in other_composites.value.iter() {
             let bitmap = self.eval_query_inner(sub, scope_of(scope_index), fuse_contains)?;
             let next = match &acc {
                 Some(prev) => prev & &bitmap,
@@ -6832,7 +6941,353 @@ impl VixReader {
             }
             acc = Some(next);
         }
+
+        if !point_nots.value.is_empty() {
+            if let Some(prev) = acc.take() {
+                let next = self.subtract_point_nots(prev, &point_nots.value)?;
+                if next.count_set_bits() == 0 {
+                    return Ok(next);
+                }
+                acc = Some(next);
+            } else {
+                for &(sub, scope_index) in point_nots.value.iter() {
+                    let bitmap = self.eval_query_inner(sub, scope_of(scope_index), fuse_contains)?;
+                    let next = match &acc {
+                        Some(prev) => prev & &bitmap,
+                        None => bitmap,
+                    };
+                    if next.count_set_bits() == 0 {
+                        return Ok(next);
+                    }
+                    acc = Some(next);
+                }
+            }
+        }
         Ok(acc.unwrap_or_else(|| BooleanBuffer::new_set(len)))
+    }
+
+    /// Evaluate one or more `Not(Exact | KeyExists | Or([Exact | KeyExists ..]))` conjuncts
+    /// against an existing non-empty `acc` bitmap via a single batched dictionary lookup and
+    /// ranged posting subtraction (`acc \ ⋃ post(ord)`).
+    fn subtract_point_nots(
+        &self,
+        acc: BooleanBuffer,
+        point_nots: &[(&VixQuery, usize)],
+    ) -> Result<BooleanBuffer> {
+        let mut terms = self.query_vec::<PointNotTerm<'_>>(point_nots.len())?;
+        for &(sub, _) in point_nots {
+            let ok = collect_point_not_terms(sub, &mut terms)?;
+            debug_assert!(ok, "point_nots only contains verified point-not queries");
+        }
+        if terms.value.is_empty() {
+            return Ok(acc);
+        }
+        let mut keys = self.query_vec::<&[u8]>(terms.value.len())?;
+        let mut term_fids = self.query_vec::<u16>(terms.value.len())?;
+        let mut unique_fids = self.query_vec::<u16>(terms.value.len())?;
+        for term in &terms.value {
+            check_read_cancelled()?;
+            let (token, fid) = match *term {
+                PointNotTerm::Exact { field, token } => (token, self.require_field_id(field)?),
+                PointNotTerm::KeyExists { path } => (path.as_bytes(), KEY_FIELD_ID),
+            };
+            keys.push(token)?;
+            term_fids.push(fid)?;
+            unique_fids.push(fid)?;
+        }
+        unique_fids.value.sort_unstable();
+        unique_fids.value.dedup();
+
+        let resolved = self.resolve_points_in(
+            &keys.value,
+            &unique_fids.value,
+            false,
+            |leaf, fid| term_fids.value[leaf] == fid,
+        )?;
+        let total_ords: usize = resolved.value.iter().map(|o| o.value.len()).sum();
+        if total_ords == 0 {
+            // None of the negated terms appear in this file: zero postings IO!
+            return Ok(acc);
+        }
+        let mut neg_ords = self.query_vec::<u64>(total_ords)?;
+        for ords in resolved.value {
+            for ord in ords.value {
+                neg_ords.push(ord)?;
+            }
+        }
+        neg_ords.value.sort_unstable();
+        neg_ords.value.dedup();
+
+        if let Some(v2) = &self.vxi_v2 {
+            return v2.subtract_ordinals_from_bitmap(&acc, &neg_ords.value);
+        }
+        self.subtract_v1_ordinals(acc, &neg_ords.value)
+    }
+
+    /// v1 `.vxi` ranged subtraction (`acc \ ⋃ post(ord)`): single terms-table point read,
+    /// zero-I/O inline cells first, then Wave A (small/dense records full, large sparse records
+    /// skip-table header only) and Wave B (`postings::plan_groups` for touched skip groups only).
+    fn subtract_v1_ordinals(
+        &self,
+        acc: BooleanBuffer,
+        neg_ords: &[u64],
+    ) -> Result<BooleanBuffer> {
+        let small_record_bytes = self.partial_record_min_bytes;
+        const PARTIAL_GROUP_RATIO: u64 = 4;
+        const PLIST_FETCH_GAP_BYTES: u64 = 1024 * 1024;
+        const TERMS_POINT_GAP_BYTES: u64 = 16 * 1024;
+
+        let len = self.row_count as usize;
+        let mut remaining = acc.count_set_bits();
+        if neg_ords.is_empty() || remaining == 0 {
+            return Ok(acc);
+        }
+        for &ordinal in neg_ords {
+            if ordinal >= self.term_count {
+                return Err(VixError::OrdinalOutOfRange {
+                    ordinal,
+                    term_count: self.term_count,
+                });
+            }
+        }
+
+        let terms_blob = self
+            .terms_blob
+            .as_ref()
+            .ok_or_else(|| VixError::Malformed("missing terms blob".to_string()))?;
+        let _scope = self.memory.enter();
+        let batches = crate::source::with_coalesce_distance(TERMS_POINT_GAP_BYTES, || {
+            scan_blob(
+                terms_blob,
+                Some(&["doc_count", "postings"]),
+                RowSelection::Indices(neg_ords.to_vec()),
+            )
+        })?;
+        let mut cells = self.query_vec::<TermCell>(neg_ords.len())?;
+        let mut inline_reservations = Vec::new();
+        for batch in &batches {
+            check_read_cancelled()?;
+            let doc_counts = column_u64(batch, "doc_count")?;
+            let postings = column_binary(batch, "postings")?;
+            for (row, &doc_count) in doc_counts.iter().enumerate() {
+                if doc_count > self.row_count {
+                    return Err(VixError::Malformed(format!(
+                        "doc_count {doc_count} exceeds row_count {}",
+                        self.row_count
+                    )));
+                }
+                let blob = postings.value(row);
+                let cell = if doc_count == 0 {
+                    TermCell::Empty
+                } else if blob.is_empty() {
+                    if doc_count != self.row_count {
+                        return Err(VixError::Malformed(format!(
+                            "empty postings blob for a term with doc_count {doc_count} != \
+                             row_count {} (not dense-elided, so corrupt)",
+                            self.row_count
+                        )));
+                    }
+                    TermCell::Dense
+                } else if self.plist_pointer_cell(doc_count, blob) {
+                    let (offset, end) = self.plist_pointer_window(blob)?;
+                    TermCell::Pointer {
+                        doc_count,
+                        window: (offset, end),
+                    }
+                } else {
+                    inline_reservations.push(self.memory.reserve(blob.len())?);
+                    TermCell::Inline {
+                        doc_count,
+                        blob: Bytes::copy_from_slice(blob),
+                    }
+                };
+                cells.push(cell)?;
+            }
+        }
+        if cells.value.len() != neg_ords.len() {
+            return Err(VixError::Malformed(format!(
+                "terms point read returned {} rows, expected {}",
+                cells.value.len(),
+                neg_ords.len()
+            )));
+        }
+
+        if cells
+            .value
+            .iter()
+            .any(|cell| matches!(cell, TermCell::Dense))
+        {
+            return Ok(BooleanBuffer::new_unset(len));
+        }
+
+        let n_words = len.div_ceil(64);
+        let _bits_mem = self.memory.reserve(n_words.saturating_mul(8))?;
+        let mut bits = crate::vxi_v2::reader::boolean_buffer_to_bitset(&acc, len);
+
+        let clear_blob =
+            |blob: &[u8], doc_count: u64, bits: &mut [u64], remaining: &mut usize| -> Result<()> {
+                let mut decoded = 0usize;
+                postings::decode_each(blob, doc_count as usize, |doc| {
+                    if decoded.is_multiple_of(4096) {
+                        check_read_cancelled()?;
+                    }
+                    decoded += 1;
+                    if u64::from(doc) >= self.row_count {
+                        return Err(VixError::Malformed(format!(
+                            "postings doc id {doc} out of range (row_count {})",
+                            self.row_count
+                        )));
+                    }
+                    let idx = doc as usize;
+                    let mask = 1u64 << (idx & 63);
+                    if bits[idx >> 6] & mask != 0 {
+                        bits[idx >> 6] &= !mask;
+                        *remaining -= 1;
+                    }
+                    Ok(())
+                })
+            };
+
+        // Phase 1: inline cells — zero further IO
+        let mut pointer_indices: Vec<usize> = Vec::new();
+        for (index, cell) in cells.value.iter().enumerate() {
+            match cell {
+                TermCell::Empty => {}
+                TermCell::Dense => unreachable!("short-circuited above"),
+                TermCell::Inline { doc_count, blob } => {
+                    clear_blob(blob, *doc_count, &mut bits, &mut remaining)?;
+                    if remaining == 0 {
+                        return Ok(BooleanBuffer::new_unset(len));
+                    }
+                }
+                TermCell::Pointer { .. } => pointer_indices.push(index),
+            }
+        }
+        if pointer_indices.is_empty() {
+            return Ok(crate::vxi_v2::reader::bitset_to_boolean_buffer(&bits, len));
+        }
+
+        // Phase 2 / Wave A: full fetch for small or dense-relative-to-`remaining` records,
+        // skip-table header only for large sparse records.
+        let bound = remaining as u64;
+        let mut wave_a: Vec<std::ops::Range<u64>> = Vec::with_capacity(pointer_indices.len());
+        let mut wave_a_slots: Vec<(usize, bool)> = Vec::with_capacity(pointer_indices.len());
+        for &index in &pointer_indices {
+            let TermCell::Pointer { doc_count, window } = &cells.value[index] else {
+                unreachable!("pointer_indices hold Pointer cells only");
+            };
+            let record_len = window.1 - window.0;
+            let header_len = postings::record_header_len_for(*doc_count as usize) as u64;
+            let entries = (*doc_count as usize / postings::BLOCK_LEN)
+                .div_ceil(postings::SKIP_STRIDE) as u64;
+            let full = record_len <= small_record_bytes
+                || header_len >= record_len
+                || bound.saturating_mul(PARTIAL_GROUP_RATIO) > entries;
+            let fetch = if full {
+                window.0..window.1
+            } else {
+                window.0..window.0 + header_len
+            };
+            wave_a.push(fetch);
+            wave_a_slots.push((index, full));
+        }
+        let fetched_a = self.plist_windows_batch(&wave_a, PLIST_FETCH_GAP_BYTES)?;
+        let mut partial_headers: Vec<(usize, Bytes)> = Vec::new();
+        for ((index, full), bytes) in wave_a_slots.into_iter().zip(fetched_a) {
+            if full {
+                let TermCell::Pointer { doc_count, .. } = &cells.value[index] else {
+                    unreachable!();
+                };
+                let blob = postings::record_blob(&bytes)?;
+                clear_blob(blob, *doc_count, &mut bits, &mut remaining)?;
+                if remaining == 0 {
+                    return Ok(BooleanBuffer::new_unset(len));
+                }
+            } else {
+                partial_headers.push((index, bytes));
+            }
+        }
+        if partial_headers.is_empty() {
+            return Ok(crate::vxi_v2::reader::bitset_to_boolean_buffer(&bits, len));
+        }
+
+        // Phase 3 / Wave B: fetch only the skip groups touched by surviving `bits`.
+        struct V1GroupPlan {
+            index: usize,
+            header: Bytes,
+            slots: Vec<(postings::GroupWindow, usize)>,
+        }
+        let _rem_mem = self.memory.reserve(remaining.saturating_mul(4))?;
+        let remaining_ids = collect_bitset_doc_ids(&bits, len, remaining);
+        let mut wave_b: Vec<std::ops::Range<u64>> = Vec::new();
+        let mut group_plans: Vec<V1GroupPlan> = Vec::with_capacity(partial_headers.len());
+        for (index, header) in partial_headers {
+            let TermCell::Pointer { doc_count, window } = &cells.value[index] else {
+                unreachable!();
+            };
+            let record_len = (window.1 - window.0) as usize;
+            let windows = postings::plan_groups(
+                &header,
+                record_len,
+                *doc_count as usize,
+                remaining_ids.iter().copied(),
+            )?;
+            let mut slots = Vec::with_capacity(windows.len());
+            for group in windows {
+                wave_b.push(
+                    window.0 + group.range.start as u64..window.0 + group.range.end as u64,
+                );
+                slots.push((group, wave_b.len() - 1));
+            }
+            group_plans.push(V1GroupPlan {
+                index,
+                header,
+                slots,
+            });
+        }
+        if wave_b.is_empty() {
+            return Ok(crate::vxi_v2::reader::bitset_to_boolean_buffer(&bits, len));
+        }
+        let fetched_b = self.plist_windows_batch(&wave_b, PLIST_FETCH_GAP_BYTES)?;
+        for plan in group_plans {
+            let TermCell::Pointer { doc_count, window } = &cells.value[plan.index] else {
+                unreachable!();
+            };
+            let record_len = (window.1 - window.0) as usize;
+            for (group, slot) in plan.slots {
+                let mut decoded = 0usize;
+                postings::for_each_in_groups(
+                    &plan.header,
+                    record_len,
+                    *doc_count as usize,
+                    &group,
+                    &fetched_b[slot],
+                    |doc| {
+                        if decoded.is_multiple_of(4096) {
+                            check_read_cancelled()?;
+                        }
+                        decoded += 1;
+                        if u64::from(doc) >= self.row_count {
+                            return Err(VixError::Malformed(format!(
+                                "postings doc id {doc} out of range (row_count {})",
+                                self.row_count
+                            )));
+                        }
+                        let idx = doc as usize;
+                        let mask = 1u64 << (idx & 63);
+                        if bits[idx >> 6] & mask != 0 {
+                            bits[idx >> 6] &= !mask;
+                            remaining -= 1;
+                        }
+                        Ok(())
+                    },
+                )?;
+                if remaining == 0 {
+                    return Ok(BooleanBuffer::new_unset(len));
+                }
+            }
+        }
+        Ok(crate::vxi_v2::reader::bitset_to_boolean_buffer(&bits, len))
     }
 
     /// Whether a wave-2 leaf is a whole-field dictionary walk large enough

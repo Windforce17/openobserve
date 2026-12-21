@@ -1023,6 +1023,120 @@ pub fn intersect_posting_v2_into_bitset(
         .sum())
 }
 
+/// Stream-subtract a `plist_v2` posting IN-PLACE from `cand_bits` (`cand_bits &= !posting`),
+/// returning the updated set-bit count. Zero `Vec<u32>` expansion and zero secondary bitmap;
+/// `ComplementBitPack4xSkip` streams directly as `cand_bits &= absent` without expanding the
+/// high-frequency posting.
+pub fn subtract_posting_v2_from_bitset(
+    data: &[u8],
+    row_count: u32,
+    cand_bits: &mut [u64],
+) -> Result<usize> {
+    let n_rows = row_count as usize;
+    let used_words = n_rows.div_ceil(64);
+    if cand_bits.len() < used_words {
+        return Err(VixError::Malformed(
+            "plist_v2 candidate bitset too small".into(),
+        ));
+    }
+    let header = parse_posting_v2_header(data)?;
+    match header {
+        PostingV2Header::DenseAll => {
+            cand_bits[..used_words].fill(0);
+            return Ok(0);
+        }
+        PostingV2Header::BitPackSkip {
+            complement: false,
+            list_count,
+            blocks_start,
+            skips,
+        } => {
+            for_each_bitpack_span(data, row_count, list_count, blocks_start, &skips, |span| {
+                for &d in span {
+                    let i = d as usize;
+                    cand_bits[i >> 6] &= !(1u64 << (i & 63));
+                }
+                Ok(())
+            })?;
+        }
+        PostingV2Header::BitPackSkip {
+            complement: true,
+            list_count,
+            blocks_start,
+            skips,
+        } => {
+            // `cand \ (U \ absent) == cand ∩ absent` — clear every gap between absent doc ids.
+            let mut prev = 0usize;
+            for_each_bitpack_span(data, row_count, list_count, blocks_start, &skips, |span| {
+                for &d in span {
+                    let idx = d as usize;
+                    if idx >= prev {
+                        clear_bit_range(cand_bits, prev, idx);
+                        prev = idx + 1;
+                    }
+                }
+                Ok(())
+            })?;
+            clear_bit_range(cand_bits, prev, n_rows);
+        }
+        PostingV2Header::ChunkedBitset {
+            row_count: hdr_rows,
+            chunk_tags,
+            chunk_offsets,
+            total_bytes,
+        } => {
+            if data.len() < total_bytes {
+                return Err(VixError::Malformed(
+                    "plist_v2 bitset payload truncated".into(),
+                ));
+            }
+            let effective_rows = hdr_rows.min(row_count) as usize;
+            for (c, &tag) in chunk_tags.iter().enumerate() {
+                if c.is_multiple_of(16) {
+                    crate::source::check_read_cancelled()?;
+                }
+                let chunk_lo = c * BITSET_CHUNK_ROWS;
+                if chunk_lo >= effective_rows {
+                    break;
+                }
+                let chunk_rows = BITSET_CHUNK_ROWS.min(effective_rows - chunk_lo);
+                let chunk_hi = chunk_lo + chunk_rows;
+                match tag {
+                    0 => {}
+                    1 => clear_bit_range(cand_bits, chunk_lo, chunk_hi),
+                    2 => {
+                        let off = chunk_offsets[c];
+                        let nbytes = chunk_rows.div_ceil(8);
+                        let bits = data.get(off..off + nbytes).ok_or_else(|| {
+                            VixError::Malformed("plist_v2 bitset chunk OOB".into())
+                        })?;
+                        let word_base = c * BITSET_CHUNK_WORDS;
+                        let nwords = chunk_rows.div_ceil(64);
+                        let rem = chunk_rows & 63;
+                        for w in 0..nwords {
+                            let mut word = read_chunk_u64_le(bits, w);
+                            if rem != 0 && w + 1 == nwords {
+                                word &= (1u64 << rem) - 1;
+                            }
+                            cand_bits[word_base + w] &= !word;
+                        }
+                    }
+                    _ => {
+                        return Err(VixError::Malformed(format!(
+                            "invalid bitset chunk tag {tag}"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    mask_tail_word(cand_bits, n_rows);
+    Ok(cand_bits[..used_words]
+        .iter()
+        .map(|w| w.count_ones() as usize)
+        .sum())
+}
+
 /// Stream `next_bits |= cand_bits & posting` for one ordinal of a multi-ordinal leaf,
 /// using at most one 4,096-doc scratch span (16 KiB).
 pub fn intersect_posting_v2_or_into_bitset(
@@ -1256,14 +1370,38 @@ pub fn count_posting_v2_filtered(
 pub fn intersect_posting_v2_with_sorted(
     candidates: &[u32],
     data: &[u8],
+    row_count: u32,
+) -> Result<Vec<u32>> {
+    probe_posting_v2_with_sorted(candidates, data, row_count, true)
+}
+
+/// Fast subtraction (`candidates \ posting`) of sorted `candidates` against a full `plist_v2`
+/// payload using the same zero-full-decode bit-probe and skip-table galloping as
+/// [`intersect_posting_v2_with_sorted`].
+pub fn subtract_posting_v2_from_sorted(
+    candidates: &[u32],
+    data: &[u8],
+    row_count: u32,
+) -> Result<Vec<u32>> {
+    probe_posting_v2_with_sorted(candidates, data, row_count, false)
+}
+
+fn probe_posting_v2_with_sorted(
+    candidates: &[u32],
+    data: &[u8],
     _row_count: u32,
+    keep_matching: bool,
 ) -> Result<Vec<u32>> {
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
     let header = parse_posting_v2_header(data)?;
     match header {
-        PostingV2Header::DenseAll => Ok(candidates.to_vec()),
+        PostingV2Header::DenseAll => Ok(if keep_matching {
+            candidates.to_vec()
+        } else {
+            Vec::new()
+        }),
         PostingV2Header::ChunkedBitset {
             chunk_tags,
             chunk_offsets,
@@ -1276,22 +1414,25 @@ pub fn intersect_posting_v2_with_sorted(
             let mut out = Vec::with_capacity(candidates.len().min(4096));
             for &id in candidates {
                 let c = (id as usize) / BITSET_CHUNK_ROWS;
-                let Some(&tag) = chunk_tags.get(c) else {
-                    continue;
-                };
-                match tag {
-                    0 => {}
-                    1 => out.push(id),
+                let tag = chunk_tags.get(c).copied().unwrap_or(0);
+                let matched = match tag {
+                    0 => false,
+                    1 => true,
                     2 => {
                         let local = (id as usize) % BITSET_CHUNK_ROWS;
                         let byte = *data
                             .get(chunk_offsets[c] + (local >> 3))
                             .ok_or_else(|| VixError::Malformed("plist_v2 bitset byte OOB".into()))?;
-                        if (byte >> (local & 7)) & 1 != 0 {
-                            out.push(id);
-                        }
+                        ((byte >> (local & 7)) & 1) != 0
                     }
-                    _ => {}
+                    _ => {
+                        return Err(VixError::Malformed(format!(
+                            "invalid bitset chunk tag {tag}"
+                        )));
+                    }
+                };
+                if matched == keep_matching {
+                    out.push(id);
                 }
             }
             Ok(out)
@@ -1317,7 +1458,7 @@ pub fn intersect_posting_v2_with_sorted(
                     cur_span = Some(span);
                 }
                 let present = span_buf.binary_search(&target).is_ok();
-                if present ^ complement {
+                if (present ^ complement) == keep_matching {
                     out.push(target);
                 }
             }

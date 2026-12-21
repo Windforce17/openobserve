@@ -1711,3 +1711,742 @@ fn vxi_v2_ranged_tail_accounting_straddling_drop_demote_and_shared_fields() {
         "post-demote query must fetch released v2 data blobs on demand"
     );
 }
+
+#[test]
+fn vxi_v2_subtract_postings_all_4_codecs_sorted_and_bitset() {
+    // Non-64-aligned row_count spanning 3 bitset chunks (65,536 * 2 + 35 = 131,107)
+    // so trailing tail-word masking and chunk boundaries (0, 4095/4096, 65535/65536, last) are hit.
+    let row_count = 131_107u32;
+    let n_rows = row_count as usize;
+    let n_words = n_rows.div_ceil(64);
+
+    let all: Vec<u32> = (0..row_count).collect();
+    let enc_all = encode_posting_v2(&all, row_count).unwrap();
+    assert_eq!(enc_all[0], POSTING_CODEC_DENSE_ALL);
+
+    let empty: Vec<u32> = Vec::new();
+    let enc_empty = encode_posting_v2(&empty, row_count).unwrap();
+    assert_eq!(enc_empty[0], POSTING_CODEC_BITPACK_SKIP);
+
+    // ~92% density -> ComplementBitPack4xSkip with multiple skip spans
+    let high_freq: Vec<u32> = (0..row_count).filter(|x| x % 13 != 0).collect();
+    let enc_hf = encode_posting_v2(&high_freq, row_count).unwrap();
+    assert_eq!(enc_hf[0], POSTING_CODEC_COMPLEMENT_BITPACK_SKIP);
+
+    // ~5% density -> BitPack4xSkip with >1 skip span (>4,096 docs)
+    let sparse: Vec<u32> = (0..row_count).filter(|x| x % 20 == 7).collect();
+    let enc_sp = encode_posting_v2(&sparse, row_count).unwrap();
+    assert_eq!(enc_sp[0], POSTING_CODEC_BITPACK_SKIP);
+
+    // ChunkedBitset with tag=0 (chunk 0 empty), tag=1 (chunk 1 all-ones), tag=2 (chunk 2 partial)
+    let mut mixed_bitset_docs: Vec<u32> = (65_536..131_072).collect();
+    for x in 131_072..row_count {
+        if x % 3 == 0 {
+            mixed_bitset_docs.push(x);
+        }
+    }
+    // Also a ~33% pseudo-random ChunkedBitset across all chunks
+    let med: Vec<u32> = (0..row_count)
+        .filter(|x| (x.wrapping_mul(2_654_435_761) >> 24) % 3 == 0)
+        .collect();
+    let enc_med = encode_posting_v2(&med, row_count).unwrap();
+    assert_eq!(enc_med[0], POSTING_CODEC_CHUNKED_BITSET);
+
+    let enc_mixed = encode_posting_v2(&mixed_bitset_docs, row_count).unwrap();
+
+    let candidate_sets: Vec<Vec<u32>> = vec![
+        vec![],
+        vec![
+            0,
+            1,
+            7,
+            13,
+            4_095,
+            4_096,
+            65_535,
+            65_536,
+            131_071,
+            131_072,
+            row_count - 1,
+        ],
+        (0..row_count).step_by(97).collect(),
+        (0..row_count).collect(),
+    ];
+
+    let cases: [(&str, &[u32], &[u8]); 6] = [
+        ("DenseAll", &all, &enc_all),
+        ("EmptyBitPack", &empty, &enc_empty),
+        ("ComplementBitPack", &high_freq, &enc_hf),
+        ("SparseBitPack", &sparse, &enc_sp),
+        ("ChunkedBitset", &med, &enc_med),
+        ("MixedChunks", &mixed_bitset_docs, &enc_mixed),
+    ];
+
+    for (label, posting_docs, encoded) in cases {
+        let mut posting_bits = vec![false; n_rows];
+        for &d in posting_docs {
+            posting_bits[d as usize] = true;
+        }
+        for cands in &candidate_sets {
+            let expected: Vec<u32> = cands
+                .iter()
+                .copied()
+                .filter(|&d| !posting_bits[d as usize])
+                .collect();
+
+            // 1. Sorted subtraction
+            let got_sorted = subtract_posting_v2_from_sorted(cands, encoded, row_count).unwrap();
+            assert_eq!(got_sorted, expected, "sorted subtract mismatch for {label}");
+
+            // 2. In-place bitset subtraction
+            let mut bits = vec![0u64; n_words];
+            for &d in cands {
+                let i = d as usize;
+                bits[i >> 6] |= 1u64 << (i & 63);
+            }
+            let remaining = subtract_posting_v2_from_bitset(encoded, row_count, &mut bits).unwrap();
+            assert_eq!(
+                remaining,
+                expected.len(),
+                "bitset subtract count mismatch for {label}"
+            );
+            let mut got_bitset = Vec::with_capacity(remaining);
+            for (wi, &w) in bits.iter().enumerate() {
+                let mut word = w;
+                while word != 0 {
+                    let tz = word.trailing_zeros() as usize;
+                    got_bitset.push((wi * 64 + tz) as u32);
+                    word &= word - 1;
+                }
+            }
+            assert_eq!(got_bitset, expected, "bitset subtract rows mismatch for {label}");
+        }
+    }
+
+    // Verify `boolean_buffer_to_bitset` handles both offset == 0 and non-zero bit offset.
+    let mut builder = arrow::array::BooleanBufferBuilder::new(200);
+    for i in 0..200 {
+        builder.append(i % 7 == 0 || i == 199);
+    }
+    let full_bm = builder.finish();
+    for (offset, len) in [(0usize, 137usize), (5, 137), (13, 64), (7, 193)] {
+        let sliced = full_bm.slice(offset, len);
+        let bitset = super::reader::boolean_buffer_to_bitset(&sliced, len);
+        let mut recovered = Vec::new();
+        for (wi, &w) in bitset.iter().enumerate() {
+            let mut word = w;
+            while word != 0 {
+                let tz = word.trailing_zeros() as usize;
+                recovered.push(wi * 64 + tz);
+                word &= word - 1;
+            }
+        }
+        let expected: Vec<usize> = sliced.set_indices().collect();
+        assert_eq!(
+            recovered, expected,
+            "boolean_buffer_to_bitset mismatch for offset={offset}, len={len}"
+        );
+    }
+}
+
+#[test]
+fn vxi_v2_and_v1_eval_and_point_not_parity_and_edge_cases() {
+    use arrow::array::{ArrayRef, Int64Array, StringArray, StringBuilder};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use crate::{VixQuery, VixReader, VixWriter, VixWriterOptions};
+
+    let n: usize = 20_000;
+    let schema = Schema::new(vec![
+        Field::new("_timestamp", DataType::Int64, false),
+        Field::new("sparse", DataType::Utf8, true),
+        Field::new("group", DataType::Utf8, true),
+        Field::new("status", DataType::Utf8, true),
+        Field::new("region", DataType::Utf8, true),
+        Field::new("tag", DataType::Utf8, true),
+        Field::new("inline_tag", DataType::Utf8, true),
+        Field::new("always", DataType::Utf8, true),
+        Field::new("opt", DataType::Utf8, true),
+    ]);
+    let ts = Int64Array::from_iter_values((0..n).map(|i| 1_700_000_000_000i64 + i as i64));
+    let mut sparse_b = StringBuilder::new();
+    let mut group_b = StringBuilder::new();
+    let mut status_b = StringBuilder::new();
+    let mut region_b = StringBuilder::new();
+    let mut tag_b = StringBuilder::new();
+    let mut inline_b = StringBuilder::new();
+    let mut always_b = StringBuilder::new();
+    let mut opt_b = StringBuilder::new();
+    let mut sources = Vec::with_capacity(n);
+    for i in 0..n {
+        let sp = if i % 1_297 == 17 { "hit" } else { "miss" }; // ~16 rows (prime stride -> overlaps i % 13 == 0)
+        let grp = if i % 2 == 0 { "even" } else { "odd" }; // 50% (dense acc)
+        // ~92% "ok" -> ComplementBitPack4xSkip in v2
+        let st = if i % 13 != 0 { "ok" } else { "cancelled" };
+        // ~33% "us" -> ChunkedBitset in v2
+        let reg = match (i.wrapping_mul(2_654_435_761) >> 24) % 3 {
+            0 => "us",
+            1 => "eu",
+            _ => "ap",
+        };
+        // ~5% "beta" -> BitPack4xSkip in v2
+        let tg = if i % 20 == 7 { "beta" } else { "prod" };
+        let inl = if i == 17 {
+            "one"
+        } else if i == 1_314 || i == 2_611 {
+            "two"
+        } else if i < 10_000 && i % 1_297 == 17 {
+            "few"
+        } else {
+            "other"
+        };
+        sparse_b.append_value(sp);
+        group_b.append_value(grp);
+        status_b.append_value(st);
+        region_b.append_value(reg);
+        tag_b.append_value(tg);
+        inline_b.append_value(inl);
+        always_b.append_value("yes");
+        let opt_json = if i % 3 == 0 {
+            opt_b.append_value("present");
+            r#","opt":"present""#
+        } else {
+            opt_b.append_null();
+            ""
+        };
+        sources.push(format!(
+            r#"{{"sparse":"{sp}","group":"{grp}","status":"{st}","region":"{reg}","tag":"{tg}","inline_tag":"{inl}","always":"yes"{opt_json}}}"#
+        ));
+    }
+    let cols: Vec<(String, ArrayRef)> = vec![
+        ("sparse".into(), Arc::new(sparse_b.finish())),
+        ("group".into(), Arc::new(group_b.finish())),
+        ("status".into(), Arc::new(status_b.finish())),
+        ("region".into(), Arc::new(region_b.finish())),
+        ("tag".into(), Arc::new(tag_b.finish())),
+        ("inline_tag".into(), Arc::new(inline_b.finish())),
+        ("always".into(), Arc::new(always_b.finish())),
+        ("opt".into(), Arc::new(opt_b.finish())),
+    ];
+    let src = StringArray::from(sources);
+
+    let build = |vxi_v2: bool| -> (Bytes, Bytes) {
+        let opts = VixWriterOptions {
+            postings_plist_min_docs: 32,
+            sidecar_tail_zstd: true,
+            sidecar_meta_fb: true,
+            sidecar_meta_only: true,
+            columns_complete: true,
+            vxi_v2,
+            ..Default::default()
+        };
+        let mut w = VixWriter::new(&schema, opts, false);
+        w.push_docs_rows(&ts, &cols, &src, None).unwrap();
+        let (data, index) = w.finish().unwrap();
+        (Bytes::from(data), Bytes::from(index.unwrap()))
+    };
+
+    let (d1, i1) = build(false);
+    let (d2, i2) = build(true);
+
+    let r1_mem = VixReader::open_with_index(d1.clone(), Some(i1.clone())).unwrap();
+    let r2_mem = VixReader::open_with_index(d2.clone(), Some(i2.clone())).unwrap();
+    let r1_ranged = VixReader::open_ranged_with_index_mode(
+        CountingSource::new(d1),
+        Some(CountingSource::new(i1)),
+        4_096,
+        true,
+    )
+    .unwrap();
+    let r2_ranged = VixReader::open_ranged_with_index_mode(
+        CountingSource::new(d2),
+        Some(CountingSource::new(i2)),
+        4_096,
+        true,
+    )
+    .unwrap();
+
+    let ex = |f: &str, v: &str| VixQuery::Exact {
+        field: f.to_string(),
+        token: v.as_bytes().to_vec(),
+    };
+    let not_ex = |f: &str, v: &str| VixQuery::Not(Box::new(ex(f, v)));
+
+    type PointNotQueryCase<'a> = (&'a str, VixQuery, Box<dyn Fn(usize) -> bool>);
+    let queries: Vec<PointNotQueryCase<'_>> = vec![
+        (
+            "sparse AND NOT complement(status=ok)",
+            VixQuery::And(vec![ex("sparse", "hit"), not_ex("status", "ok")]),
+            Box::new(|i| i % 1_297 == 17 && i % 13 == 0),
+        ),
+        (
+            "sparse AND NOT bitset(region=us)",
+            VixQuery::And(vec![ex("sparse", "hit"), not_ex("region", "us")]),
+            Box::new(|i| {
+                i % 1_297 == 17 && (i.wrapping_mul(2_654_435_761) >> 24) % 3 != 0
+            }),
+        ),
+        (
+            "sparse AND NOT bitpack(tag=beta)",
+            VixQuery::And(vec![ex("sparse", "hit"), not_ex("tag", "beta")]),
+            Box::new(|i| i % 1_297 == 17 && i % 20 != 7),
+        ),
+        (
+            "sparse AND NOT single/pair/inline",
+            VixQuery::And(vec![
+                ex("sparse", "hit"),
+                not_ex("inline_tag", "one"),
+                VixQuery::Not(Box::new(VixQuery::Or(vec![
+                    ex("inline_tag", "two"),
+                    ex("inline_tag", "few"),
+                ]))),
+            ]),
+            Box::new(|i| i % 1_297 == 17 && i >= 10_000),
+        ),
+        (
+            "sparse AND NOT DenseAll(always=yes)",
+            VixQuery::And(vec![ex("sparse", "hit"), not_ex("always", "yes")]),
+            Box::new(|_| false),
+        ),
+        (
+            "sparse AND NOT absent",
+            VixQuery::And(vec![ex("sparse", "hit"), not_ex("status", "nonexistent")]),
+            Box::new(|i| i % 1_297 == 17),
+        ),
+        (
+            "sparse AND NOT empty Or (Not(Nothing) == All)",
+            VixQuery::And(vec![
+                ex("sparse", "hit"),
+                VixQuery::Not(Box::new(VixQuery::Or(vec![]))),
+            ]),
+            Box::new(|i| i % 1_297 == 17),
+        ),
+        (
+            "sparse AND NOT KeyExists(opt) (IS NULL)",
+            VixQuery::And(vec![
+                ex("sparse", "hit"),
+                VixQuery::Not(Box::new(VixQuery::KeyExists {
+                    path: "opt".into(),
+                })),
+            ]),
+            Box::new(|i| i % 1_297 == 17 && i % 3 != 0),
+        ),
+        (
+            "sparse AND multiple combined Nots with duplicates & nested Or",
+            VixQuery::And(vec![
+                ex("sparse", "hit"),
+                not_ex("status", "cancelled"),
+                VixQuery::Not(Box::new(VixQuery::Or(vec![
+                    ex("status", "cancelled"),
+                    VixQuery::Or(vec![ex("region", "eu"), ex("tag", "beta")]),
+                    ex("status", "absent_val"),
+                ]))),
+            ]),
+            Box::new(|i| {
+                i % 1_297 == 17
+                    && i % 13 != 0
+                    && (i.wrapping_mul(2_654_435_761) >> 24) % 3 != 1
+                    && i % 20 != 7
+            }),
+        ),
+        (
+            "dense acc (50%) AND NOT Complement + ChunkedBitset + BitPack + Inline",
+            VixQuery::And(vec![
+                ex("group", "even"),
+                not_ex("status", "ok"),
+                not_ex("region", "us"),
+                not_ex("tag", "beta"),
+                not_ex("inline_tag", "one"),
+            ]),
+            Box::new(|i| {
+                i % 2 == 0
+                    && i % 13 == 0
+                    && (i.wrapping_mul(2_654_435_761) >> 24) % 3 != 0
+                    && i % 20 != 7
+                    && i != 17
+            }),
+        ),
+        (
+            "dense acc AND NOT DenseAll",
+            VixQuery::And(vec![ex("group", "even"), not_ex("always", "yes")]),
+            Box::new(|_| false),
+        ),
+        (
+            "other_composites Or narrows acc first, then point_nots runs",
+            VixQuery::And(vec![
+                VixQuery::Or(vec![
+                    VixQuery::Prefix {
+                        field: Some("sparse".into()),
+                        prefix: b"hi".to_vec(),
+                    },
+                    ex("inline_tag", "one"),
+                ]),
+                not_ex("region", "us"),
+            ]),
+            Box::new(|i| {
+                (i % 1_297 == 17 || i == 17)
+                    && (i.wrapping_mul(2_654_435_761) >> 24) % 3 != 0
+            }),
+        ),
+        (
+            "dense Wave-1 acc deferred behind selective other_composites Or before point_nots",
+            VixQuery::And(vec![
+                ex("group", "even"),
+                VixQuery::Or(vec![
+                    VixQuery::Prefix {
+                        field: Some("sparse".into()),
+                        prefix: b"hi".to_vec(),
+                    },
+                    ex("inline_tag", "one"),
+                ]),
+                not_ex("region", "us"),
+            ]),
+            Box::new(|i| {
+                i % 2 == 0
+                    && (i % 1_297 == 17 || i == 17)
+                    && (i.wrapping_mul(2_654_435_761) >> 24) % 3 != 0
+            }),
+        ),
+        (
+            "pure Not conjunction (acc == None fallback)",
+            VixQuery::And(vec![not_ex("status", "ok"), not_ex("region", "us")]),
+            Box::new(|i| i % 13 == 0 && (i.wrapping_mul(2_654_435_761) >> 24) % 3 != 0),
+        ),
+    ];
+
+    for (label, query, pred) in &queries {
+        let expected: Vec<usize> = (0..n).filter(|&i| pred(i)).collect();
+        for (rname, rdr) in [
+            ("v1_mem", &r1_mem),
+            ("v1_ranged", &r1_ranged),
+            ("v2_mem", &r2_mem),
+            ("v2_ranged", &r2_ranged),
+        ] {
+            let bm = rdr.eval(query).unwrap();
+            let got: Vec<usize> = bm.set_indices().collect();
+            assert_eq!(got, expected, "mismatch on {rname} for {label}");
+        }
+    }
+
+    // Unknown field error parity: `Not(Exact(unknown))` must return Err on both v1 and v2.
+    let bad_q = VixQuery::And(vec![ex("sparse", "hit"), not_ex("no_such_field", "x")]);
+    assert!(r1_mem.eval(&bad_q).is_err());
+    assert!(r2_mem.eval(&bad_q).is_err());
+}
+
+#[test]
+fn vxi_v2_and_v1_eval_and_point_not_ranged_io_reduction() {
+    use arrow::array::{ArrayRef, Int64Array, StringArray, StringBuilder};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use crate::{VixQuery, VixReader, VixWriter, VixWriterOptions};
+
+    // 200,000 rows so external postings are large enough to trigger v1 skip-group reads
+    // and show clear I/O separation between standalone NOT, absent NOT, DenseAll NOT, and zero-hit.
+    let n: usize = 200_000;
+    let schema = Schema::new(vec![
+        Field::new("_timestamp", DataType::Int64, false),
+        Field::new("needle", DataType::Utf8, true),
+        Field::new("dense_pat", DataType::Utf8, true),
+        Field::new("big_bp", DataType::Utf8, true),
+        Field::new("always", DataType::Utf8, true),
+    ]);
+    let ts = Int64Array::from_iter_values((0..n).map(|i| 1_700_000_000_000i64 + i as i64));
+    let mut needle_b = StringBuilder::new();
+    let mut dense_b = StringBuilder::new();
+    let mut bp_b = StringBuilder::new();
+    let mut always_b = StringBuilder::new();
+    let mut sources = Vec::with_capacity(n);
+    for i in 0..n {
+        let nd = if i == 50 || i == 150 {
+            "two_rows"
+        } else {
+            "other"
+        };
+        // ~80% dense posting (`common`) and ~9% sparse posting (`bp_hit`) with irregular gaps.
+        let dp = if (i.wrapping_mul(2_654_435_761) >> 24) % 5 != 0 {
+            "common"
+        } else {
+            "rare"
+        };
+        let bp = if (i.wrapping_mul(1_103_515_245).wrapping_add(12345) >> 16) % 11 == 0 {
+            "bp_hit"
+        } else {
+            "bp_miss"
+        };
+        needle_b.append_value(nd);
+        dense_b.append_value(dp);
+        bp_b.append_value(bp);
+        always_b.append_value("yes");
+        sources.push(format!(
+            r#"{{"needle":"{nd}","dense_pat":"{dp}","big_bp":"{bp}","always":"yes"}}"#
+        ));
+    }
+    let cols: Vec<(String, ArrayRef)> = vec![
+        ("needle".into(), Arc::new(needle_b.finish())),
+        ("dense_pat".into(), Arc::new(dense_b.finish())),
+        ("big_bp".into(), Arc::new(bp_b.finish())),
+        ("always".into(), Arc::new(always_b.finish())),
+    ];
+    let src = StringArray::from(sources);
+
+    let build = |vxi_v2: bool| -> (Bytes, Bytes) {
+        let opts = VixWriterOptions {
+            postings_plist_min_docs: 32,
+            sidecar_tail_zstd: true,
+            sidecar_meta_fb: true,
+            sidecar_meta_only: true,
+            columns_complete: true,
+            vxi_v2,
+            ..Default::default()
+        };
+        let mut w = VixWriter::new(&schema, opts, false);
+        w.push_docs_rows(&ts, &cols, &src, None).unwrap();
+        let (data, index) = w.finish().unwrap();
+        (Bytes::from(data), Bytes::from(index.unwrap()))
+    };
+
+    let ex = |f: &str, v: &str| VixQuery::Exact {
+        field: f.to_string(),
+        token: v.as_bytes().to_vec(),
+    };
+    let not_ex = |f: &str, v: &str| VixQuery::Not(Box::new(ex(f, v)));
+
+    for (label, vxi_v2) in [("v1", false), ("v2", true)] {
+        let (data_b, idx_b) = build(vxi_v2);
+
+        // 1. Zero-hit Wave 1 must NOT read any dict/plist bytes for `Not(Exact)`.
+        let open_fresh = || {
+            let ds = CountingSource::new(data_b.clone());
+            let is = CountingSource::new(idx_b.clone());
+            let rdr = VixReader::open_ranged_with_index_mode(
+                Arc::clone(&ds) as Arc<dyn VixRangeSource>,
+                Some(Arc::clone(&is) as Arc<dyn VixRangeSource>),
+                4_096,
+                true,
+            )
+            .unwrap();
+            is.reset();
+            (rdr, is)
+        };
+
+        let (r_a, is_a) = open_fresh();
+        let bm_miss_only = r_a.eval(&ex("needle", "no_such_needle")).unwrap();
+        assert_eq!(bm_miss_only.count_set_bits(), 0);
+        let bytes_miss_only = is_a.bytes();
+
+        let (r_b, is_b) = open_fresh();
+        let bm_miss_and_not = r_b
+            .eval(&VixQuery::And(vec![
+                ex("needle", "no_such_needle"),
+                not_ex("dense_pat", "common"),
+                not_ex("big_bp", "bp_hit"),
+            ]))
+            .unwrap();
+        assert_eq!(bm_miss_and_not.count_set_bits(), 0);
+        assert_eq!(
+            is_b.bytes(),
+            bytes_miss_only,
+            "{label}: zero-hit Wave 1 must incur 0 extra I/O for Not conjuncts"
+        );
+
+        // 2. Absent negated term must pay 0 postings bytes (and keep both rows).
+        let (r_c, is_c) = open_fresh();
+        let bm_absent_not = r_c
+            .eval(&VixQuery::And(vec![
+                ex("needle", "two_rows"),
+                not_ex("dense_pat", "absent_val"),
+            ]))
+            .unwrap();
+        assert_eq!(bm_absent_not.set_indices().collect::<Vec<_>>(), vec![50, 150]);
+        let bytes_absent_not = is_c.bytes();
+
+        // 3. DenseAll negated term must short-circuit to empty with 0 plist reads.
+        let (r_d, is_d) = open_fresh();
+        let bm_dense_not = r_d
+            .eval(&VixQuery::And(vec![
+                ex("needle", "two_rows"),
+                not_ex("always", "yes"),
+            ]))
+            .unwrap();
+        assert_eq!(bm_dense_not.count_set_bits(), 0);
+
+        // 4. Compare standalone full `Not(dense_pat = common)` vs narrowed `needle AND NOT dense_pat`.
+        let (r_full, is_full) = open_fresh();
+        let _ = r_full.eval(&not_ex("dense_pat", "common")).unwrap();
+        let bytes_standalone_not = is_full.bytes();
+
+        let (mut r_narrow, is_narrow) = open_fresh();
+        if label == "v1" {
+            // Lower partial_record_min_bytes so the 150k-row v1 posting exercises Wave A/B
+            // skip-group ranged subtraction rather than whole-record fallback.
+            r_narrow.set_partial_record_min_bytes(4_096);
+        }
+        let bm_narrow = r_narrow
+            .eval(&VixQuery::And(vec![
+                ex("needle", "two_rows"),
+                not_ex("dense_pat", "common"),
+            ]))
+            .unwrap();
+        let expected_narrow: Vec<usize> = [50usize, 150]
+            .into_iter()
+            .filter(|&i| (i.wrapping_mul(2_654_435_761) >> 24) % 5 == 0)
+            .collect();
+        assert_eq!(
+            bm_narrow.set_indices().collect::<Vec<_>>(),
+            expected_narrow,
+            "{label}: narrowed NOT result mismatch"
+        );
+        // Absent negated term reads strictly less than standalone full-posting evaluation.
+        assert!(
+            bytes_absent_not < bytes_standalone_not,
+            "{label}: absent negated term ({bytes_absent_not}) should read less than full posting ({bytes_standalone_not})"
+        );
+        assert!(
+            is_d.bytes() <= bytes_absent_not + 16_384,
+            "{label}: DenseAll short-circuit ({}) should avoid large plist reads",
+            is_d.bytes()
+        );
+        if label == "v1" {
+            assert!(
+                is_narrow.bytes() < bytes_standalone_not,
+                "v1 narrowed NOT ({}) should read fewer bytes than standalone full NOT ({bytes_standalone_not})",
+                is_narrow.bytes()
+            );
+        }
+    }
+
+    // 5. Direct ranged probe I/O proof on > 64 KiB vxi_v2 BitPack4xSkip,
+    //    ComplementBitPack4xSkip, AND ChunkedBitset postings (total > 400 KiB so plist_v2
+    //    sits outside the 128 KiB eager tail): probing 2 candidates in chunk 0 / span 0 must
+    //    read strictly < 50% of each posting's encoded bytes!
+    let big_rows = 1_600_000u32;
+    let bp_docs: Vec<u32> = (0..big_rows)
+        .filter(|x| (x.wrapping_mul(1_103_515_245).wrapping_add(12345) >> 16) % 13 == 0)
+        .collect();
+    let comp_docs: Vec<u32> = (0..big_rows)
+        .filter(|x| (x.wrapping_mul(1_103_515_245).wrapping_add(54321) >> 16) % 13 != 0)
+        .collect();
+    let cb_docs: Vec<u32> = (0..big_rows)
+        .filter(|x| (x.wrapping_mul(2_654_435_761) >> 24) % 3 == 0)
+        .collect();
+    let enc_bp = encode_posting_v2(&bp_docs, big_rows).unwrap();
+    let enc_comp = encode_posting_v2(&comp_docs, big_rows).unwrap();
+    let enc_cb = encode_posting_v2(&cb_docs, big_rows).unwrap();
+    assert_eq!(enc_bp[0], POSTING_CODEC_BITPACK_SKIP);
+    assert_eq!(enc_comp[0], POSTING_CODEC_COMPLEMENT_BITPACK_SKIP);
+    assert_eq!(enc_cb[0], POSTING_CODEC_CHUNKED_BITSET);
+    assert!(enc_bp.len() > 64 * 1024, "bp_len={}", enc_bp.len());
+    assert!(enc_comp.len() > 64 * 1024, "comp_len={}", enc_comp.len());
+    assert!(enc_cb.len() > 64 * 1024, "cb_len={}", enc_cb.len());
+
+    let mut v2_writer = VxiV2Writer::new(big_rows, VxiV2WriteOptions::default()).unwrap();
+    v2_writer
+        .set_fields(&[FieldEntry {
+            name: "f".to_string(),
+            types: FieldTypeFlags::TERM,
+        }])
+        .unwrap();
+    v2_writer.push_term(&ckey(0, b"bp"), &bp_docs).unwrap();
+    v2_writer.push_term(&ckey(0, b"cb"), &cb_docs).unwrap();
+    v2_writer.push_term(&ckey(0, b"comp"), &comp_docs).unwrap();
+    let finished = v2_writer.finish().unwrap();
+    let sidecar_bytes = Bytes::from(finished.sidecar_bytes);
+
+    // Build a 2-row sparse acc at rows [10, 200] (both in chunk 0 / span 0).
+    let mut acc_builder = arrow::array::BooleanBufferBuilder::new(big_rows as usize);
+    acc_builder.append_n(big_rows as usize, false);
+    acc_builder.set_bit(10, true);
+    acc_builder.set_bit(200, true);
+    let acc_bm = acc_builder.finish();
+
+    let check_ranged_codec =
+        |term: &[u8], raw_len: usize, pred_present: &dyn Fn(u32) -> bool, cname: &str| {
+            let src = CountingSource::new(sidecar_bytes.clone());
+            let rdr = VxiV2Reader::open_ranged(Arc::clone(&src) as Arc<dyn VixRangeSource>)
+                .unwrap();
+            let ord = rdr.lookup_exact("f", term).unwrap().unwrap();
+            src.reset();
+            let got = rdr.subtract_ordinals_from_bitmap(&acc_bm, &[ord]).unwrap();
+            let expected: Vec<usize> = [10u32, 200]
+                .into_iter()
+                .filter(|&i| !pred_present(i))
+                .map(|i| i as usize)
+                .collect();
+            assert_eq!(
+                got.set_indices().collect::<Vec<_>>(),
+                expected,
+                "{cname} result mismatch"
+            );
+            assert!(
+                src.bytes() < raw_len / 2,
+                "ranged {cname} subtract read {} bytes, expected < {} (half of {raw_len})",
+                src.bytes(),
+                raw_len / 2
+            );
+        };
+
+    check_ranged_codec(
+        b"bp",
+        enc_bp.len(),
+        &|x| (x.wrapping_mul(1_103_515_245).wrapping_add(12345) >> 16) % 13 == 0,
+        "BitPack4xSkip",
+    );
+    check_ranged_codec(
+        b"comp",
+        enc_comp.len(),
+        &|x| (x.wrapping_mul(1_103_515_245).wrapping_add(54321) >> 16) % 13 != 0,
+        "ComplementBitPack4xSkip",
+    );
+    check_ranged_codec(
+        b"cb",
+        enc_cb.len(),
+        &|x| (x.wrapping_mul(2_654_435_761) >> 24) % 3 == 0,
+        "ChunkedBitset",
+    );
+
+    // 6. Dense-to-sparse transition inside `subtract_ordinals_from_bitmap`:
+    //    Start from a 100%-dense `acc`, subtract a tiny compact `ComplementBitPack4xSkip` term
+    //    (`nearly_all`, absent only at rows [10, 200]) plus the > 190 KiB `ChunkedBitset` (`cb`).
+    //    The compact complement runs first, shrinks `remaining` to 2 (<= sparse_cap), and hands
+    //    `cb` off to ranged chunk probing (< 50% of `enc_cb.len()` bytes read)!
+    let nearly_all_docs: Vec<u32> = (0..big_rows).filter(|&x| x != 10 && x != 200).collect();
+    let enc_nearly_all = encode_posting_v2(&nearly_all_docs, big_rows).unwrap();
+    assert_eq!(enc_nearly_all[0], POSTING_CODEC_COMPLEMENT_BITPACK_SKIP);
+    assert!(enc_nearly_all.len() < 4 * 1024, "tiny complement={}", enc_nearly_all.len());
+
+    let mut v2_trans_writer = VxiV2Writer::new(big_rows, VxiV2WriteOptions::default()).unwrap();
+    v2_trans_writer
+        .set_fields(&[FieldEntry {
+            name: "f".to_string(),
+            types: FieldTypeFlags::TERM,
+        }])
+        .unwrap();
+    v2_trans_writer.push_term(&ckey(0, b"cb"), &cb_docs).unwrap();
+    v2_trans_writer
+        .push_term(&ckey(0, b"nearly_all"), &nearly_all_docs)
+        .unwrap();
+    let trans_bytes = Bytes::from(v2_trans_writer.finish().unwrap().sidecar_bytes);
+
+    let src_trans = CountingSource::new(trans_bytes);
+    let rdr_trans =
+        VxiV2Reader::open_ranged(Arc::clone(&src_trans) as Arc<dyn VixRangeSource>).unwrap();
+    let ord_cb_t = rdr_trans.lookup_exact("f", b"cb").unwrap().unwrap();
+    let ord_na_t = rdr_trans.lookup_exact("f", b"nearly_all").unwrap().unwrap();
+    let dense_acc = arrow::buffer::BooleanBuffer::new_set(big_rows as usize);
+    src_trans.reset();
+    let got_trans = rdr_trans
+        .subtract_ordinals_from_bitmap(&dense_acc, &[ord_cb_t, ord_na_t])
+        .unwrap();
+    let expected_trans: Vec<usize> = [10u32, 200]
+        .into_iter()
+        .filter(|&x| (x.wrapping_mul(2_654_435_761) >> 24) % 3 != 0)
+        .map(|x| x as usize)
+        .collect();
+    assert_eq!(got_trans.set_indices().collect::<Vec<_>>(), expected_trans);
+    assert!(
+        src_trans.bytes() < enc_cb.len() / 2,
+        "dense->sparse transition read {} bytes, expected < {} (half of {})",
+        src_trans.bytes(),
+        enc_cb.len() / 2,
+        enc_cb.len()
+    );
+}

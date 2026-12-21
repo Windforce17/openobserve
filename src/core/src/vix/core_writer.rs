@@ -17793,6 +17793,20 @@ mod tests {
             )),
             truth
         );
+        let truth_false: Vec<u32> = (0..derived.len())
+            .filter(|&row| derived.is_valid(row) && !derived.value(row))
+            .map(|row| row as u32)
+            .collect();
+        assert_eq!(truth_false, vec![3], "ground-truth sanity for false");
+        assert_eq!(
+            index_rows(&Condition::NumericCmp(
+                "ok".into(),
+                vec!["false".into()],
+                false,
+                NumericKind::Bool,
+            )),
+            truth_false
+        );
     }
 
     // ---------- #40: index-off (column-store-only) merges + classify ----------
