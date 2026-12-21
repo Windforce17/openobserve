@@ -210,6 +210,24 @@ impl FdPool {
 
 static FD_POOL: LazyLock<FdPool> = LazyLock::new(FdPool::new);
 
+/// Returns `true` when `file` lives on an in-memory Linux filesystem (`tmpfs`/`ramfs`) where
+/// Linux 6.12+ accepts `open(..., O_DIRECT)` without `EINVAL` even though pages always remain
+/// resident in the OS page cache.
+#[cfg(target_os = "linux")]
+#[allow(clippy::unnecessary_cast)]
+pub(super) fn is_memory_backed_fs(file: &File) -> bool {
+    use std::os::fd::AsRawFd;
+    const RAMFS_MAGIC: i64 = 0x8584_58f6;
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `stat` is valid writable storage for `fstatfs` on an open descriptor.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), &mut stat) } != 0 {
+        return false;
+    }
+    // `statfs.f_type` and `libc::TMPFS_MAGIC` vary in signedness/width across glibc/musl/arches.
+    let f_type = stat.f_type as i64;
+    f_type == libc::TMPFS_MAGIC as i64 || f_type == RAMFS_MAGIC
+}
+
 fn open_file_with_mode(path: &Path, direct_io: bool) -> io::Result<CachedFile> {
     #[cfg(target_os = "linux")]
     if direct_io {
@@ -219,10 +237,19 @@ fn open_file_with_mode(path: &Path, direct_io: bool) -> io::Result<CachedFile> {
             .custom_flags(libc::O_DIRECT)
             .open(path)
         {
-            Ok(file) => {
+            Ok(file) if !is_memory_backed_fs(&file) => {
                 return Ok(CachedFile {
                     file,
                     mode: PageCacheMode::DirectIo,
+                    requested_direct: true,
+                });
+            }
+            Ok(_) => {
+                let file = File::open(path)?;
+                advise_random(&file);
+                return Ok(CachedFile {
+                    file,
+                    mode: PageCacheMode::DontNeed,
                     requested_direct: true,
                 });
             }
@@ -282,6 +309,7 @@ pub(crate) fn flush_and_drop_page_cache(file: &File, spans: &[(u64, usize)]) {
         }
     }
     // Pass 2: wait for each span to become clean, then evict its pages from the page cache.
+    let align = DIRECT_IO_ALIGN as u64;
     for &(offset, len) in spans {
         if len == 0 {
             continue;
@@ -293,11 +321,19 @@ pub(crate) fn flush_and_drop_page_cache(file: &File, spans: &[(u64, usize)]) {
         let flags = libc::SYNC_FILE_RANGE_WAIT_BEFORE
             | libc::SYNC_FILE_RANGE_WRITE
             | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+        // Align the `POSIX_FADV_DONTNEED` range outward to 4 KiB page boundaries so an
+        // unaligned EOF tail (e.g. from `block.rs` buffered remainder) does not get rounded down
+        // past its partial page by `mm/fadvise.c`.
+        let adv_start = offset & !(align - 1);
+        let adv_end = offset
+            .saturating_add(len as u64)
+            .saturating_add(align - 1)
+            & !(align - 1);
         // SAFETY: valid open fd; failures are non-fatal hints.
         unsafe {
             libc::sync_file_range(fd, off, n, flags);
-            libc::posix_fadvise(fd, off as libc::off_t, n as libc::off_t, libc::POSIX_FADV_DONTNEED);
         }
+        advise_dontneed_span(fd, adv_start, adv_end.saturating_sub(adv_start));
     }
 }
 
@@ -969,14 +1005,18 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn direct_io_bypasses_os_page_cache_verified_with_mincore() {
-        // Create the temp directory under `CARGO_MANIFEST_DIR/../../target` so it sits on the
-        // real local filesystem (ext4/xfs/NVMe) instead of `/tmp` (`tmpfs`, which lacks O_DIRECT).
-        let target_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
-        let dir = if target_dir.is_dir() {
-            tempfile::tempdir_in(&target_dir).unwrap()
-        } else {
-            tempfile::tempdir().unwrap()
-        };
+        // Prefer `CARGO_TARGET_DIR` (when set externally) or `CARGO_MANIFEST_DIR/../../target`
+        // so the temp file sits on the real local filesystem (ext4/xfs/NVMe) instead of `/tmp`
+        // (`tmpfs`).
+        let dir = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
+                p.is_dir().then_some(p)
+            })
+            .map(|p| tempfile::tempdir_in(p).unwrap())
+            .unwrap_or_else(|| tempfile::tempdir().unwrap());
         let path = dir.path().join("direct_mincore_test.bin");
         // 256 KiB + 333-byte unaligned EOF tail
         let total_len = 256 * 1024 + 333;
@@ -987,10 +1027,21 @@ mod tests {
             let mut f = File::create(&path).unwrap();
             f.write_all(&data).unwrap();
             f.flush().unwrap();
+            // `sync_file_range` uses `WB_SYNC_NONE` and on ext4 `delalloc` may leave dirty folios
+            // under concurrent writeback; `sync_data` (`WB_SYNC_ALL`) guarantees the buffered
+            // fixture file is completely clean before `POSIX_FADV_DONTNEED` evicts it.
+            f.sync_data().unwrap();
             flush_and_drop_page_cache(&f, &[(0, total_len)]);
         }
 
         let cached = open_cached(&path, true).unwrap();
+        if cached.mode() == PageCacheMode::DirectIo {
+            assert_eq!(
+                resident_page_count(&path, total_len),
+                0,
+                "fixture file must start with 0 resident pages before O_DIRECT reads"
+            );
+        }
         // Exercise both single-range (`pread`) and multi-range (`io_uring`) paths across
         // 64 KiB aligned blocks, sub-page unaligned windows, and the unaligned EOF tail.
         let single = read_ranges_batched(&cached, &[65_536..131_072]).unwrap();
@@ -1013,6 +1064,38 @@ mod tests {
                 "O_DIRECT reads must leave 0 resident OS page-cache pages (got {resident})"
             );
         }
+        invalidate_fd(&path);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn direct_io_falls_back_cleanly_on_tmpfs() {
+        let tmp = PathBuf::from("/tmp");
+        if !tmp.is_dir() {
+            return;
+        }
+        let dir = tempfile::tempdir_in(&tmp).unwrap();
+        let path = dir.path().join("tmpfs_direct_fallback.bin");
+        let data: Vec<u8> = (0..(16 * 1024 + 77) as u32)
+            .map(|i| (i.wrapping_mul(17) ^ (i >> 5)) as u8)
+            .collect();
+        {
+            let mut f = File::create(&path).unwrap();
+            f.write_all(&data).unwrap();
+            f.flush().unwrap();
+            if !is_memory_backed_fs(&f) {
+                return;
+            }
+        }
+        let cached = open_cached(&path, true).unwrap();
+        assert_eq!(
+            cached.mode(),
+            PageCacheMode::DontNeed,
+            "tmpfs must fall back to PageCacheMode::DontNeed even when kernel accepts open(O_DIRECT)"
+        );
+        let bufs = read_ranges_batched(&cached, &[0..4096, 8192..data.len() as u64]).unwrap();
+        assert_eq!(bufs[0].as_ref(), &data[0..4096]);
+        assert_eq!(bufs[1].as_ref(), &data[8192..]);
         invalidate_fd(&path);
     }
 

@@ -5002,7 +5002,7 @@ impl VixDocsV4 {
             None,
             &[],
             &[],
-            &VixV4ScanOptions::default(),
+            &VixV4ScanOptions::configured(),
             &mut |b| {
                 arrays.push(Arc::clone(b.column(0)));
                 Ok(())
@@ -5036,7 +5036,7 @@ impl VixDocsV4 {
             return Ok(new_empty_array(&dt));
         }
         if column == SOURCE_COL_NAME {
-            let strs = self.read_source_rows(row_ids, &VixV4ScanOptions::default())?;
+            let strs = self.read_source_rows(row_ids, &VixV4ScanOptions::configured())?;
             return Ok(Arc::new(StringViewArray::from_iter_values(
                 strs.iter().map(String::as_str),
             )) as ArrayRef);
@@ -5049,7 +5049,7 @@ impl VixDocsV4 {
             None,
             &[],
             &[],
-            &VixV4ScanOptions::default(),
+            &VixV4ScanOptions::configured(),
             &mut |b| {
                 arrays.push(Arc::clone(b.column(0)));
                 Ok(())
@@ -5149,7 +5149,7 @@ impl VixDocsV4 {
             return self.scan_row_range(
                 &proj,
                 range.start..end,
-                &VixV4ScanOptions::default(),
+                &VixV4ScanOptions::configured(),
                 &mut |batch| {
                     check_read_cancelled()?;
                     let n = batch.num_rows();

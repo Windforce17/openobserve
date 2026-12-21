@@ -90,6 +90,7 @@ const MIN_BYTES_PER_V4_SLICE: u64 = 2 * 1024 * 1024;
 enum CoalescedOpen {
     V4(Arc<vortex_index::VixDocsV4Shared>),
     NonV4,
+    NotFound,
 }
 
 type SharedOpenMap = Arc<
@@ -1731,6 +1732,9 @@ impl ExecutionPlan for V4PartialAggExec {
                                             )
                                         };
                                         let mut slot = file_lock.lock();
+                                        if tx.is_closed() {
+                                            break;
+                                        }
                                         match slot.as_ref() {
                                             Some(CoalescedOpen::V4(shared)) => Some(Ok(
                                                 VixDocs::from_v4(Arc::new(
@@ -1749,6 +1753,11 @@ impl ExecutionPlan for V4PartialAggExec {
                                                     continue;
                                                 }
                                             }
+                                            Some(CoalescedOpen::NotFound) => {
+                                                // Already logged and scheduled for stale-row cleanup
+                                                // by the sibling slice that observed NotFound.
+                                                continue;
+                                            }
                                             None => {
                                                 if let Some(shared) =
                                                     get_cached_v4_docs(&cache_key, size)
@@ -1761,33 +1770,67 @@ impl ExecutionPlan for V4PartialAggExec {
                                                     ))))
                                                 } else {
                                                     let o = VixDocs::open_ranged(source);
-                                                    if let Ok(ref d) = o {
-                                                        if let Some(v4) = d.as_v4() {
-                                                            // Warm page tables while `v4` still holds
-                                                            // `tail_bytes` (0-RTT v2 tail hit or 1
-                                                            // coalesced fetch; 1 v1 zstd decode).
-                                                            let preload_cols =
-                                                                collect_preload_col_names(
-                                                                    &lowered_clone,
-                                                                    timestamp_filter,
-                                                                    &column_bounds,
-                                                                    &source_str_predicates,
+                                                    match o {
+                                                        Ok(d) => {
+                                                            if let Some(v4) = d.as_v4() {
+                                                                let skippable =
+                                                                    file_provably_skippable(
+                                                                        &d,
+                                                                        timestamp_filter,
+                                                                        &column_bounds,
+                                                                        &null_rejected_columns,
+                                                                    )
+                                                                    .is_some();
+                                                                if !skippable {
+                                                                    // Warm page tables while `v4` still holds
+                                                                    // `tail_bytes` (0-RTT v2 tail hit or 1
+                                                                    // coalesced fetch; 1 v1 zstd decode).
+                                                                    let preload_cols =
+                                                                        collect_preload_col_names(
+                                                                            &lowered_clone,
+                                                                            timestamp_filter,
+                                                                            &column_bounds,
+                                                                            &source_str_predicates,
+                                                                        );
+                                                                    let _ = v4
+                                                                        .preload_columns_by_name(
+                                                                            &preload_cols,
+                                                                        );
+                                                                }
+                                                                let sh = v4.shared();
+                                                                put_cached_v4_docs(
+                                                                    cache_key,
+                                                                    size,
+                                                                    Arc::clone(&sh),
                                                                 );
-                                                            let _ = v4.preload_columns_by_name(
-                                                                &preload_cols,
-                                                            );
-                                                            let sh = v4.shared();
-                                                            put_cached_v4_docs(
-                                                                cache_key,
-                                                                size,
-                                                                Arc::clone(&sh),
-                                                            );
-                                                            *slot = Some(CoalescedOpen::V4(sh));
-                                                        } else {
-                                                            *slot = Some(CoalescedOpen::NonV4);
+                                                                *slot =
+                                                                    Some(CoalescedOpen::V4(sh));
+                                                            } else {
+                                                                *slot = Some(CoalescedOpen::NonV4);
+                                                            }
+                                                            Some(Ok(d))
                                                         }
+                                                        Err(e)
+                                                            if cleanup_key.is_some()
+                                                                && error_text_is_not_found(
+                                                                    &format!("{e:#}"),
+                                                                ) =>
+                                                        {
+                                                            log::warn!(
+                                                                "v4 partial agg: object {} is gone (deleted externally): degrading to empty ({e:#})",
+                                                                file.object_meta.location
+                                                            );
+                                                            if let Some(key) = cleanup_key {
+                                                                spawn_stale_row_cleanup(
+                                                                    handle_clone.as_ref(),
+                                                                    key,
+                                                                );
+                                                            }
+                                                            *slot = Some(CoalescedOpen::NotFound);
+                                                            continue;
+                                                        }
+                                                        Err(e) => Some(Err(e)),
                                                     }
-                                                    Some(o)
                                                 }
                                             }
                                         }
@@ -3443,6 +3486,160 @@ mod tests {
                 .unwrap()
                 .to_string(),
             "VixScanSelection sliced parity mismatch across MetaV4 v1 + v2"
+        );
+    }
+
+    #[tokio::test]
+    async fn v4_partial_agg_sliced_cold_not_found_coalesces_to_single_get() {
+        let v4_bytes = build_padded_v4_file_ver(32 * 1024, 5_000_000, 512, 2);
+        assert!(v4_bytes.len() as u64 >= MIN_BYTES_PER_V4_SLICE * 4);
+
+        let logical_schema = Arc::new(Schema::new(vec![
+            Field::new("_timestamp", DataType::Int64, false),
+            Field::new("service_name", DataType::Utf8View, true),
+            Field::new("duration", DataType::Int64, true),
+            Field::new("_source", DataType::Utf8View, false),
+        ]));
+
+        // Canonical 9-segment `files/.../*.vix` path so `stale_row_cleanup_key` recognizes it as
+        // a tracked data file whose external 404 degrades to empty.
+        let obj_path =
+            ObjPath::from("files/org1/logs/s1/2026/12/21/00/deleted_sliced_v4_test.vix");
+        let raw = Arc::new(InMemory::new());
+        raw.put(&obj_path, v4_bytes.into()).await.unwrap();
+        let store = CountingMemStore::new(Arc::clone(&raw));
+
+        let ctx = SessionContext::new_with_config(
+            datafusion::prelude::SessionConfig::new().with_target_partitions(4),
+        );
+        let url = ObjectStoreUrl::parse("mem://v4notfound/").unwrap();
+        ctx.runtime_env()
+            .register_object_store(url.as_ref(), Arc::clone(&store) as Arc<dyn ObjectStore>);
+        let cfg = datafusion::datasource::listing::ListingTableConfig::new(
+            ListingTableUrl::parse("mem://v4notfound/files/org1/logs/s1/2026/12/21/00/").unwrap(),
+        )
+        .with_listing_options(
+            datafusion::datasource::listing::ListingOptions::new(Arc::new(VixCoreFormat::new(None)))
+                .with_file_extension(".vix"),
+        )
+        .with_schema(logical_schema);
+        ctx.register_table(
+            "t",
+            Arc::new(datafusion::datasource::listing::ListingTable::try_new(cfg).unwrap()),
+        )
+        .unwrap();
+
+        let base_plan = ctx
+            .sql("SELECT service_name, COUNT(*) AS c, SUM(duration) AS sd FROM t GROUP BY service_name")
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let sliced = push_v4_partial_agg_with_options(base_plan, Some(4), true).unwrap();
+        let plan_str = displayable(sliced.as_ref()).indent(true).to_string();
+        assert!(
+            plan_str.contains("V4PartialAggExec") && plan_str.contains("partitions=4"),
+            "expected 4-partition sliced V4PartialAggExec:\n{plan_str}"
+        );
+
+        // Simulate external deletion (e.g. lifecycle expiry / compaction GC) before execution.
+        raw.delete(&obj_path).await.unwrap();
+        store.reset();
+
+        let out = collect(sliced, ctx.task_ctx()).await.unwrap();
+        let total_rows: usize = out.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, 0, "externally deleted file must degrade to 0 groups");
+        let (gets, _) = store.stats();
+        assert_eq!(
+            gets, 1,
+            "4 sibling slices must coalesce a cold NotFound into exactly 1 GET (got {gets})"
+        );
+    }
+
+    #[tokio::test]
+    async fn v4_partial_agg_sliced_cold_pruned_file_skips_page_table_preload() {
+        // MetaV4 v1 stores page tables compressed in `V1Zstd`; preloading decodes them into
+        // `VixDocsV4Shared.page_tables_cache`, measurably increasing `retained_bytes()`.
+        let v4_m1 = build_padded_v4_file_ver(32 * 1024, 1_000, 512, 1);
+        assert!(v4_m1.len() as u64 >= MIN_BYTES_PER_V4_SLICE * 4);
+        let fresh_unloaded_bytes = VixDocs::open(v4_m1.clone())
+            .unwrap()
+            .as_v4()
+            .unwrap()
+            .shared()
+            .retained_bytes();
+
+        let logical_schema = Arc::new(Schema::new(vec![
+            Field::new("_timestamp", DataType::Int64, false),
+            Field::new("service_name", DataType::Utf8View, true),
+            Field::new("duration", DataType::Int64, true),
+            Field::new("_source", DataType::Utf8View, false),
+        ]));
+
+        let obj_path = ObjPath::from("cold_pruned_m1_skip_preload.vix");
+        let raw = Arc::new(InMemory::new());
+        let file_size = v4_m1.len() as u64;
+        raw.put(&obj_path, v4_m1.into()).await.unwrap();
+        let store = CountingMemStore::new(raw);
+
+        let ctx = SessionContext::new_with_config(
+            datafusion::prelude::SessionConfig::new().with_target_partitions(4),
+        );
+        let url = ObjectStoreUrl::parse("mem://v4pruned/").unwrap();
+        ctx.runtime_env()
+            .register_object_store(url.as_ref(), Arc::clone(&store) as Arc<dyn ObjectStore>);
+        let cfg = datafusion::datasource::listing::ListingTableConfig::new(
+            ListingTableUrl::parse("mem://v4pruned/").unwrap(),
+        )
+        .with_listing_options(
+            // File timestamps are ~1_000..340_000; push a disjoint time window directly into
+            // `VixCoreFormat` (matching real OpenObserve scans) so the plan rewrites to
+            // 4-partition `V4PartialAggExec` and `file_provably_skippable` prunes the file from
+            // footer stats alone.
+            datafusion::datasource::listing::ListingOptions::new(Arc::new(VixCoreFormat::new(
+                Some((999_999_999, 2_000_000_000)),
+            )))
+            .with_file_extension(".vix"),
+        )
+        .with_schema(logical_schema);
+        ctx.register_table(
+            "t",
+            Arc::new(datafusion::datasource::listing::ListingTable::try_new(cfg).unwrap()),
+        )
+        .unwrap();
+
+        let sql = "SELECT service_name, COUNT(*) AS c, SUM(duration) AS sd \
+                   FROM t GROUP BY service_name";
+        let base_plan = ctx
+            .sql(sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        store.reset();
+        let sliced = push_v4_partial_agg_with_options(base_plan, Some(4), true).unwrap();
+        let plan_str = displayable(sliced.as_ref()).indent(true).to_string();
+        assert!(
+            plan_str.contains("V4PartialAggExec") && plan_str.contains("partitions=4"),
+            "expected 4-partition sliced V4PartialAggExec:\n{plan_str}"
+        );
+        let out = collect(sliced, ctx.task_ctx()).await.unwrap();
+        let rows: usize = out.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, 0, "pruned file must return 0 groups");
+
+        let (gets, _) = store.stats();
+        assert_eq!(
+            gets, 1,
+            "4 sibling slices on a provably skippable cold file must issue only 1 tail GET (got {gets})"
+        );
+        let cached = get_cached_v4_docs(obj_path.as_ref(), file_size)
+            .expect("footer handle should still be cached for future queries");
+        assert_eq!(
+            cached.retained_bytes(),
+            fresh_unloaded_bytes,
+            "provably skippable cold file must not preload/decode column page tables into cache"
         );
     }
 }

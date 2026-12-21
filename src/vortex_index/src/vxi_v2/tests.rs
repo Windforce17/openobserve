@@ -2450,3 +2450,72 @@ fn vxi_v2_and_v1_eval_and_point_not_ranged_io_reduction() {
         enc_cb.len()
     );
 }
+
+#[test]
+fn vxi_v2_lazy_bloom_memory_accounting_matches_demote() {
+    use crate::bloom::{FileBloom, serialize_file_blooms};
+    use crate::reader::ReaderMemory;
+    use crate::sbbf::Sbbf;
+
+    // Build a minimal vxi_v2 sidecar with a legacy whole-blob `bloom` (no `bloom_sections` prop)
+    // so `bloom_may_contain` takes the lazy whole-blob parse path into `self.blooms`.
+    let mut sbbf = Sbbf::new_with_num_blocks(64);
+    sbbf.insert(b"needle_present");
+    let bloom_blob = serialize_file_blooms(&[FileBloom {
+        field: "msg".to_string(),
+        num_blocks: 64,
+        n_items: 1,
+        bytes: sbbf.to_bytes(),
+    }])
+    .unwrap();
+
+    let mut w = VxiV2Writer::new(16, VxiV2WriteOptions::default()).unwrap();
+    w.set_fields(&[FieldEntry {
+        name: "msg".to_string(),
+        types: FieldTypeFlags::TERM,
+    }])
+    .unwrap();
+    let mut term_key = Vec::new();
+    term_key.extend_from_slice(&0u16.to_be_bytes());
+    term_key.extend_from_slice(b"needle_present");
+    w.push_term(&term_key, &[3]).unwrap();
+    w.set_bloom_blob(Bytes::from(bloom_blob), None);
+    let finished = w.finish().unwrap();
+
+    let src = CountingSource::new(finished.sidecar_bytes.into());
+    let mut rdr = VxiV2Reader::open_ranged(src).unwrap();
+    let baseline_retained = rdr.retained_bytes();
+    let mem = Arc::new(ReaderMemory::new());
+    let mem_base = mem.size();
+    mem.add(baseline_retained);
+    rdr.track_memory(Arc::clone(&mem));
+    assert_eq!(mem.size() - mem_base, baseline_retained);
+
+    // Trigger lazy bloom load: must report presence accurately AND charge `ReaderMemory`.
+    assert!(rdr.bloom_may_contain("msg", b"needle_present").unwrap());
+    let loaded_retained = rdr.retained_bytes();
+    assert!(
+        loaded_retained > baseline_retained,
+        "lazy bloom map must grow retained_bytes(): before={baseline_retained}, after={loaded_retained}"
+    );
+    assert_eq!(
+        mem.size() - mem_base,
+        loaded_retained,
+        "bloom_may_contain must charge lazy blooms map to ReaderMemory"
+    );
+
+    // Repeated lookup must not double-charge.
+    let _ = rdr.bloom_may_contain("msg", b"needle_absent").unwrap();
+    assert_eq!(mem.size() - mem_base, loaded_retained);
+
+    // Demote releases `blooms` + caches + retained tails; subtracting `released` from `mem`
+    // must land on the exact post-demote `retained_bytes()` without underflow/under-counting.
+    let released = rdr.demote();
+    mem.subtract(released);
+    assert_eq!(
+        mem.size() - mem_base,
+        rdr.retained_bytes(),
+        "ReaderMemory after demote must equal post-demote retained_bytes()"
+    );
+    assert!(rdr.retained_bytes() > 0);
+}

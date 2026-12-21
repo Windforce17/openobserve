@@ -2097,7 +2097,8 @@ fn write_runs(
                 .custom_flags(libc::O_DIRECT)
                 .open(&entry.path)
             {
-                Ok(f) => Some(f),
+                Ok(f) if !super::uring_io::is_memory_backed_fs(&f) => Some(f),
+                Ok(_) => None,
                 Err(e) if e.raw_os_error() == Some(libc::EINVAL) => None,
                 Err(e) => return Err(e),
             }
@@ -4472,12 +4473,15 @@ mod tests {
     async fn block_cache_direct_io_roundtrip_and_zero_page_cache_residency() {
         use std::os::fd::AsRawFd;
 
-        let target_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
-        let dir = if target_dir.is_dir() {
-            tempfile::tempdir_in(&target_dir).unwrap()
-        } else {
-            tempfile::tempdir().unwrap()
-        };
+        let dir = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
+                p.is_dir().then_some(p)
+            })
+            .map(|p| tempfile::tempdir_in(p).unwrap())
+            .unwrap_or_else(|| tempfile::tempdir().unwrap());
         // 64 KiB prod block size, non-4 KiB-aligned object size (4 blocks + 777-byte EOF tail)
         let bs: u64 = 64 * 1024;
         let object_size: u64 = 4 * bs + 777;

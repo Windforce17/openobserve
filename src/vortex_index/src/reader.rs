@@ -174,7 +174,7 @@ impl ReaderMemory {
             });
     }
 
-    fn size(&self) -> usize {
+    pub(crate) fn size(&self) -> usize {
         self.bytes.load(Ordering::Acquire)
     }
 

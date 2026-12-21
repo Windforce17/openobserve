@@ -234,12 +234,18 @@ async fn put_multipart(account: &str, file: &str, data: bytes::Bytes) -> Result<
 }
 
 fn compliance_attributes_for(provider: &str, server_url: &str) -> Attributes {
-    if config::is_cos_endpoint(provider, server_url) {
+    if provider
+        .split(',')
+        .any(|p| config::is_cos_endpoint(p, ""))
+        || server_url
+            .split(',')
+            .any(|u| config::is_cos_endpoint("", u))
+    {
         // Multi-AZ COS buckets reject single-AZ storage classes (e.g. STANDARD_IA)
         // with `400 SAZOperationNotSupportOnMAZBucket`.
         return Attributes::new();
     }
-    match provider {
+    match provider.trim().to_ascii_lowercase().as_str() {
         "aws" | "s3" => Attributes::from_iter([(
             Attribute::StorageClass,
             AttributeValue::from("STANDARD_IA".to_string()),
@@ -256,9 +262,33 @@ fn compliance_attributes_for(provider: &str, server_url: &str) -> Attributes {
     }
 }
 
-fn compliance_attributes() -> Attributes {
-    let s3 = &get_config().s3;
-    compliance_attributes_for(s3.provider.as_str(), s3.server_url.as_str())
+fn pick_account_field(raw: &str, idx: usize) -> &str {
+    let mut parts = raw.split(',').map(str::trim);
+    let first = parts.next().unwrap_or("");
+    if idx == 0 {
+        first
+    } else {
+        parts.nth(idx - 1).unwrap_or(first)
+    }
+}
+
+fn compliance_attributes_for_account(s3: &config::S3, account: &str) -> Attributes {
+    let idx = if account.is_empty() || account == "default" {
+        0
+    } else {
+        s3.accounts
+            .split(',')
+            .position(|a| a.trim() == account)
+            .unwrap_or(0)
+    };
+    compliance_attributes_for(
+        pick_account_field(s3.provider.as_str(), idx),
+        pick_account_field(s3.server_url.as_str(), idx),
+    )
+}
+
+fn compliance_attributes(account: &str) -> Attributes {
+    compliance_attributes_for_account(&get_config().s3, account)
 }
 
 /// Stream a LOCAL file to object storage without materializing it in
@@ -276,7 +306,7 @@ pub async fn put_file_with_compliance(
     local_path: &std::path::Path,
 ) -> Result<()> {
     let opts = PutMultipartOptions {
-        attributes: compliance_attributes(),
+        attributes: compliance_attributes(account),
         ..Default::default()
     };
     put_file_opts(account, file, local_path, opts).await
@@ -323,7 +353,7 @@ async fn put_file_opts(
 
 pub async fn put_with_compliance(account: &str, file: &str, data: bytes::Bytes) -> Result<()> {
     let cfg = get_config();
-    let attrs = compliance_attributes();
+    let attrs = compliance_attributes(account);
     let multi_part_upload_size = cfg.s3.multi_part_upload_size;
     if multi_part_upload_size > 0 && multi_part_upload_size < bytes_size_in_mb(&data) as usize {
         let opts = PutMultipartOptions {
@@ -361,7 +391,7 @@ pub async fn put_if_absent(
     let opts = PutOptions {
         mode: PutMode::Create,
         attributes: if compliance {
-            compliance_attributes()
+            compliance_attributes(account)
         } else {
             Attributes::new()
         },
@@ -715,6 +745,44 @@ mod tests {
         let aws = compliance_attributes_for("aws", "https://s3.us-east-1.amazonaws.com");
         assert_eq!(
             aws.get(&Attribute::StorageClass),
+            Some(&AttributeValue::from("STANDARD_IA".to_string()))
+        );
+        // Multi-account auto-detected COS (comma-separated server_url with fallback provider "aws").
+        assert!(
+            compliance_attributes_for(
+                "aws",
+                "https://cos.ap-beijing.myqcloud.com,https://cos.ap-shanghai.myqcloud.com"
+            )
+            .is_empty()
+        );
+        let multi_cos = config::S3 {
+            accounts: "a,b".to_string(),
+            provider: "aws,aws".to_string(),
+            server_url: "https://cos.ap-beijing.myqcloud.com,https://cos.ap-shanghai.myqcloud.com"
+                .to_string(),
+            ..Default::default()
+        };
+        assert!(compliance_attributes_for_account(&multi_cos, "default").is_empty());
+        assert!(compliance_attributes_for_account(&multi_cos, "a").is_empty());
+        assert!(compliance_attributes_for_account(&multi_cos, "b").is_empty());
+        let multi_cos_explicit = config::S3 {
+            accounts: "a,b".to_string(),
+            provider: "cos,cos".to_string(),
+            server_url: "https://cos.ap-beijing.myqcloud.com,https://cos.ap-shanghai.myqcloud.com"
+                .to_string(),
+            ..Default::default()
+        };
+        assert!(compliance_attributes_for_account(&multi_cos_explicit, "default").is_empty());
+        assert!(compliance_attributes_for_account(&multi_cos_explicit, "b").is_empty());
+        let multi_aws = config::S3 {
+            accounts: "a,b".to_string(),
+            provider: "aws,aws".to_string(),
+            server_url: "https://s3.us-east-1.amazonaws.com,https://s3.us-west-2.amazonaws.com"
+                .to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            compliance_attributes_for_account(&multi_aws, "b").get(&Attribute::StorageClass),
             Some(&AttributeValue::from("STANDARD_IA".to_string()))
         );
     }

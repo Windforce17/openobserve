@@ -1023,7 +1023,22 @@ impl VxiV2Reader {
             for b in parsed {
                 map.insert(b.field.clone(), b);
             }
-            *self.blooms.write() = Some(map);
+            let added = {
+                let mut slot = self.blooms.write();
+                if slot.is_none() {
+                    let sz = Self::blooms_map_bytes(&map);
+                    *slot = Some(map);
+                    sz
+                } else {
+                    0
+                }
+            };
+            if added > 0
+                && let Some(mem) = self.memory.get()
+            {
+                mem.add(added);
+                mem.notify();
+            }
         }
         let guard = self.blooms.read();
         if let Some(map) = guard.as_ref()

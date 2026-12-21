@@ -1696,7 +1696,7 @@ impl VixDocs {
                 ts_range,
                 &[bound],
                 &[],
-                &crate::v4::VixV4ScanOptions::default(),
+                &crate::v4::VixV4ScanOptions::configured(),
                 &mut |batch| {
                     let col = batch.column(0);
                     let ts_arr = ts_range.map(|_| {
@@ -2389,7 +2389,7 @@ impl VixDocs {
             v4.scan_row_range(
                 &proj_refs,
                 range,
-                &crate::v4::VixV4ScanOptions::default(),
+                &crate::v4::VixV4ScanOptions::configured(),
                 &mut |batch| on_batch(batch).map_err(VixError::Callback),
             )?;
             return Ok(());

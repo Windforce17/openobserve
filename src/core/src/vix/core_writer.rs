@@ -4754,7 +4754,7 @@ fn stream_input_row_ranges(
             io_wave_pages: 1,
             max_wave_pages: 1,
             utf8_as_view: false,
-            ..Default::default()
+            ..vortex_index::v4::VixV4ScanOptions::configured()
         };
         let sent_units = std::cell::Cell::new(0u64);
         let stop_early = std::cell::Cell::new(false);
