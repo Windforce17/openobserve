@@ -6,16 +6,21 @@
 use std::{
     collections::BTreeMap,
     io::{Seek, SeekFrom, Write},
+    panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
 use arrow::{
-    array::{Array, ArrayRef, Int64Array, StringArray, StringViewArray, new_null_array},
+    array::{Array, Int64Array, StringArray, StringViewArray, new_null_array},
     compute::concat,
     datatypes::{DataType, SchemaRef},
     record_batch::RecordBatch,
 };
+use parking_lot::{Condvar, Mutex};
 use puffin::{MAGIC, MAGIC_SIZE, writer::PuffinBytesWriter};
 use zstd::bulk::Compressor;
 
@@ -24,11 +29,12 @@ use super::{
     BLOB_TAG_PAGE_TABLES_V4, BLOB_TAG_SOURCE_DIR_V4, BLOB_TAG_SOURCE_V4, BLOB_TYPE_COLS_V4,
     BLOB_TYPE_META_V4, BLOB_TYPE_ORIGINAL_DIR_V4, BLOB_TYPE_ORIGINAL_V4, BLOB_TYPE_PAGE_TABLES_V4,
     BLOB_TYPE_SOURCE_DIR_V4, BLOB_TYPE_SOURCE_V4, DEFAULT_PAGE_ROWS, DEFAULT_SOURCE_BLOCK_ROWS,
-    DEFAULT_SOURCE_DICT_BYTES, DEFAULT_STRIPE_PAGES, DEFAULT_ZSTD_LEVEL,
-    MAX_ADAPTIVE_SOURCE_BLOCK_ROWS, TARGET_SOURCE_BLOCK_RAW_BYTES, VIX_DATA_FORMAT_V4,
+    DEFAULT_SOURCE_DICT_BYTES, DEFAULT_STRIPE_MAX_ENCODED_BYTES, DEFAULT_STRIPE_PAGES,
+    DEFAULT_ZSTD_LEVEL, MAX_ADAPTIVE_SOURCE_BLOCK_ROWS, TARGET_SOURCE_BLOCK_RAW_BYTES,
+    VIX_DATA_FORMAT_V4,
     codec::{
-        PageCodec, SOURCE_CODEC_RAW,
-        compress_source_micro_block, encode_column_page, pack_source_micro_block,
+        EncodedPage, PageCodec, PageEncodeScratch, SOURCE_CODEC_RAW, compress_source_micro_block,
+        encode_column_page_with_scratch, pack_source_micro_block,
     },
     meta::{
         ColDType, ColDirEntry, META_VERSION_V1, META_VERSION_V2, MetaV4, PageMeta,
@@ -56,6 +62,10 @@ pub struct VixV4WriteOptions {
     pub stripe_pages: usize,
     /// Uncompressed `_source` bytes cap per stripe to bound writer peak memory.
     pub stripe_max_raw_bytes: usize,
+    /// Encoded column-page bytes cap per stripe to bound writer peak memory on
+    /// dense/incompressible wide schemas (`0` = disabled; default 256 MiB).
+    /// Checked on page boundaries immediately after each full page is encoded.
+    pub stripe_max_encoded_bytes: usize,
     /// Zstd compression level (`1` by default — empirically verified to saturate
     /// 1+ GB/s EBS & S3 across cores while preserving ~12x ratio).
     pub zstd_level: i32,
@@ -89,6 +99,7 @@ impl Default for VixV4WriteOptions {
             source_block_rows: DEFAULT_SOURCE_BLOCK_ROWS,
             stripe_pages: DEFAULT_STRIPE_PAGES,
             stripe_max_raw_bytes: 256 * 1024 * 1024,
+            stripe_max_encoded_bytes: DEFAULT_STRIPE_MAX_ENCODED_BYTES,
             zstd_level: DEFAULT_ZSTD_LEVEL,
             source_dict_bytes: DEFAULT_SOURCE_DICT_BYTES,
             source_raw: false,
@@ -161,11 +172,263 @@ impl BlobSink {
 struct ColumnTracker {
     name: String,
     dtype: ColDType,
-    input_idx: usize,
     non_null_count: u64,
     min: Option<StatScalar>,
     max: Option<StatScalar>,
     pages: Vec<PageMeta>,
+}
+
+/// Minimum non-null columns in a single page before waking the parallel page-encode
+/// worker pool (avoids wakeup overhead on narrow or mostly-empty pages).
+const PARALLEL_PAGE_MIN_ACTIVE_COLS: usize = 4;
+
+fn encode_one_column_for_page(
+    batches: &[RecordBatch],
+    input_idx: usize,
+    dtype: ColDType,
+    zstd_level: i32,
+    scratch: &mut PageEncodeScratch,
+) -> Result<EncodedPage> {
+    if batches.len() == 1 {
+        return encode_column_page_with_scratch(
+            batches[0].column(input_idx),
+            dtype,
+            zstd_level,
+            scratch,
+        );
+    }
+    let col_arrays: Vec<&dyn Array> = batches
+        .iter()
+        .map(|b| b.column(input_idx).as_ref())
+        .collect();
+    let full_col = concat(&col_arrays)
+        .map_err(|e| VixError::Writer(format!("v4 concat page col: {e}")))?;
+    encode_column_page_with_scratch(&full_col, dtype, zstd_level, scratch)
+}
+
+type PageWorkerOutput = Result<Vec<(usize, EncodedPage)>>;
+
+struct PageWork {
+    batches: Vec<RecordBatch>,
+    col_specs: Arc<[(usize, ColDType)]>,
+    active_cols: Vec<usize>,
+    zstd_level: i32,
+    stride: usize,
+    next_idx: AtomicUsize,
+    failed: AtomicBool,
+    outputs: Vec<Mutex<Option<PageWorkerOutput>>>,
+    remaining: AtomicUsize,
+    done_lock: Mutex<()>,
+    done_cv: Condvar,
+}
+
+fn run_page_worker_share(
+    work: &PageWork,
+    worker_id: usize,
+    scratch: &mut PageEncodeScratch,
+) {
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<Vec<(usize, EncodedPage)>> {
+        let total = work.active_cols.len();
+        let mut local = Vec::new();
+        loop {
+            if work.failed.load(Ordering::Relaxed) {
+                break;
+            }
+            let start = work.next_idx.fetch_add(work.stride, Ordering::Relaxed);
+            if start >= total {
+                break;
+            }
+            let end = (start + work.stride).min(total);
+            for &col_idx in &work.active_cols[start..end] {
+                if work.failed.load(Ordering::Relaxed) {
+                    break;
+                }
+                let (input_idx, dtype) = work.col_specs[col_idx];
+                match encode_one_column_for_page(
+                    &work.batches,
+                    input_idx,
+                    dtype,
+                    work.zstd_level,
+                    scratch,
+                ) {
+                    Ok(ep) => local.push((col_idx, ep)),
+                    Err(err) => {
+                        work.failed.store(true, Ordering::Relaxed);
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        Ok(local)
+    }));
+    let res = match outcome {
+        Ok(r) => r,
+        Err(_) => {
+            work.failed.store(true, Ordering::Relaxed);
+            Err(VixError::Writer("v4 column encode thread panicked".into()))
+        }
+    };
+    *work.outputs[worker_id].lock() = Some(res);
+    if work.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let _g = work.done_lock.lock();
+        work.done_cv.notify_one();
+    }
+}
+
+struct PoolState {
+    generation: u64,
+    current: Option<Arc<PageWork>>,
+    shutdown: bool,
+}
+
+struct PoolShared {
+    state: Mutex<PoolState>,
+    work_cv: Condvar,
+}
+
+/// Reusable per-writer worker pool for parallel page-by-page column encoding.
+///
+/// Spawns `threads - 1` background threads once per writer (calling thread runs
+/// worker 0) so streaming page-by-page encoding avoids 64x per-stripe OS thread
+/// spawn/join overhead and reuses one `zstd::bulk::Compressor` per worker.
+struct PageEncodePool {
+    shared: Arc<PoolShared>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+    zstd_level: i32,
+    caller_scratch: PageEncodeScratch,
+}
+
+impl PageEncodePool {
+    fn new(threads: usize, zstd_level: i32) -> Self {
+        let shared = Arc::new(PoolShared {
+            state: Mutex::new(PoolState {
+                generation: 0,
+                current: None,
+                shutdown: false,
+            }),
+            work_cv: Condvar::new(),
+        });
+        let bg_count = threads.saturating_sub(1);
+        let mut workers = Vec::with_capacity(bg_count);
+        for wid in 1..=bg_count {
+            let shared_ref = Arc::clone(&shared);
+            let spawned = std::thread::Builder::new()
+                .name(format!("v4-page-enc-{wid}"))
+                .spawn(move || {
+                    let mut seen_gen = 0u64;
+                    let mut scratch = PageEncodeScratch::default();
+                    loop {
+                        let work = {
+                            let mut st = shared_ref.state.lock();
+                            while !st.shutdown && (st.generation == seen_gen || st.current.is_none())
+                            {
+                                shared_ref.work_cv.wait(&mut st);
+                            }
+                            if st.shutdown {
+                                return;
+                            }
+                            seen_gen = st.generation;
+                            Arc::clone(st.current.as_ref().expect("current checked above"))
+                        };
+                        run_page_worker_share(&work, wid, &mut scratch);
+                        drop(work);
+                    }
+                });
+            match spawned {
+                Ok(handle) => workers.push(handle),
+                Err(_) => break, // gracefully degrade to fewer workers under OS thread pressure
+            }
+        }
+        Self {
+            shared,
+            workers,
+            zstd_level,
+            caller_scratch: PageEncodeScratch::default(),
+        }
+    }
+
+    fn encode_active(
+        &mut self,
+        batches: Vec<RecordBatch>,
+        col_specs: &Arc<[(usize, ColDType)]>,
+        active_cols: Vec<usize>,
+    ) -> Result<Vec<(usize, EncodedPage)>> {
+        let participants = 1 + self.workers.len();
+        if participants <= 1 {
+            let mut out = Vec::with_capacity(active_cols.len());
+            for col_idx in active_cols {
+                let (input_idx, dtype) = col_specs[col_idx];
+                out.push((
+                    col_idx,
+                    encode_one_column_for_page(
+                        &batches,
+                        input_idx,
+                        dtype,
+                        self.zstd_level,
+                        &mut self.caller_scratch,
+                    )?,
+                ));
+            }
+            return Ok(out);
+        }
+
+        let stride = (active_cols.len() / (participants * 8)).clamp(1, 8);
+        let outputs = (0..participants).map(|_| Mutex::new(None)).collect();
+        let work = Arc::new(PageWork {
+            batches,
+            col_specs: Arc::clone(col_specs),
+            active_cols,
+            zstd_level: self.zstd_level,
+            stride,
+            next_idx: AtomicUsize::new(0),
+            failed: AtomicBool::new(false),
+            outputs,
+            remaining: AtomicUsize::new(participants),
+            done_lock: Mutex::new(()),
+            done_cv: Condvar::new(),
+        });
+        {
+            let mut st = self.shared.state.lock();
+            st.generation = st.generation.wrapping_add(1);
+            st.current = Some(Arc::clone(&work));
+            self.shared.work_cv.notify_all();
+        }
+        run_page_worker_share(&work, 0, &mut self.caller_scratch);
+        {
+            let mut g = work.done_lock.lock();
+            while work.remaining.load(Ordering::Acquire) != 0 {
+                work.done_cv.wait(&mut g);
+            }
+        }
+        // Detach `work` immediately so idle workers never retain `RecordBatch` buffers.
+        {
+            let mut st = self.shared.state.lock();
+            st.current = None;
+        }
+        let mut merged = Vec::with_capacity(work.active_cols.len());
+        for slot in &work.outputs {
+            let part = slot
+                .lock()
+                .take()
+                .ok_or_else(|| VixError::Writer("v4 page encode worker missing output".into()))??;
+            merged.extend(part);
+        }
+        Ok(merged)
+    }
+}
+
+impl Drop for PageEncodePool {
+    fn drop(&mut self) {
+        {
+            let mut st = self.shared.state.lock();
+            st.shutdown = true;
+            st.current = None;
+            self.shared.work_cv.notify_all();
+        }
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
 }
 
 /// Contiguous staged UTF-8 strings for one stripe (`_source` / `_original`),
@@ -254,12 +517,27 @@ pub struct VixV4Writer {
     opts: VixV4WriteOptions,
     has_original: bool,
     columns: Vec<ColumnTracker>,
-    /// Buffered batches for the current stripe (not yet flushed).
-    staged_batches: Vec<RecordBatch>,
+    /// Precomputed `(input_idx, dtype)` aligned 1:1 with `columns`.
+    col_specs: Arc<[(usize, ColDType)]>,
+    ts_col_idx: Option<usize>,
+    /// Unencoded rows buffered for the single in-progress page only (strictly `< page_rows`
+    /// at rest, and empty when incoming batches align with `page_rows`).
+    pending_page_batches: Vec<RecordBatch>,
+    pending_page_rows: usize,
+    /// Already-encoded column pages for the current stripe, indexed by `col_idx` so
+    /// `flush_stripe` emits `cols_v4` strictly column-major without holding raw Arrow batches.
+    stripe_encoded_cols: Vec<Vec<EncodedPage>>,
+    stripe_zones: Vec<ZonePage>,
+    stripe_rows: usize,
+    stripe_encoded_bytes: usize,
+    /// Staged `_source` / `_original` for per-stripe dictionary training & micro-block encoding.
     staged_sources: StagedStrings,
     staged_originals: StagedStrings,
-    staged_rows: usize,
     staged_source_bytes: usize,
+    /// Lazily initialized reusable worker pool for parallel page encoding.
+    encode_pool: Option<PageEncodePool>,
+    /// Reusable zstd context & scratch for inline (single-threaded / narrow-page) encoding.
+    inline_scratch: PageEncodeScratch,
     /// Running file totals across flushed stripes.
     total_rows: u64,
     stripes: Vec<StripeMeta>,
@@ -295,18 +573,32 @@ impl VixV4Writer {
                 continue;
             }
             let dtype = ColDType::from_arrow(field.data_type()).unwrap_or(ColDType::Utf8);
-            columns.push(ColumnTracker {
-                name: name.clone(),
-                dtype,
-                input_idx: idx,
-                non_null_count: 0,
-                min: None,
-                max: None,
-                pages: Vec::new(),
-            });
+            columns.push((
+                ColumnTracker {
+                    name: name.clone(),
+                    dtype,
+                    non_null_count: 0,
+                    min: None,
+                    max: None,
+                    pages: Vec::new(),
+                },
+                idx,
+            ));
         }
         // Keep column directory strictly sorted by name for O(log C) binary search on open!
-        columns.sort_by(|a, b| a.name.cmp(&b.name));
+        columns.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+
+        let mut trackers = Vec::with_capacity(columns.len());
+        let mut specs = Vec::with_capacity(columns.len());
+        let mut ts_col_idx = None;
+        for (tracker, input_idx) in columns {
+            if tracker.name == TIMESTAMP_COL_NAME {
+                ts_col_idx = Some(input_idx);
+            }
+            specs.push((input_idx, tracker.dtype));
+            trackers.push(tracker);
+        }
+        let stripe_encoded_cols = (0..trackers.len()).map(|_| Vec::new()).collect();
 
         let spool = opts.spool_dir.as_ref();
         Ok(Self {
@@ -315,18 +607,174 @@ impl VixV4Writer {
             original_sink: BlobSink::new(spool)?,
             opts,
             has_original,
-            columns,
-            staged_batches: Vec::new(),
+            columns: trackers,
+            col_specs: Arc::from(specs),
+            ts_col_idx,
+            pending_page_batches: Vec::new(),
+            pending_page_rows: 0,
+            stripe_encoded_cols,
+            stripe_zones: Vec::new(),
+            stripe_rows: 0,
+            stripe_encoded_bytes: 0,
             staged_sources: StagedStrings::default(),
             staged_originals: StagedStrings::default(),
-            staged_rows: 0,
             staged_source_bytes: 0,
+            encode_pool: None,
+            inline_scratch: PageEncodeScratch::default(),
             total_rows: 0,
             stripes: Vec::new(),
             zones: Vec::new(),
             source_blocks: Vec::new(),
             original_blocks: Vec::new(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn staged_unencoded_rows(&self) -> usize {
+        self.pending_page_rows
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stripe_encoded_bytes(&self) -> usize {
+        self.stripe_encoded_bytes
+    }
+
+    fn resolved_threads(&self) -> usize {
+        if self.opts.encode_threads > 0 {
+            self.opts.encode_threads
+        } else {
+            std::thread::available_parallelism()
+                .map_or(4, usize::from)
+                .min(16)
+        }
+    }
+
+    #[inline]
+    fn should_flush_stripe(&self, stripe_row_cap: usize) -> bool {
+        let row_cap_hit = stripe_row_cap > 0 && self.stripe_rows >= stripe_row_cap;
+        let raw_cap_hit = self.opts.stripe_max_raw_bytes > 0
+            && self.staged_source_bytes >= self.opts.stripe_max_raw_bytes;
+        let encoded_cap_hit = self.opts.stripe_max_encoded_bytes > 0
+            && self.stripe_encoded_bytes >= self.opts.stripe_max_encoded_bytes;
+        row_cap_hit || raw_cap_hit || encoded_cap_hit
+    }
+
+    /// Buffer a batch slice (`1..=page_rows - pending_page_rows`) for the current page,
+    /// encoding immediately as soon as a full `page_rows` page is formed.
+    fn stage_page_batch(&mut self, sub_batch: RecordBatch) -> Result<()> {
+        let step = sub_batch.num_rows();
+        if step == 0 {
+            return Ok(());
+        }
+        let page_rows = self.opts.page_rows;
+        if self.pending_page_rows == 0 && step == page_rows {
+            // Zero-copy aligned fast path: encode and drop immediately without buffering.
+            return self.encode_page_batches(vec![sub_batch], page_rows);
+        }
+        self.pending_page_batches.push(sub_batch);
+        self.pending_page_rows += step;
+        if self.pending_page_rows >= page_rows {
+            self.encode_pending_page()?;
+        }
+        Ok(())
+    }
+
+    fn encode_pending_page(&mut self) -> Result<()> {
+        if self.pending_page_rows == 0 {
+            return Ok(());
+        }
+        let batches = std::mem::take(&mut self.pending_page_batches);
+        let rows = self.pending_page_rows;
+        self.pending_page_rows = 0;
+        self.encode_page_batches(batches, rows)
+    }
+
+    fn compute_page_zone(&self, batches: &[RecordBatch], page_len: usize) -> ZonePage {
+        let (ts_min, ts_max) = if let Some(ts_idx) = self.ts_col_idx {
+            let mut lo = i64::MAX;
+            let mut hi = i64::MIN;
+            for b in batches {
+                if let Some(a) = b.column(ts_idx).as_any().downcast_ref::<Int64Array>() {
+                    for i in 0..a.len() {
+                        if a.is_valid(i) {
+                            let v = a.value(i);
+                            lo = lo.min(v);
+                            hi = hi.max(v);
+                        }
+                    }
+                }
+            }
+            if lo <= hi { (lo, hi) } else { (0, 0) }
+        } else {
+            (0, 0)
+        };
+        ZonePage {
+            row_count: page_len as u32,
+            ts_min,
+            ts_max,
+        }
+    }
+
+    fn encode_page_batches(&mut self, batches: Vec<RecordBatch>, page_len: usize) -> Result<()> {
+        let zone = self.compute_page_zone(&batches, page_len);
+        let n_cols = self.col_specs.len();
+        let mut active_cols = Vec::new();
+        for (col_idx, &(input_idx, _)) in self.col_specs.iter().enumerate() {
+            let all_null = batches.iter().all(|b| {
+                let col = b.column(input_idx);
+                col.null_count() == col.len()
+            });
+            if !all_null {
+                active_cols.push(col_idx);
+            }
+        }
+
+        let active_results: Vec<(usize, EncodedPage)> = if active_cols.is_empty() {
+            Vec::new()
+        } else {
+            let threads = self.resolved_threads().min(self.col_specs.len());
+            if threads <= 1 || active_cols.len() < PARALLEL_PAGE_MIN_ACTIVE_COLS {
+                let zstd_level = self.opts.zstd_level;
+                let mut out = Vec::with_capacity(active_cols.len());
+                for col_idx in active_cols {
+                    let (input_idx, dtype) = self.col_specs[col_idx];
+                    out.push((
+                        col_idx,
+                        encode_one_column_for_page(
+                            &batches,
+                            input_idx,
+                            dtype,
+                            zstd_level,
+                            &mut self.inline_scratch,
+                        )?,
+                    ));
+                }
+                out
+            } else {
+                let zstd_level = self.opts.zstd_level;
+                let pool = self
+                    .encode_pool
+                    .get_or_insert_with(|| PageEncodePool::new(threads, zstd_level));
+                pool.encode_active(batches, &self.col_specs, active_cols)?
+            }
+        };
+
+        // Commit atomically after all active columns succeed so an encoding error
+        // never leaves mismatched page counts across columns.
+        let mut page_slots: Vec<Option<EncodedPage>> = Vec::with_capacity(n_cols);
+        page_slots.resize_with(n_cols, || None);
+        for (col_idx, ep) in active_results {
+            page_slots[col_idx] = Some(ep);
+        }
+        for (col_idx, slot) in page_slots.into_iter().enumerate() {
+            let ep = slot.unwrap_or_else(EncodedPage::all_null);
+            self.stripe_encoded_bytes = self
+                .stripe_encoded_bytes
+                .saturating_add(ep.estimated_bytes());
+            self.stripe_encoded_cols[col_idx].push(ep);
+        }
+        self.stripe_zones.push(zone);
+        Ok(())
     }
 
     /// Push one Arrow batch together with its row-aligned `_source` JSON strings
@@ -361,56 +809,48 @@ impl VixV4Writer {
         } else {
             None
         };
-        let stripe_row_cap = self.opts.page_rows.saturating_mul(self.opts.stripe_pages);
-        if stripe_row_cap > 0 && self.staged_rows + n > stripe_row_cap {
-            // Slice incoming batch along exact stripe_row_cap boundaries so every stripe
-            // stays strictly bounded even when callers push oversized batches.
-            let mut src_iter = sources.into_iter();
-            let mut orig_iter = orig_vec.map(Vec::into_iter);
-            let mut offset = 0usize;
-            while offset < n {
-                let room = stripe_row_cap.saturating_sub(self.staged_rows).max(1);
-                let take = (n - offset).min(room);
-                let sub_batch = batch.slice(offset, take);
-                let mut sub_bytes = 0usize;
-                for s in src_iter.by_ref().take(take) {
-                    sub_bytes += s.len();
-                    self.staged_sources.push_str(&s);
-                }
-                if let Some(ref mut oi) = orig_iter {
-                    for o in oi.by_ref().take(take) {
-                        self.staged_originals.push_str(&o);
-                    }
-                }
-                self.staged_batches.push(sub_batch);
-                self.staged_rows += take;
-                self.staged_source_bytes += sub_bytes;
-                offset += take;
-                if self.staged_rows >= stripe_row_cap
-                    || self.staged_source_bytes >= self.opts.stripe_max_raw_bytes
-                {
-                    self.flush_stripe()?;
+        let page_rows = self.opts.page_rows;
+        let stripe_row_cap = page_rows.saturating_mul(self.opts.stripe_pages);
+        let mut batch_opt = Some(batch);
+        let mut offset = 0usize;
+        while offset < n {
+            let remaining = n - offset;
+            let room_in_page = page_rows.saturating_sub(self.pending_page_rows).max(1);
+            let step = if stripe_row_cap > 0 {
+                let room_in_stripe = stripe_row_cap.saturating_sub(self.stripe_rows).max(1);
+                remaining.min(room_in_stripe).min(room_in_page)
+            } else {
+                remaining.min(room_in_page)
+            };
+            let sub_batch = if offset == 0 && step == n {
+                batch_opt.take().expect("batch present on full-take")
+            } else {
+                batch_opt
+                    .as_ref()
+                    .expect("batch present while slicing")
+                    .slice(offset, step)
+            };
+            self.stage_page_batch(sub_batch)?;
+            let mut sub_bytes = 0usize;
+            for s in &sources[offset..offset + step] {
+                sub_bytes += s.len();
+                self.staged_sources.push_str(s);
+            }
+            if let Some(ref orig) = orig_vec {
+                for o in &orig[offset..offset + step] {
+                    sub_bytes += o.len();
+                    self.staged_originals.push_str(o);
                 }
             }
-            return Ok(());
-        }
-        let mut src_bytes = 0usize;
-        for s in &sources {
-            src_bytes += s.len();
-            self.staged_sources.push_str(s);
-        }
-        if let Some(orig) = orig_vec {
-            for o in &orig {
-                self.staged_originals.push_str(o);
+            self.stripe_rows += step;
+            self.staged_source_bytes += sub_bytes;
+            offset += step;
+            if offset == n {
+                batch_opt = None;
             }
-        }
-        self.staged_batches.push(batch);
-        self.staged_rows += n;
-        self.staged_source_bytes += src_bytes;
-        if (stripe_row_cap > 0 && self.staged_rows >= stripe_row_cap)
-            || self.staged_source_bytes >= self.opts.stripe_max_raw_bytes
-        {
-            self.flush_stripe()?;
+            if self.should_flush_stripe(stripe_row_cap) {
+                self.flush_stripe()?;
+            }
         }
         Ok(())
     }
@@ -442,41 +882,48 @@ impl VixV4Writer {
                 orig.len()
             )));
         }
-        let stripe_row_cap = self.opts.page_rows.saturating_mul(self.opts.stripe_pages);
+        let page_rows = self.opts.page_rows;
+        let stripe_row_cap = page_rows.saturating_mul(self.opts.stripe_pages);
+        let mut batch_opt = Some(batch);
         let mut offset = 0usize;
         while offset < n {
-            let take = if stripe_row_cap > 0 && self.staged_rows + (n - offset) > stripe_row_cap {
-                stripe_row_cap
-                    .saturating_sub(self.staged_rows)
-                    .max(1)
-                    .min(n - offset)
+            let remaining = n - offset;
+            let room_in_page = page_rows.saturating_sub(self.pending_page_rows).max(1);
+            let step = if stripe_row_cap > 0 {
+                let room_in_stripe = stripe_row_cap.saturating_sub(self.stripe_rows).max(1);
+                remaining.min(room_in_stripe).min(room_in_page)
             } else {
-                n - offset
+                remaining.min(room_in_page)
             };
-            let sub_batch = if offset == 0 && take == n {
-                batch.clone()
+            let sub_batch = if offset == 0 && step == n {
+                batch_opt.take().expect("batch present on full-take")
             } else {
-                batch.slice(offset, take)
+                batch_opt
+                    .as_ref()
+                    .expect("batch present while slicing")
+                    .slice(offset, step)
             };
-            let sub_bytes = self
+            self.stage_page_batch(sub_batch)?;
+            let mut sub_bytes = self
                 .staged_sources
-                .push_string_array_range(sources, offset, take);
+                .push_string_array_range(sources, offset, step);
             if self.has_original {
                 match originals {
                     Some(orig) => {
-                        self.staged_originals
-                            .push_string_array_range(orig, offset, take);
+                        sub_bytes += self
+                            .staged_originals
+                            .push_string_array_range(orig, offset, step);
                     }
-                    None => self.staged_originals.push_empty_rows(take),
+                    None => self.staged_originals.push_empty_rows(step),
                 }
             }
-            self.staged_batches.push(sub_batch);
-            self.staged_rows += take;
+            self.stripe_rows += step;
             self.staged_source_bytes += sub_bytes;
-            offset += take;
-            if (stripe_row_cap > 0 && self.staged_rows >= stripe_row_cap)
-                || self.staged_source_bytes >= self.opts.stripe_max_raw_bytes
-            {
+            offset += step;
+            if offset == n {
+                batch_opt = None;
+            }
+            if self.should_flush_stripe(stripe_row_cap) {
                 self.flush_stripe()?;
             }
         }
@@ -484,154 +931,33 @@ impl VixV4Writer {
     }
 
     fn flush_stripe(&mut self) -> Result<()> {
-        if self.staged_rows == 0 {
+        if self.stripe_rows == 0 {
             return Ok(());
+        }
+        if self.pending_page_rows > 0 {
+            self.encode_pending_page()?;
         }
         let stripe_id = u16::try_from(self.stripes.len())
             .map_err(|_| VixError::Writer("v4 stripe count exceeds u16::MAX".into()))?;
         let stripe_row_start = self.total_rows;
-        let stripe_row_count = self.staged_rows as u64;
+        let stripe_row_count = self.stripe_rows as u64;
         let stripe_page_start = self.zones.len() as u32;
-        let page_rows = self.opts.page_rows;
-        let n_pages = self.staged_rows.div_ceil(page_rows);
-        let threads = if self.opts.encode_threads > 0 {
-            self.opts.encode_threads
-        } else {
-            std::thread::available_parallelism()
-                .map_or(4, usize::from)
-                .min(16)
-        };
+        let n_pages = self.stripe_zones.len();
+        let threads = self.resolved_threads();
 
-        // Concatenate column arrays for this stripe (bounded by stripe_max_raw_bytes).
-        let batches = std::mem::take(&mut self.staged_batches);
         let sources = std::mem::take(&mut self.staged_sources);
         let originals = std::mem::take(&mut self.staged_originals);
-        let total_stripe_rows = self.staged_rows;
-        self.staged_rows = 0;
+        self.stripe_rows = 0;
         self.staged_source_bytes = 0;
+        self.stripe_encoded_bytes = 0;
+        self.zones.append(&mut self.stripe_zones);
 
-        // Build zone table from `_timestamp` column.
-        let ts_col_idx = self
-            .columns
-            .iter()
-            .find(|c| c.name == TIMESTAMP_COL_NAME)
-            .map(|c| c.input_idx);
-        let ts_slices: Vec<ArrayRef> = if let Some(idx) = ts_col_idx {
-            batches.iter().map(|b| Arc::clone(b.column(idx))).collect()
-        } else {
-            Vec::new()
-        };
-        let ts_full = if !ts_slices.is_empty() {
-            let refs: Vec<&dyn Array> = ts_slices.iter().map(|a| a.as_ref()).collect();
-            Some(
-                concat(&refs)
-                    .map_err(|e| VixError::Writer(format!("v4 concat _timestamp: {e}")))?,
-            )
-        } else {
-            None
-        };
-
-        for p in 0..n_pages {
-            let start = p * page_rows;
-            let len = (total_stripe_rows - start).min(page_rows);
-            let (ts_min, ts_max) = if let Some(ref ts_arr) = ts_full {
-                let slice = ts_arr.slice(start, len);
-                if let Some(a) = slice.as_any().downcast_ref::<Int64Array>() {
-                    let mut lo = i64::MAX;
-                    let mut hi = i64::MIN;
-                    for i in 0..len {
-                        if a.is_valid(i) {
-                            let v = a.value(i);
-                            lo = lo.min(v);
-                            hi = hi.max(v);
-                        }
-                    }
-                    if lo <= hi { (lo, hi) } else { (0, 0) }
-                } else {
-                    (0, 0)
-                }
-            } else {
-                (0, 0)
-            };
-            self.zones.push(ZonePage {
-                row_count: len as u32,
-                ts_min,
-                ts_max,
-            });
-        }
-
-        // 1. Encode all analytical columns in parallel (column-major inside this stripe!).
+        // 1. Write already-encoded column pages column-major into `cols_sink`, draining
+        // each column immediately so compressed page buffers free before `encode_source_stream`.
         let cols_byte_start = self.cols_sink.len();
-        let zstd_level = self.opts.zstd_level;
-
-        // Materialize per-column concatenated arrays for the stripe and encode pages in parallel.
-        let n_cols = self.columns.len();
-        let col_specs: Vec<(usize, ColDType)> = self
-            .columns
-            .iter()
-            .map(|c| (c.input_idx, c.dtype))
-            .collect();
-
-        // Encode columns in parallel chunks across worker threads.
-        let cols_per_t = n_cols.div_ceil(threads).max(1);
-        let mut encoded_cols: Vec<Vec<super::codec::EncodedPage>> = Vec::with_capacity(n_cols);
-        std::thread::scope(|s| -> Result<()> {
-            let mut handles = Vec::new();
-            for chunk in col_specs.chunks(cols_per_t) {
-                let batches_ref = &batches;
-                handles.push(s.spawn(move || -> Result<Vec<Vec<super::codec::EncodedPage>>> {
-                    let mut out = Vec::with_capacity(chunk.len());
-                    for &(input_idx, dtype) in chunk {
-                        let col_arrays: Vec<&dyn Array> = batches_ref
-                            .iter()
-                            .map(|b| b.column(input_idx).as_ref())
-                            .collect();
-                        if col_arrays.iter().all(|a| a.null_count() == a.len()) {
-                            let mut pages = Vec::with_capacity(n_pages);
-                            for _ in 0..n_pages {
-                                pages.push(super::codec::EncodedPage {
-                                    bytes: Vec::new(),
-                                    raw_len: 0,
-                                    codec: super::PageCodec::AllNull,
-                                    non_null_count: 0,
-                                    min: None,
-                                    max: None,
-                                });
-                            }
-                            out.push(pages);
-                            continue;
-                        }
-                        let full_col = if col_arrays.len() == 1 {
-                            Arc::clone(batches_ref[0].column(input_idx))
-                        } else {
-                            concat(&col_arrays)
-                                .map_err(|e| VixError::Writer(format!("v4 concat col: {e}")))?
-                        };
-                        let mut pages = Vec::with_capacity(n_pages);
-                        for p in 0..n_pages {
-                            let start = p * page_rows;
-                            let len = (total_stripe_rows - start).min(page_rows);
-                            let slice = full_col.slice(start, len);
-                            pages.push(encode_column_page(&slice, dtype, zstd_level)?);
-                        }
-                        out.push(pages);
-                    }
-                    Ok(out)
-                }));
-            }
-            for h in handles {
-                let part = h
-                    .join()
-                    .map_err(|_| VixError::Writer("v4 column encode thread panicked".into()))??;
-                encoded_cols.extend(part);
-            }
-            Ok(())
-        })?;
-
-        // Write encoded column pages column-major into `cols_sink` and update metadata.
-        for (col_idx, pages) in encoded_cols.into_iter().enumerate() {
+        for (col_idx, pages) in self.stripe_encoded_cols.iter_mut().enumerate() {
             let tracker = &mut self.columns[col_idx];
-            for ep in pages {
+            for ep in pages.drain(..) {
                 let byte_offset = self.cols_sink.len();
                 let comp_len = ep.bytes.len() as u32;
                 if !ep.bytes.is_empty() {
@@ -713,6 +1039,9 @@ impl VixV4Writer {
     /// Finalize and assemble the `.vix` Format Version 4 Puffin container.
     pub fn finish(mut self) -> Result<VixV4Finished> {
         self.flush_stripe()?;
+        // Shut down background encode workers and free zstd contexts before Puffin assembly.
+        self.encode_pool = None;
+        self.inline_scratch = PageEncodeScratch::default();
 
         let use_v2 = self.opts.meta_version >= META_VERSION_V2;
         let mut cols_prop_entries = Vec::with_capacity(self.columns.len());

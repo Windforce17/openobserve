@@ -88,6 +88,29 @@ pub struct EncodedPage {
     pub max: Option<StatScalar>,
 }
 
+impl EncodedPage {
+    #[inline]
+    pub(super) fn all_null() -> Self {
+        Self {
+            bytes: Vec::new(),
+            raw_len: 0,
+            codec: PageCodec::AllNull,
+            non_null_count: 0,
+            min: None,
+            max: None,
+        }
+    }
+
+    /// Approximate retained heap + struct bytes for stripe memory budgeting.
+    #[inline]
+    pub(super) fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.bytes.capacity()
+            + self.min.as_ref().map_or(0, StatScalar::heap_bytes)
+            + self.max.as_ref().map_or(0, StatScalar::heap_bytes)
+    }
+}
+
 /// Zero-expansion decoded view of a `DictUtf8` page for direct dict-domain filtering & agg.
 pub struct DictPageView {
     pub dict_offsets: Vec<u32>,
@@ -490,10 +513,67 @@ fn decode_validity(buf: &[u8], len: usize, pos: &mut usize) -> Result<Option<Nul
 
 // ─── Column Page Encoder ────────────────────────────────────────────────────
 
+/// Per-worker reusable zstd context and output scratch buffer for page encoding.
+/// Compressing into `zstd_buf` and copying exact-sized bytes prevents `EncodedPage.bytes`
+/// from retaining `compress_bound(raw_len)` excess capacity across an entire stripe and
+/// avoids allocating a throwaway Vec when `finish_plain_or_zstd1` falls back to `Plain`.
+#[derive(Default)]
+pub(super) struct PageEncodeScratch {
+    compressor: Option<Compressor<'static>>,
+    zstd_buf: Vec<u8>,
+}
+
+const MAX_RETAINED_ZSTD_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
+
+fn compress_zstd_into_scratch<'a>(
+    data: &[u8],
+    zstd_level: i32,
+    scratch: &'a mut PageEncodeScratch,
+) -> Result<&'a [u8]> {
+    let comp = match scratch.compressor.as_mut() {
+        Some(c) => c,
+        None => scratch.compressor.insert(
+            Compressor::new(zstd_level)
+                .map_err(|e| VixError::Writer(format!("v4 zstd init: {e}")))?,
+        ),
+    };
+    let bound = zstd::zstd_safe::compress_bound(data.len());
+    scratch.zstd_buf.clear();
+    if scratch.zstd_buf.capacity() < bound {
+        // `len == 0` after `clear()`, so `reserve(bound)` guarantees `capacity >= bound`.
+        scratch.zstd_buf.reserve(bound);
+    }
+    comp.compress_to_buffer(data, &mut scratch.zstd_buf)
+        .map_err(|e| VixError::Writer(format!("v4 zstd1: {e}")))?;
+    Ok(scratch.zstd_buf.as_slice())
+}
+
+fn finish_zstd_scratch(scratch: &mut PageEncodeScratch) {
+    if scratch.zstd_buf.capacity() > MAX_RETAINED_ZSTD_SCRATCH_BYTES {
+        scratch.zstd_buf = Vec::new();
+    }
+}
+
+fn compress_zstd(data: &[u8], zstd_level: i32, scratch: &mut PageEncodeScratch) -> Result<Vec<u8>> {
+    let out = compress_zstd_into_scratch(data, zstd_level, scratch)?.to_vec();
+    finish_zstd_scratch(scratch);
+    Ok(out)
+}
+
 pub fn encode_column_page(
     array: &ArrayRef,
     dtype: ColDType,
     zstd_level: i32,
+) -> Result<EncodedPage> {
+    let mut scratch = PageEncodeScratch::default();
+    encode_column_page_with_scratch(array, dtype, zstd_level, &mut scratch)
+}
+
+pub(super) fn encode_column_page_with_scratch(
+    array: &ArrayRef,
+    dtype: ColDType,
+    zstd_level: i32,
+    scratch: &mut PageEncodeScratch,
 ) -> Result<EncodedPage> {
     let n = array.len();
     let null_count = array.null_count();
@@ -502,32 +582,27 @@ pub fn encode_column_page(
         .map_err(|_| VixError::Malformed(format!("v4 page rows {n} exceeds u16::MAX")))?;
 
     if non_null == 0 {
-        return Ok(EncodedPage {
-            bytes: Vec::new(),
-            raw_len: 0,
-            codec: PageCodec::AllNull,
-            non_null_count: 0,
-            min: None,
-            max: None,
-        });
+        return Ok(EncodedPage::all_null());
     }
 
     // Sparse wrapper when < 5% of rows are non-null and n >= 256.
     if n >= 256 && non_null * SPARSE_DENSITY_DEN < n * SPARSE_DENSITY_NUM {
-        return encode_sparse_page(array, dtype, zstd_level, non_null_u16);
+        return encode_sparse_page(array, dtype, zstd_level, non_null_u16, scratch);
     }
 
     match dtype {
-        ColDType::Int64 | ColDType::Int32 => encode_i64_page(array, dtype, zstd_level, non_null_u16),
+        ColDType::Int64 | ColDType::Int32 => {
+            encode_i64_page(array, dtype, zstd_level, non_null_u16, scratch)
+        }
         ColDType::UInt64 | ColDType::UInt32 => {
-            encode_u64_page(array, dtype, zstd_level, non_null_u16)
+            encode_u64_page(array, dtype, zstd_level, non_null_u16, scratch)
         }
         ColDType::Float64 | ColDType::Float32 => {
-            encode_f64_page(array, dtype, zstd_level, non_null_u16)
+            encode_f64_page(array, dtype, zstd_level, non_null_u16, scratch)
         }
         ColDType::Boolean => encode_bool_page(array, non_null_u16),
-        ColDType::Utf8 => encode_utf8_page(array, zstd_level, non_null_u16),
-        ColDType::Binary => encode_binary_page(array, zstd_level, non_null_u16),
+        ColDType::Utf8 => encode_utf8_page(array, zstd_level, non_null_u16, scratch),
+        ColDType::Binary => encode_binary_page(array, zstd_level, non_null_u16, scratch),
     }
 }
 
@@ -536,6 +611,7 @@ fn encode_sparse_page(
     dtype: ColDType,
     zstd_level: i32,
     non_null_u16: u16,
+    scratch: &mut PageEncodeScratch,
 ) -> Result<EncodedPage> {
     let n = array.len();
     let mut indices = Vec::with_capacity(non_null_u16 as usize);
@@ -549,7 +625,7 @@ fn encode_sparse_page(
         .map_err(|e| VixError::Writer(format!("v4 sparse take: {e}")))?;
     // Encode the dense non-null values using the normal page encoder (never recurses
     // because null_count == 0).
-    let inner = encode_column_page(&compact, dtype, zstd_level)?;
+    let inner = encode_column_page_with_scratch(&compact, dtype, zstd_level, scratch)?;
     let mut out = Vec::with_capacity(8 + indices.len() * 2 + inner.bytes.len());
     out.extend_from_slice(&(indices.len() as u32).to_le_bytes());
     out.push(inner.codec as u8);
@@ -604,6 +680,7 @@ fn encode_i64_page(
     dtype: ColDType,
     zstd_level: i32,
     non_null_u16: u16,
+    scratch: &mut PageEncodeScratch,
 ) -> Result<EncodedPage> {
     let n = array.len();
     let vals = extract_i64_values(array)?;
@@ -712,6 +789,7 @@ fn encode_i64_page(
         non_null_u16,
         Some(StatScalar::I64(min_v)),
         Some(StatScalar::I64(max_v)),
+        scratch,
     )
 }
 
@@ -720,6 +798,7 @@ fn encode_u64_page(
     _dtype: ColDType,
     zstd_level: i32,
     non_null_u16: u16,
+    scratch: &mut PageEncodeScratch,
 ) -> Result<EncodedPage> {
     let n = array.len();
     let mut vals = vec![0u64; n];
@@ -804,6 +883,7 @@ fn encode_u64_page(
         non_null_u16,
         Some(StatScalar::U64(min_v)),
         Some(StatScalar::U64(max_v)),
+        scratch,
     )
 }
 
@@ -812,6 +892,7 @@ fn encode_f64_page(
     _dtype: ColDType,
     zstd_level: i32,
     non_null_u16: u16,
+    scratch: &mut PageEncodeScratch,
 ) -> Result<EncodedPage> {
     let n = array.len();
     let mut vals = vec![0.0f64; n];
@@ -880,6 +961,7 @@ fn encode_f64_page(
         non_null_u16,
         min_v.map(StatScalar::F64),
         max_v.map(StatScalar::F64),
+        scratch,
     )
 }
 
@@ -950,7 +1032,12 @@ fn get_str_value(array: &ArrayRef, i: usize) -> Option<&str> {
     }
 }
 
-fn encode_utf8_page(array: &ArrayRef, zstd_level: i32, non_null_u16: u16) -> Result<EncodedPage> {
+fn encode_utf8_page(
+    array: &ArrayRef,
+    zstd_level: i32,
+    non_null_u16: u16,
+    scratch: &mut PageEncodeScratch,
+) -> Result<EncodedPage> {
     let n = array.len();
     let mut min_s: Option<&str> = None;
     let mut max_s: Option<&str> = None;
@@ -1024,11 +1111,13 @@ fn encode_utf8_page(array: &ArrayRef, zstd_level: i32, non_null_u16: u16) -> Res
 
         // Compress dictionary payload with zstd-1 only if > 4 KiB and it shrinks >= 15%.
         let (dict_compressed, dict_bytes) = if dict_raw.len() > 4096 {
-            let c = zstd::bulk::compress(&dict_raw, zstd_level)
-                .map_err(|e| VixError::Writer(format!("v4 dict zstd: {e}")))?;
-            if c.len() * 100 < dict_raw.len() * 85 {
+            let c_slice = compress_zstd_into_scratch(&dict_raw, zstd_level, scratch)?;
+            if c_slice.len() * 100 < dict_raw.len() * 85 {
+                let c = c_slice.to_vec();
+                finish_zstd_scratch(scratch);
                 (true, c)
             } else {
+                finish_zstd_scratch(scratch);
                 (false, dict_raw.clone())
             }
         } else {
@@ -1075,8 +1164,7 @@ fn encode_utf8_page(array: &ArrayRef, zstd_level: i32, non_null_u16: u16) -> Res
         }
     }
     let packed_len = packed.len() as u32;
-    let compressed = zstd::bulk::compress(&packed, zstd_level)
-        .map_err(|e| VixError::Writer(format!("v4 utf8 zstd1: {e}")))?;
+    let compressed = compress_zstd(&packed, zstd_level, scratch)?;
     Ok(EncodedPage {
         bytes: compressed,
         raw_len: packed_len,
@@ -1087,7 +1175,12 @@ fn encode_utf8_page(array: &ArrayRef, zstd_level: i32, non_null_u16: u16) -> Res
     })
 }
 
-fn encode_binary_page(array: &ArrayRef, zstd_level: i32, non_null_u16: u16) -> Result<EncodedPage> {
+fn encode_binary_page(
+    array: &ArrayRef,
+    zstd_level: i32,
+    non_null_u16: u16,
+    scratch: &mut PageEncodeScratch,
+) -> Result<EncodedPage> {
     let n = array.len();
     let get_bin = |i: usize| -> Option<&[u8]> {
         if array.is_null(i) {
@@ -1126,8 +1219,7 @@ fn encode_binary_page(array: &ArrayRef, zstd_level: i32, non_null_u16: u16) -> R
         }
     }
     let raw_len = packed.len() as u32;
-    let compressed = zstd::bulk::compress(&packed, zstd_level)
-        .map_err(|e| VixError::Writer(format!("v4 binary zstd1: {e}")))?;
+    let compressed = compress_zstd(&packed, zstd_level, scratch)?;
     Ok(EncodedPage {
         bytes: compressed,
         raw_len,
@@ -1145,12 +1237,14 @@ fn finish_plain_or_zstd1(
     non_null_u16: u16,
     min: Option<StatScalar>,
     max: Option<StatScalar>,
+    scratch: &mut PageEncodeScratch,
 ) -> Result<EncodedPage> {
     // Only zstd-1 compress numeric plain pages if they shrink meaningfully (>= 25%),
     // otherwise keep Plain for zero-CPU direct decode!
-    let compressed = zstd::bulk::compress(&raw_buf, zstd_level)
-        .map_err(|e| VixError::Writer(format!("v4 zstd1: {e}")))?;
-    if compressed.len() * 100 < raw_buf.len() * 75 {
+    let comp_slice = compress_zstd_into_scratch(&raw_buf, zstd_level, scratch)?;
+    if comp_slice.len() * 100 < raw_buf.len() * 75 {
+        let compressed = comp_slice.to_vec();
+        finish_zstd_scratch(scratch);
         Ok(EncodedPage {
             bytes: compressed,
             raw_len: raw_buf.len() as u32,
@@ -1160,6 +1254,7 @@ fn finish_plain_or_zstd1(
             max,
         })
     } else {
+        finish_zstd_scratch(scratch);
         Ok(EncodedPage {
             bytes: raw_buf,
             raw_len,

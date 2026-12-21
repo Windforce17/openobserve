@@ -80,6 +80,9 @@ pub const TARGET_SOURCE_BLOCK_RAW_BYTES: usize = 48 * 1024;
 
 /// Pages per column-major stripe (64 * 8,192 = 524,288 rows).
 pub const DEFAULT_STRIPE_PAGES: usize = 64;
+/// Default cap on encoded column-page bytes retained per stripe (256 MiB) to bound
+/// writer peak memory on dense/incompressible wide schemas (`0` = disabled).
+pub const DEFAULT_STRIPE_MAX_ENCODED_BYTES: usize = 256 * 1024 * 1024;
 /// Default zstd compression level for v4 (zstd-1: fast multi-core decode that
 /// saturates EBS/S3 while preserving ~12x ratio).
 pub const DEFAULT_ZSTD_LEVEL: i32 = 1;

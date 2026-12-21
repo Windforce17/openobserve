@@ -201,7 +201,7 @@ impl StatScalar {
         false
     }
 
-    fn heap_bytes(&self) -> usize {
+    pub(super) fn heap_bytes(&self) -> usize {
         match self {
             Self::Str(s) => s.capacity(),
             _ => 0,

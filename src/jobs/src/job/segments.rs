@@ -1253,12 +1253,12 @@ async fn process_claim(claim: &[SegmentMeta], node: &str) -> Result<BatchStats, 
             )?;
             let build_bytes = if streaming_core {
                 // Input batches are already accounted in `claim_reservation`;
-                // streaming index-sort only holds 4 x 8,192-row slices + stripe
-                // encode buffers in flight. Avoid over-charging tiny streams.
-                (chunk.decoded_bytes / 2)
-                    .max(chunk.decoded_bytes.min(4 * 1024 * 1024))
-                    .min(128 * 1024 * 1024)
-                    .max(1)
+                // streaming index-sort + page-streaming VixV4Writer hold at most
+                // `STREAMING_INFLIGHT_SLICES` (2 channel + 1 producer + 1 writer page)
+                // expanded 8,192-row union slices in flight. Account for wide-schema
+                // slice expansion from `chunk.padded_bytes` without over-charging tiny streams.
+                let chunk_rows: usize = chunk.batches.iter().map(RecordBatch::num_rows).sum();
+                streaming_core_build_bytes(chunk.decoded_bytes, chunk.padded_bytes, chunk_rows)
             } else {
                 chunk.padded_bytes
             };
@@ -2573,6 +2573,33 @@ async fn build_stream_files(
 ///    columns absent from the slice's active groups via O(1) shared null Arcs)
 ///    directly into `core_writer::write_core_file_from_sorted_stream`.
 const STREAMING_SLICE_ROWS: usize = 8_192;
+/// Bounded channel depth between the narrow-slice producer and `VixV4Writer`.
+/// Matches `core_writer::write_core_file_from_sorted_batch_with_caps` (`2`) so
+/// at most 4 expanded union slices (2 queued + 1 producing + 1 encoding) are live.
+const STREAMING_SLICE_CHANNEL_CAP: usize = 2;
+const STREAMING_INFLIGHT_SLICES: usize = STREAMING_SLICE_CHANNEL_CAP + 2;
+
+/// Working-set reservation for one streaming core `.vix` L0 build against
+/// `BUILD_MEMORY_BUDGET`: covers both ordinary narrow build overhead and the
+/// bounded in-flight expanded union slices (`STREAMING_INFLIGHT_SLICES` x 8,192 rows).
+fn streaming_core_build_bytes(
+    decoded_bytes: usize,
+    padded_bytes: usize,
+    chunk_rows: usize,
+) -> usize {
+    let inflight_slice_bytes = if chunk_rows == 0 {
+        0
+    } else {
+        let inflight_rows =
+            chunk_rows.min(STREAMING_SLICE_ROWS.saturating_mul(STREAMING_INFLIGHT_SLICES));
+        ((padded_bytes as u128 * inflight_rows as u128) / chunk_rows as u128) as usize
+    };
+    (decoded_bytes / 2)
+        .max(decoded_bytes.min(4 * 1024 * 1024))
+        .min(128 * 1024 * 1024)
+        .max(inflight_slice_bytes)
+        .max(1)
+}
 
 /// One narrow schema group whose own columns have already been cast to match
 /// `union` data types, with missing columns omitted (zero null-padding in RAM).
@@ -2958,7 +2985,7 @@ async fn build_stream_files_core_streaming(
             ..Default::default()
         };
 
-        let (tx, rx) = tokio::sync::mpsc::channel::<RecordBatch>(4);
+        let (tx, rx) = tokio::sync::mpsc::channel::<RecordBatch>(STREAMING_SLICE_CHANNEL_CAP);
         let prod_union = Arc::clone(&union);
         let prod_groups = Arc::clone(&narrow_groups);
         let prod_index = Arc::clone(&row_index);
@@ -5975,5 +6002,26 @@ mod tests {
         );
         assert_eq!(old_res.stats.row_count, (GROUPS * ROWS_PER_GROUP) as u64);
         assert_eq!(new_res.files[0].file.meta.records, (GROUPS * ROWS_PER_GROUP) as i64);
+    }
+
+    #[test]
+    fn test_streaming_core_build_bytes_accounts_for_wide_inflight_slices() {
+        const MIB: usize = 1024 * 1024;
+        // Narrow 44 MiB stream (524,288 rows): stays bounded at decoded/2 (~22 MiB).
+        assert_eq!(
+            streaming_core_build_bytes(44 * MIB, 44 * MIB, 524_288),
+            22 * MIB
+        );
+        // Tiny stream (100 KiB decoded, 200 KiB padded, 1,000 rows): no over-charge.
+        assert_eq!(
+            streaming_core_build_bytes(100 * 1024, 200 * 1024, 1_000),
+            200 * 1024
+        );
+        // Wide interleaved stream (44 MiB narrow -> 4 GiB padded across 524,288 rows):
+        // reserves 4 in-flight 8,192-row expanded slices (256 MiB) instead of 22 MiB.
+        assert_eq!(
+            streaming_core_build_bytes(44 * MIB, 4 * 1024 * MIB, 524_288),
+            256 * MIB
+        );
     }
 }

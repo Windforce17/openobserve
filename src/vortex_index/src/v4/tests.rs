@@ -3547,3 +3547,526 @@ fn v4_demote_releases_shared_handle_page_meta_heap_bytes_and_lazy_field_lookup()
     let after_demote = rdr.read_docs_columns_rows(&["service"], &[10]).unwrap();
     assert_eq!(after_demote.num_rows(), 1);
 }
+
+#[test]
+fn v4_streaming_page_encode_unaligned_batches_and_threads_byte_identical() {
+    use arrow::array::{ArrayRef, BinaryArray};
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
+        Field::new("i64_for", DataType::Int64, true),
+        Field::new("i64_sparse", DataType::Int64, true),
+        Field::new("i64_all_null", DataType::Int64, true),
+        Field::new("u64_col", DataType::UInt64, true),
+        Field::new("f64_plain", DataType::Float64, true),
+        Field::new("f64_zstd", DataType::Float64, true),
+        Field::new("bool_col", DataType::Boolean, true),
+        Field::new("utf8_dict", DataType::Utf8, true),
+        Field::new("utf8_high", DataType::Utf8, true),
+        Field::new("bin_col", DataType::Binary, true),
+    ]));
+
+    let total_rows = 2_317usize; // 4 full pages of 512 + 1 partial tail page of 269
+    let page_rows = 512usize;
+    let mut state = 0x1234_5678_9abc_def0u64;
+    let mut next_u64 = || -> u64 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+
+    let ts: Vec<i64> = (0..total_rows).map(|r| 1_700_000_000 - r as i64).collect();
+    let i64_for: Vec<Option<i64>> = (0..total_rows)
+        .map(|r| (r % 13 != 0).then_some(200 + (r % 7) as i64))
+        .collect();
+    let i64_sparse: Vec<Option<i64>> = (0..total_rows)
+        .map(|r| (r % 100 == 7).then_some((r as i64) * 19))
+        .collect();
+    let i64_all_null: Vec<Option<i64>> = vec![None; total_rows];
+    let u64_col: Vec<Option<u64>> = (0..total_rows)
+        .map(|r| Some((i64::MAX as u64) + (r % 1024) as u64))
+        .collect();
+    let f64_plain: Vec<Option<f64>> = (0..total_rows)
+        .map(|_| Some(f64::from_bits((next_u64() & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000)))
+        .collect();
+    let f64_zstd: Vec<Option<f64>> = (0..total_rows)
+        .map(|r| Some(((r % 16) as f64) * 0.5))
+        .collect();
+    let bool_col: Vec<Option<bool>> = (0..total_rows)
+        .map(|r| (r % 11 != 0).then_some(r % 3 == 0))
+        .collect();
+    let utf8_dict: Vec<Option<String>> = (0..total_rows)
+        .map(|r| (r % 19 != 0).then(|| format!("svc-{:02}", r % 12)))
+        .collect();
+    let utf8_high: Vec<Option<String>> = (0..total_rows)
+        .map(|r| Some(format!("req-{r:05}-{:016x}", next_u64())))
+        .collect();
+    let bin_vals: Vec<Option<Vec<u8>>> = (0..total_rows)
+        .map(|r| (r % 5 != 0).then(|| format!("bin-{r:04}").into_bytes()))
+        .collect();
+    let bin_arr = BinaryArray::from_iter(bin_vals.iter().map(|v| v.as_deref()));
+
+    let full_batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(ts.clone())) as ArrayRef,
+            Arc::new(Int64Array::from(i64_for)),
+            Arc::new(Int64Array::from(i64_sparse)),
+            Arc::new(Int64Array::from(i64_all_null)),
+            Arc::new(UInt64Array::from(u64_col)),
+            Arc::new(Float64Array::from(f64_plain)),
+            Arc::new(Float64Array::from(f64_zstd)),
+            Arc::new(BooleanArray::from(bool_col)),
+            Arc::new(StringArray::from(utf8_dict)),
+            Arc::new(StringArray::from(utf8_high)),
+            Arc::new(bin_arr),
+        ],
+    )
+    .unwrap();
+    let sources: Vec<String> = (0..total_rows)
+        .map(|r| format!(r#"{{"row":{r},"svc":"svc-{:02}"}}"#, r % 12))
+        .collect();
+    let originals: Vec<String> = (0..total_rows)
+        .map(|r| format!("orig-line-{r}"))
+        .collect();
+
+    // Verify reusable `PageEncodeScratch` matches fresh `encode_column_page` byte-for-byte.
+    let mut scratch = super::codec::PageEncodeScratch::default();
+    for (idx, field) in schema.fields().iter().enumerate() {
+        let dtype = super::meta::ColDType::from_arrow(field.data_type()).unwrap();
+        let page_slice = full_batch.column(idx).slice(0, page_rows);
+        let fresh = super::codec::encode_column_page(&page_slice, dtype, 1).unwrap();
+        let reused =
+            super::codec::encode_column_page_with_scratch(&page_slice, dtype, 1, &mut scratch)
+                .unwrap();
+        assert_eq!(fresh.codec, reused.codec);
+        assert_eq!(fresh.bytes, reused.bytes);
+        assert_eq!(fresh.raw_len, reused.raw_len);
+        assert_eq!(fresh.non_null_count, reused.non_null_count);
+        assert_eq!(fresh.min, reused.min);
+        assert_eq!(fresh.max, reused.max);
+    }
+
+    // A: Single monolithic batch, 1 encode thread.
+    let opts_1t = VixV4WriteOptions {
+        page_rows,
+        stripe_pages: 2,
+        source_block_rows: 64,
+        encode_threads: 1,
+        ..Default::default()
+    };
+    let mut w_mono = VixV4Writer::new(&schema, opts_1t, true).unwrap();
+    w_mono
+        .push_batch(full_batch.clone(), sources.clone(), Some(originals.clone()))
+        .unwrap();
+    let fin_mono = w_mono.finish().unwrap();
+    assert_eq!(fin_mono.stripe_count, 3);
+    let bytes_mono = fin_mono.output.to_bytes().unwrap();
+
+    // B: Odd unaligned slices via `push_batch_with_source_array`, 4 encode threads.
+    let opts_4t = VixV4WriteOptions {
+        page_rows,
+        stripe_pages: 2,
+        source_block_rows: 64,
+        encode_threads: 4,
+        ..Default::default()
+    };
+    let mut w_unaligned = VixV4Writer::new(&schema, opts_4t.clone(), true).unwrap();
+    let chunk_sizes = [1usize, 137, 512, 300, 777, 17, 573];
+    assert_eq!(chunk_sizes.iter().sum::<usize>(), total_rows);
+    let mut pos = 0usize;
+    for &sz in &chunk_sizes {
+        let sub = full_batch.slice(pos, sz);
+        let sub_src = StringArray::from(sources[pos..pos + sz].to_vec());
+        let sub_orig = StringArray::from(originals[pos..pos + sz].to_vec());
+        w_unaligned
+            .push_batch_with_source_array(sub, &sub_src, Some(&sub_orig))
+            .unwrap();
+        assert!(
+            w_unaligned.staged_unencoded_rows() < page_rows,
+            "unencoded buffer must never retain >= 1 full page"
+        );
+        pos += sz;
+    }
+    let bytes_unaligned = w_unaligned.finish().unwrap().output.to_bytes().unwrap();
+    assert_eq!(
+        bytes_mono, bytes_unaligned,
+        "unaligned 4-thread streaming v4 write must be byte-identical to monolithic 1-thread write"
+    );
+
+    // C: Page-aligned slices via `push_batch`, 4 encode threads.
+    let mut w_aligned = VixV4Writer::new(&schema, opts_4t, true).unwrap();
+    let mut off = 0usize;
+    while off < total_rows {
+        let take = page_rows.min(total_rows - off);
+        w_aligned
+            .push_batch(
+                full_batch.slice(off, take),
+                sources[off..off + take].to_vec(),
+                Some(originals[off..off + take].to_vec()),
+            )
+            .unwrap();
+        if take == page_rows {
+            assert_eq!(
+                w_aligned.staged_unencoded_rows(),
+                0,
+                "aligned full-page push must encode and drop raw batch immediately"
+            );
+        }
+        off += take;
+    }
+    let bytes_aligned = w_aligned.finish().unwrap().output.to_bytes().unwrap();
+    assert_eq!(
+        bytes_mono, bytes_aligned,
+        "aligned 4-thread streaming v4 write must be byte-identical"
+    );
+
+    // Verify full readback including `_timestamp`, `_source`, `_original`, and analytical columns.
+    let reader = VixDocsV4::open(Bytes::from(bytes_unaligned)).unwrap();
+    assert_eq!(reader.row_count(), total_rows as u64);
+    assert_eq!(reader.page_count(), 5);
+    let orig_rows: usize = (0..reader.meta().stripes.len())
+        .flat_map(|sid| reader.stripe_original_blocks(sid).unwrap())
+        .map(|b| usize::from(b.row_count))
+        .sum();
+    assert_eq!(orig_rows, total_rows);
+    let mut got_rows = 0usize;
+    reader
+        .scan_page_range_with_filter(
+            0..reader.page_count(),
+            &[
+                TIMESTAMP_COL_NAME,
+                "i64_sparse",
+                "utf8_high",
+                SOURCE_COL_NAME,
+            ],
+            None,
+            None,
+            &[],
+            &[],
+            None,
+            &VixV4ScanOptions {
+                utf8_as_view: false,
+                ..Default::default()
+            },
+            &mut |batch| {
+                let ts_a = batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+                let sp_a = batch.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+                let src_a = batch.column(3).as_any().downcast_ref::<StringArray>().unwrap();
+                for i in 0..batch.num_rows() {
+                    let r = got_rows + i;
+                    assert_eq!(ts_a.value(i), ts[r]);
+                    if r % 100 == 7 {
+                        assert!(!sp_a.is_null(i));
+                        assert_eq!(sp_a.value(i), (r as i64) * 19);
+                    } else {
+                        assert!(sp_a.is_null(i));
+                    }
+                    assert_eq!(src_a.value(i), sources[r]);
+                }
+                got_rows += batch.num_rows();
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(got_rows, total_rows);
+}
+
+#[test]
+fn v4_streaming_wide_sparse_interleaved_keeps_memory_bounded_and_single_stripe() {
+    use arrow::{
+        array::ArrayRef,
+        buffer::{BooleanBuffer, MutableBuffer, NullBuffer, ScalarBuffer},
+    };
+
+    // 100 interleaved schemas x 10 Int64 cols = 1,000 analytical cols, 16 pages x 1,024 rows.
+    // Expanded dense value slots across 16 pages would be 128 MiB; streaming page-by-page
+    // encoding immediately compresses each 1%-density page with `PageCodec::Sparse`.
+    const N_GROUPS: usize = 100;
+    const COLS_PER_GROUP: usize = 10;
+    const N_COLS: usize = N_GROUPS * COLS_PER_GROUP;
+    const PAGE_ROWS: usize = 1_024;
+    const PAGES: usize = 16;
+
+    let mut fields = Vec::with_capacity(N_COLS + 1);
+    fields.push(Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false));
+    for c in 0..N_COLS {
+        fields.push(Field::new(format!("c{c:04}"), DataType::Int64, true));
+    }
+    let schema = Arc::new(Schema::new(fields));
+    let mut writer = VixV4Writer::new(
+        &schema,
+        VixV4WriteOptions {
+            page_rows: PAGE_ROWS,
+            stripe_pages: PAGES,
+            encode_threads: 4,
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap();
+
+    let mut max_encoded_bytes = 0usize;
+    for p in 0..PAGES {
+        let base = p * PAGE_ROWS;
+        let ts: Vec<i64> = (0..PAGE_ROWS)
+            .map(|r| 2_000_000_000 - (base + r) as i64)
+            .collect();
+        let mut cols: Vec<ArrayRef> = Vec::with_capacity(N_COLS + 1);
+        cols.push(Arc::new(Int64Array::from(ts)));
+        for c in 0..N_COLS {
+            let g = c / COLS_PER_GROUP;
+            let mut vals = vec![0i64; PAGE_ROWS];
+            let mut validity = MutableBuffer::new_null(PAGE_ROWS);
+            let vslice = validity.as_slice_mut();
+            let mut r = g;
+            while r < PAGE_ROWS {
+                vals[r] = ((base + r) as i64) * 17 + c as i64;
+                arrow::util::bit_util::set_bit(vslice, r);
+                r += N_GROUPS;
+            }
+            let nulls = NullBuffer::new(BooleanBuffer::new(validity.into(), 0, PAGE_ROWS));
+            cols.push(Arc::new(Int64Array::new(
+                ScalarBuffer::from(vals),
+                Some(nulls),
+            )));
+        }
+        let batch = RecordBatch::try_new(Arc::clone(&schema), cols).unwrap();
+        let src = StringArray::from_iter_values((0..PAGE_ROWS).map(|r| format!(r#"{{"r":{}}}"#, base + r)));
+        writer
+            .push_batch_with_source_array(batch, &src, None)
+            .unwrap();
+        assert_eq!(
+            writer.staged_unencoded_rows(),
+            0,
+            "page {p}: aligned slice must not accumulate unencoded Arrow batches"
+        );
+        max_encoded_bytes = max_encoded_bytes.max(writer.stripe_encoded_bytes());
+    }
+
+    let expanded_raw_bytes = PAGES * PAGE_ROWS * N_COLS * std::mem::size_of::<i64>();
+    assert!(
+        max_encoded_bytes * 10 < expanded_raw_bytes,
+        "sparse wide stripe encoded buffer ({max_encoded_bytes} B) should be >10x smaller than raw wide stripe ({expanded_raw_bytes} B)"
+    );
+
+    let fin = writer.finish().unwrap();
+    assert_eq!(fin.stripe_count, 1, "sparse wide table must preserve single 16-page stripe");
+    assert_eq!(fin.row_count, (PAGES * PAGE_ROWS) as u64);
+
+    let reader = VixDocsV4::open(Bytes::from(fin.output.to_bytes().unwrap())).unwrap();
+    // Spot-check columns from first, middle, and last schema groups across all pages.
+    let mut rows_checked = 0usize;
+    reader
+        .scan_page_range_with_filter(
+            0..reader.page_count(),
+            &["c0000", "c0505", "c0999"],
+            None,
+            None,
+            &[],
+            &[],
+            None,
+            &VixV4ScanOptions::default(),
+            &mut |batch| {
+                let c0 = batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+                let c505 = batch.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+                let c999 = batch.column(2).as_any().downcast_ref::<Int64Array>().unwrap();
+                for i in 0..batch.num_rows() {
+                    let global_r = rows_checked + i;
+                    let local_r = global_r % PAGE_ROWS;
+                    for (arr, col_id) in [(c0, 0usize), (c505, 505usize), (c999, 999usize)] {
+                        let g = col_id / COLS_PER_GROUP;
+                        if local_r % N_GROUPS == g {
+                            assert!(!arr.is_null(i));
+                            assert_eq!(arr.value(i), (global_r as i64) * 17 + col_id as i64);
+                        } else {
+                            assert!(arr.is_null(i));
+                        }
+                    }
+                }
+                rows_checked += batch.num_rows();
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(rows_checked, PAGES * PAGE_ROWS);
+}
+
+#[test]
+fn v4_stripe_max_encoded_bytes_splits_dense_wide_table_on_page_boundaries() {
+    use arrow::array::ArrayRef;
+
+    const N_COLS: usize = 64;
+    const PAGE_ROWS: usize = 512;
+    const PAGES: usize = 8; // 8 x 256 KiB = 2 MiB of incompressible Float64 pages
+
+    let mut fields = Vec::with_capacity(N_COLS + 1);
+    fields.push(Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false));
+    for c in 0..N_COLS {
+        fields.push(Field::new(format!("f{c:02}"), DataType::Float64, false));
+    }
+    let schema = Arc::new(Schema::new(fields));
+    let mut writer = VixV4Writer::new(
+        &schema,
+        VixV4WriteOptions {
+            page_rows: PAGE_ROWS,
+            stripe_pages: 64,
+            // ~256 KiB/page encoded -> flush every 2 pages cleanly on page boundaries.
+            stripe_max_encoded_bytes: 512 * 1024,
+            encode_threads: 4,
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap();
+
+    let mut state = 0xfeed_face_cafe_babeu64;
+    let mut expected_f0 = Vec::with_capacity(PAGES * PAGE_ROWS);
+    let mut expected_flast = Vec::with_capacity(PAGES * PAGE_ROWS);
+    for p in 0..PAGES {
+        let base = p * PAGE_ROWS;
+        let ts: Vec<i64> = (0..PAGE_ROWS).map(|r| 1_000_000 - (base + r) as i64).collect();
+        let mut cols: Vec<ArrayRef> = Vec::with_capacity(N_COLS + 1);
+        cols.push(Arc::new(Int64Array::from(ts)));
+        for c in 0..N_COLS {
+            let mut vals = Vec::with_capacity(PAGE_ROWS);
+            for _ in 0..PAGE_ROWS {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let v = f64::from_bits((state & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
+                vals.push(v);
+                if c == 0 {
+                    expected_f0.push(v);
+                } else if c == N_COLS - 1 {
+                    expected_flast.push(v);
+                }
+            }
+            cols.push(Arc::new(Float64Array::from(vals)));
+        }
+        let batch = RecordBatch::try_new(Arc::clone(&schema), cols).unwrap();
+        let src = StringArray::from_iter_values((0..PAGE_ROWS).map(|r| format!(r#"{{"r":{}}}"#, base + r)));
+        writer
+            .push_batch_with_source_array(batch, &src, None)
+            .unwrap();
+    }
+
+    let fin = writer.finish().unwrap();
+    assert_eq!(fin.row_count, (PAGES * PAGE_ROWS) as u64);
+    assert_eq!(fin.stripe_count, 4, "512 KiB encoded cap should split 8 dense 256 KiB pages into 4 stripes");
+
+    let reader = VixDocsV4::open(Bytes::from(fin.output.to_bytes().unwrap())).unwrap();
+    for s in &reader.meta().stripes {
+        assert_eq!(s.page_count, 2);
+        assert_eq!(s.row_count, (2 * PAGE_ROWS) as u64);
+    }
+    let mut checked = 0usize;
+    reader
+        .scan_page_range_with_filter(
+            0..reader.page_count(),
+            &["f00", "f63"],
+            None,
+            None,
+            &[],
+            &[],
+            None,
+            &VixV4ScanOptions::default(),
+            &mut |batch| {
+                let a0 = batch.column(0).as_any().downcast_ref::<Float64Array>().unwrap();
+                let al = batch.column(1).as_any().downcast_ref::<Float64Array>().unwrap();
+                for i in 0..batch.num_rows() {
+                    assert_eq!(a0.value(i).to_bits(), expected_f0[checked + i].to_bits());
+                    assert_eq!(al.value(i).to_bits(), expected_flast[checked + i].to_bits());
+                }
+                checked += batch.num_rows();
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(checked, PAGES * PAGE_ROWS);
+}
+
+#[test]
+fn v4_writer_drop_without_finish_shuts_down_worker_pool_cleanly() {
+    use arrow::array::ArrayRef;
+
+    let mut fields = vec![Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false)];
+    for c in 0..16 {
+        fields.push(Field::new(format!("c{c:02}"), DataType::Int64, true));
+    }
+    let schema = Arc::new(Schema::new(fields));
+    let page_rows = 256usize;
+
+    for _ in 0..4 {
+        let mut writer = VixV4Writer::new(
+            &schema,
+            VixV4WriteOptions {
+                page_rows,
+                stripe_pages: 8,
+                encode_threads: 4,
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        let mut cols: Vec<ArrayRef> = Vec::with_capacity(17);
+        for c in 0..17 {
+            cols.push(Arc::new(Int64Array::from_iter_values(
+                (0..page_rows).map(|r| (r + c) as i64),
+            )));
+        }
+        let batch = RecordBatch::try_new(Arc::clone(&schema), cols).unwrap();
+        let src = StringArray::from_iter_values((0..page_rows).map(|r| format!(r#"{{"r":{r}}}"#)));
+        writer
+            .push_batch_with_source_array(batch.clone(), &src, None)
+            .unwrap();
+        writer
+            .push_batch_with_source_array(batch, &src, None)
+            .unwrap();
+        drop(writer);
+    }
+}
+
+#[test]
+fn v4_page_encode_scratch_grows_buffer_across_increasing_incompressible_pages() {
+    use arrow::array::{ArrayRef, BinaryArray};
+
+    // Reproduces the `Vec::reserve` after `clear()` trap: when a worker compresses an
+    // incompressible page of size `S` and then one of size `~1.5 * S` (`old_cap < bound < 2 * old_cap`),
+    // the reused scratch buffer must grow to at least `compress_bound(new_len)`.
+    let mut state = 0xa5a5_5a5a_1357_9bdfu64;
+    let mut make_incompressible_bin_page = |bytes_per_row: usize| -> ArrayRef {
+        let rows = 512usize;
+        let mut vals: Vec<Vec<u8>> = Vec::with_capacity(rows);
+        for _ in 0..rows {
+            let mut buf = Vec::with_capacity(bytes_per_row);
+            for _ in 0..bytes_per_row {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                buf.push((state & 0xff) as u8);
+            }
+            vals.push(buf);
+        }
+        let arr = BinaryArray::from_iter_values(vals.iter().map(Vec::as_slice));
+        Arc::new(arr) as ArrayRef
+    };
+
+    let mut scratch = super::codec::PageEncodeScratch::default();
+    for bytes_per_row in [128usize, 192, 280, 410] {
+        let arr = make_incompressible_bin_page(bytes_per_row);
+        let reused = super::codec::encode_column_page_with_scratch(
+            &arr,
+            super::meta::ColDType::Binary,
+            1,
+            &mut scratch,
+        )
+        .unwrap();
+        let fresh =
+            super::codec::encode_column_page(&arr, super::meta::ColDType::Binary, 1).unwrap();
+        assert_eq!(reused.bytes, fresh.bytes);
+        assert_eq!(reused.codec, fresh.codec);
+        assert_eq!(reused.raw_len, fresh.raw_len);
+    }
+}
