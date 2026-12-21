@@ -561,11 +561,21 @@ pub struct VixDocsV4Shared {
     v2_stripe_source_dirs: Vec<OnceLock<Arc<DecodedStripeSourceDir>>>,
     /// Lazily decoded per-column page tables (only populated for queried columns).
     page_tables_cache: RwLock<HashMap<usize, Arc<Vec<PageMeta>>>>,
-    /// Lazily fetched per-stripe 64 KiB Zstd dictionaries for `source_v4`.
+    /// Serializes cold page-table fetches/decompression per file so concurrent intra-file
+    /// slices never issue K duplicate `page_tables_v4` (v2) GETs or K duplicate `V1Zstd`
+    /// decompressions (v1). Warm hits stay lock-free on `page_tables_cache.read()`.
+    page_tables_fetch_lock: Mutex<()>,
+    /// Per-stripe lazily loaded 64 KiB Zstd dictionaries for `source_v4`.
     source_dicts: Vec<OnceLock<Arc<Vec<u8>>>>,
 }
 
 impl VixDocsV4Shared {
+    /// Number of logical pages in this Format Version 4 file.
+    #[inline]
+    pub fn page_count(&self) -> usize {
+        self.meta.zones.len()
+    }
+
     /// Approximate heap bytes retained by this cached metadata handle (for LRU budgeting).
     pub fn retained_bytes(&self) -> usize {
         let schema_bytes: usize = self.schema.get().map_or(0, |s| {
@@ -876,6 +886,7 @@ impl VixDocsV4 {
             v1_source_block_row_starts: OnceLock::new(),
             v2_stripe_source_dirs: (0..n_stripes).map(|_| OnceLock::new()).collect(),
             page_tables_cache: RwLock::new(HashMap::new()),
+            page_tables_fetch_lock: Mutex::new(()),
             source_dicts: (0..n_stripes).map(|_| OnceLock::new()).collect(),
         });
         Ok(Self { storage, shared })
@@ -1344,50 +1355,97 @@ impl VixDocsV4 {
         false
     }
 
-    /// Batch-fetch and cache page tables for multiple `META_VERSION_V2` columns in ONE
-    /// `fetch_many` RTT (0 RTT when already cached, inlined `_timestamp`, or inside `tail_bytes`!).
-    pub(super) fn preload_page_tables(&self, col_indices: &[usize]) -> Result<()> {
-        if !self.shared.meta.is_v2() || col_indices.is_empty() {
+    /// Preload and cache per-column page tables for the given logical column names (ignoring
+    /// absent/reserved columns). Called by the primary cold-open handle while `tail_bytes` is
+    /// still resident so both `META_VERSION_V1` (`V1Zstd`) and `META_VERSION_V2` (`page_tables_v4`)
+    /// warm `VixDocsV4Shared::page_tables_cache` once for all concurrent intra-file slices.
+    pub fn preload_columns_by_name(&self, names: &[&str]) -> Result<()> {
+        if names.is_empty() {
             return Ok(());
         }
-        let mut missing = Vec::new();
-        {
-            let cache = self.shared.page_tables_cache.read();
+        let mut indices = Vec::with_capacity(names.len());
+        for &name in names {
+            if let Some((idx, _)) = self.shared.meta.find_column(name)
+                && !indices.contains(&idx)
+            {
+                indices.push(idx);
+            }
+        }
+        self.preload_page_tables(&indices)
+    }
+
+    /// Batch-fetch and cache page tables for multiple columns across both `META_VERSION_V1` and
+    /// `META_VERSION_V2`, coalesced per file via `page_tables_fetch_lock` so concurrent slices
+    /// never issue duplicate `page_tables_v4` GETs (v2) or duplicate `V1Zstd` decompressions (v1).
+    pub(super) fn preload_page_tables(&self, col_indices: &[usize]) -> Result<()> {
+        if col_indices.is_empty() {
+            return Ok(());
+        }
+        let collect_missing = |cache: &HashMap<usize, Arc<Vec<PageMeta>>>| -> Vec<usize> {
+            let mut out = Vec::new();
             for &idx in col_indices {
                 if cache.contains_key(&idx) {
                     continue;
                 }
                 let col = &self.shared.meta.columns[idx];
-                if col.name.as_ref() == TIMESTAMP_COL_NAME
+                if self.shared.meta.is_v2()
+                    && col.name.as_ref() == TIMESTAMP_COL_NAME
                     && self.shared.meta.inline_ts_page_table().is_some()
                 {
                     continue;
                 }
-                if !missing.contains(&idx) {
-                    missing.push(idx);
+                if !out.contains(&idx) {
+                    out.push(idx);
                 }
             }
+            out
+        };
+
+        // Lock-free fast path when all requested column page tables are already cached.
+        {
+            let cache = self.shared.page_tables_cache.read();
+            if collect_missing(&cache).is_empty() {
+                return Ok(());
+            }
         }
+
+        let _fetch_guard = self.shared.page_tables_fetch_lock.lock();
+        let missing = {
+            let cache = self.shared.page_tables_cache.read();
+            collect_missing(&cache)
+        };
         if missing.is_empty() {
             return Ok(());
         }
-        let pt_blob = self
-            .shared
-            .page_tables_blob_range
-            .as_ref()
-            .ok_or_else(|| VixError::Malformed("v4 meta v2 missing page_tables_v4 blob".into()))?;
-        let mut ranges = Vec::with_capacity(missing.len());
-        for &idx in &missing {
-            let col = &self.shared.meta.columns[idx];
-            let s = pt_blob.start + col.page_table_offset;
-            ranges.push(s..s + u64::from(col.page_table_len));
-        }
-        let fetched = self.storage.fetch_many(ranges, 64 * 1024)?;
+
         let mut decoded = Vec::with_capacity(missing.len());
-        for (idx, raw) in missing.into_iter().zip(fetched) {
-            let col = &self.shared.meta.columns[idx];
-            let pt = decode_sparse_page_table_v2(&raw, col.page_table_raw_len, col.page_table_flags)?;
-            decoded.push((idx, Arc::new(pt)));
+        if self.shared.meta.is_v2() {
+            let pt_blob = self
+                .shared
+                .page_tables_blob_range
+                .as_ref()
+                .ok_or_else(|| {
+                    VixError::Malformed("v4 meta v2 missing page_tables_v4 blob".into())
+                })?;
+            let mut ranges = Vec::with_capacity(missing.len());
+            for &idx in &missing {
+                let col = &self.shared.meta.columns[idx];
+                let s = pt_blob.start + col.page_table_offset;
+                ranges.push(s..s + u64::from(col.page_table_len));
+            }
+            let fetched = self.storage.fetch_many(ranges, 64 * 1024)?;
+            for (idx, raw) in missing.into_iter().zip(fetched) {
+                let col = &self.shared.meta.columns[idx];
+                let pt =
+                    decode_sparse_page_table_v2(&raw, col.page_table_raw_len, col.page_table_flags)?;
+                decoded.push((idx, Arc::new(pt)));
+            }
+        } else {
+            for idx in missing {
+                let col = &self.shared.meta.columns[idx];
+                let pt = self.shared.meta.decode_page_table(col)?;
+                decoded.push((idx, Arc::new(pt)));
+            }
         }
         let mut cache = self.shared.page_tables_cache.write();
         for (idx, pt) in decoded {
@@ -1396,8 +1454,12 @@ impl VixDocsV4 {
         Ok(())
     }
 
-    /// Lazily load and cache one column's per-page table.
+    /// Lazily load and cache one column's per-page table (coalesced under `page_tables_fetch_lock`).
     pub(super) fn get_page_table(&self, col_idx: usize) -> Result<Arc<Vec<PageMeta>>> {
+        if let Some(pt) = self.shared.page_tables_cache.read().get(&col_idx) {
+            return Ok(Arc::clone(pt));
+        }
+        let _fetch_guard = self.shared.page_tables_fetch_lock.lock();
         if let Some(pt) = self.shared.page_tables_cache.read().get(&col_idx) {
             return Ok(Arc::clone(pt));
         }

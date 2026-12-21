@@ -1025,7 +1025,10 @@ fn apply_pushdowns_and_optimizations(
         );
     }
 
-    physical_plan = search::datafusion::v4_partial_agg::push_v4_partial_agg(physical_plan)
+    physical_plan = search::datafusion::v4_partial_agg::push_v4_partial_agg_with_target_partitions(
+        physical_plan,
+        ctx.state().config().target_partitions(),
+    )
         .map_err(|e| {
             log::error!("[trace_id {trace_id}] flight->search: v4 partial agg pushdown error: {e}");
             e

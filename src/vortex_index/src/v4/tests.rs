@@ -4070,3 +4070,88 @@ fn v4_page_encode_scratch_grows_buffer_across_increasing_incompressible_pages() 
         assert_eq!(reused.raw_len, fresh.raw_len);
     }
 }
+
+#[test]
+fn v4_concurrent_page_table_preload_coalesces_v1_and_v2() {
+    let n = 16_384usize;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
+        Field::new("svc", DataType::Utf8, true),
+        Field::new("status", DataType::Utf8, true),
+        Field::new("dur", DataType::Int64, true),
+    ]));
+    let ts: Vec<i64> = (0..n).map(|i| 1_796_500_000_000_000 - i as i64).collect();
+    let svc: Vec<String> = (0..n).map(|i| format!("svc-{}", i % 16)).collect();
+    let status: Vec<String> = (0..n)
+        .map(|i| if i % 5 == 0 { "ERROR" } else { "OK" }.to_string())
+        .collect();
+    let dur: Vec<i64> = (0..n).map(|i| (i * 31 % 10_000) as i64).collect();
+    let src: Vec<String> = (0..n).map(|i| format!("{{\"id\":{i}}}")).collect();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(ts)),
+            Arc::new(StringArray::from(svc)),
+            Arc::new(StringArray::from(status)),
+            Arc::new(Int64Array::from(dur)),
+        ],
+    )
+    .unwrap();
+
+    for meta_version in [META_VERSION_V1, META_VERSION_V2] {
+        let mut w = VixV4Writer::new(
+            &schema,
+            VixV4WriteOptions {
+                page_rows: 1024,
+                meta_version,
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        w.push_batch(batch.clone(), src.clone(), None).unwrap();
+        let data = Bytes::from(w.finish().unwrap().output.to_bytes().unwrap());
+
+        // Open once, detach `shared` (empty `tail_bytes` on rebound handles so v2 MUST fetch
+        // `page_tables_v4` from the range source).
+        let open_src = CountingRangeSource::new(data.clone());
+        let opener =
+            VixDocsV4::open_ranged(Arc::clone(&open_src) as Arc<dyn VixRangeSource>).unwrap();
+        assert_eq!(opener.meta().meta_version, meta_version);
+        let shared = opener.shared();
+
+        // Race 8 concurrent threads calling `preload_columns_by_name` on the cold `shared`.
+        let rebound_src = CountingRangeSource::new(data);
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let sh = Arc::clone(&shared);
+                let src_c = Arc::clone(&rebound_src);
+                let bar = Arc::clone(&barrier);
+                handles.push(s.spawn(move || {
+                    let r = VixDocsV4::from_shared(sh, src_c as Arc<dyn VixRangeSource>);
+                    bar.wait();
+                    r.preload_columns_by_name(&["svc", "status", "dur", "missing_col"])
+                        .unwrap();
+                    assert_eq!(r.page_count(), 16);
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+        let fetches = rebound_src.fetches();
+        if meta_version == META_VERSION_V2 {
+            assert_eq!(
+                fetches, 1,
+                "8 concurrent MetaV4 v2 slices must coalesce into exactly 1 page_tables_v4 fetch (got {fetches})"
+            );
+        } else {
+            assert_eq!(
+                fetches, 0,
+                "MetaV4 v1 page tables are inline and must incur 0 extra fetches (got {fetches})"
+            );
+        }
+    }
+}

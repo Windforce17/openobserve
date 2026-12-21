@@ -114,15 +114,73 @@ pub struct VixScanSelection {
     pub native_predicate: config::meta::stream::NativePredicateStrategy,
 }
 
+/// Minimum pages assigned to a single intra-file Format Version 4 slice so tiny files
+/// do not fragment across partitions.
+pub const MIN_PAGES_PER_V4_SLICE: usize = 4;
+
 /// Optional per-partition Format Version 4 scan slice attached to a [`PartitionedFile`].
 /// Enables intra-file page-range parallelism across DataFusion partitions, zero-RTT
 /// sharing of an already-opened [`vortex_index::VixDocsV4`] handle from `vix_search`,
 /// and whole-page SIMD substring pre-filtering before Arrow materialization.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct VixV4ScanSlice {
     pub page_range: Option<std::ops::Range<usize>>,
+    /// Deferred `(slice_idx, num_slices)` partitioning resolved against `v4.page_count()`
+    /// when `page_range` is `None` (e.g. cold files not yet in `V4_DOCS_CACHE` at plan time).
+    pub logical_slice: Option<(usize, usize)>,
     pub str_predicates: Vec<vortex_index::VixV4StrPredicate>,
     pub preopened: Option<Arc<vortex_index::VixDocsV4>>,
+}
+
+impl VixV4ScanSlice {
+    /// True for the single primary slice responsible for whole-file fallback (non-v4 files,
+    /// schema-evolution fallback, and stale-row cleanup) when a file is split across partitions.
+    #[inline]
+    pub fn is_primary_slice(&self) -> bool {
+        if let Some((idx, _)) = self.logical_slice {
+            idx == 0
+        } else if let Some(ref r) = self.page_range {
+            r.start == 0
+        } else {
+            true
+        }
+    }
+
+    /// Resolve this slice's disjoint page range for a Format Version 4 file with `total_pages`.
+    pub fn resolve_page_range(&self, total_pages: usize) -> std::ops::Range<usize> {
+        if let Some(ref r) = self.page_range {
+            let end = r.end.min(total_pages);
+            let start = r.start.min(end);
+            start..end
+        } else if let Some((idx, total)) = self.logical_slice
+            && total > 1
+        {
+            compute_v4_slice_page_range(total_pages, idx, total)
+        } else {
+            0..total_pages
+        }
+    }
+}
+
+/// Evenly partition `0..total_pages` into up to `num_slices` contiguous, disjoint page ranges
+/// while keeping each active slice at least [`MIN_PAGES_PER_V4_SLICE`] pages.
+pub(crate) fn compute_v4_slice_page_range(
+    total_pages: usize,
+    slice_idx: usize,
+    num_slices: usize,
+) -> std::ops::Range<usize> {
+    if total_pages == 0 || num_slices == 0 {
+        return 0..0;
+    }
+    let active = (total_pages / MIN_PAGES_PER_V4_SLICE).clamp(1, num_slices);
+    if slice_idx >= active {
+        return 0..0;
+    }
+    let base = total_pages / active;
+    let rem = total_pages % active;
+    let start = slice_idx * base + slice_idx.min(rem);
+    let end = start + base + usize::from(slice_idx < rem);
+    start..end
 }
 
 /// DataFusion [`FileFormat`] for core `.vix` files.
@@ -1909,8 +1967,9 @@ impl VixCoreOpener {
                             }
                             let page_range = v4_slice
                                 .as_ref()
-                                .and_then(|s| s.page_range.clone())
-                                .unwrap_or(0..v4.page_count());
+                                .map_or(0..v4.page_count(), |s| {
+                                    s.resolve_page_range(v4.page_count())
+                                });
                             // Emit `DataType::Utf8` directly whenever `projected_schema` does not
                             // request `Utf8View`, avoiding `LogicalProjectionPlan`'s
                             // `CastExpr(Utf8View -> Utf8)` string copy across billions of rows.

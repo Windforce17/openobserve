@@ -18,6 +18,7 @@
 //!   partition's partial-state stream.
 
 use std::{
+    collections::HashMap,
     fmt,
     sync::Arc,
     time::Instant,
@@ -72,17 +73,54 @@ use vortex_index::{
 use super::{
     udaf::shared_percentile::{self, SharedPercentiles},
     vix_format::{
-        VixCoreSource, VixScanSelection, VixV4ScanSlice, docs_range_source,
-        error_text_is_not_found, file_provably_skippable, get_cached_v4_docs, put_cached_v4_docs,
-        spawn_stale_row_cleanup, stale_row_cleanup_key,
+        MIN_PAGES_PER_V4_SLICE, VixCoreSource, VixScanSelection, VixV4ScanSlice,
+        compute_v4_slice_page_range, docs_range_source, error_text_is_not_found,
+        file_provably_skippable, get_cached_v4_docs, put_cached_v4_docs, spawn_stale_row_cleanup,
+        stale_row_cleanup_key,
     },
     vortex_support::VORTEX_RUNTIME,
 };
-use crate::vix::source::{FetchStats, ReadOperation};
+use crate::vix::source::{FetchStats, ReadOperation, VixReadMode, vix_read_mode};
+
+/// Minimum compressed object bytes per intra-file slice when splitting `.vix` v4 files
+/// across `V4PartialAggExec` partitions (avoids over-fragmenting small files).
+const MIN_BYTES_PER_V4_SLICE: u64 = 2 * 1024 * 1024;
+
+#[derive(Clone)]
+enum CoalescedOpen {
+    V4(Arc<vortex_index::VixDocsV4Shared>),
+    NonV4,
+}
+
+type SharedOpenMap = Arc<
+    parking_lot::Mutex<
+        HashMap<(String, u64), Arc<parking_lot::Mutex<Option<CoalescedOpen>>>>,
+    >,
+>;
 
 /// Physical optimizer pass for follower plans (invoked after `ProjectionPushdown` and
 /// `aggregate_optimize_rewrite`).
 pub fn push_v4_partial_agg(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+    push_v4_partial_agg_with_options(plan, None, true)
+}
+
+/// Variant of [`push_v4_partial_agg`] that accepts an explicit DataFusion `target_partitions`
+/// budget so single/few-file v4 scans can split across cores even when no `RoundRobinBatch`
+/// repartition sits below `AggregateExec(Partial)`.
+pub fn push_v4_partial_agg_with_target_partitions(
+    plan: Arc<dyn ExecutionPlan>,
+    target_partitions: usize,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    push_v4_partial_agg_with_options(plan, Some(target_partitions), true)
+}
+
+/// Configurable entry point (used by tests and A/B benchmarks to compare unsliced vs sliced
+/// `V4PartialAggExec` execution on identical plans).
+pub fn push_v4_partial_agg_with_options(
+    plan: Arc<dyn ExecutionPlan>,
+    target_partitions: Option<usize>,
+    enable_v4_slicing: bool,
+) -> Result<Arc<dyn ExecutionPlan>> {
     let transformed = plan.transform_up(|node| {
         let Some(agg) = node.downcast_ref::<AggregateExec>() else {
             return Ok(Transformed::no(node));
@@ -99,7 +137,13 @@ pub fn push_v4_partial_agg(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn Execu
             } else {
                 (None, agg.input())
             };
-        if let Some(rewritten) = try_rewrite_single_input(agg, after_top_proj, top_proj)? {
+        if let Some(rewritten) = try_rewrite_single_input(
+            agg,
+            after_top_proj,
+            top_proj,
+            target_partitions,
+            enable_v4_slicing,
+        )? {
             return Ok(Transformed::yes(rewritten));
         }
 
@@ -113,7 +157,13 @@ pub fn push_v4_partial_agg(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn Execu
             let mut new_children: Vec<Arc<dyn ExecutionPlan>> =
                 Vec::with_capacity(union_exec.children().len());
             for child in union_exec.children() {
-                if let Some(rewritten_child) = try_rewrite_single_input(agg, child, top_proj)? {
+                if let Some(rewritten_child) = try_rewrite_single_input(
+                    agg,
+                    child,
+                    top_proj,
+                    target_partitions,
+                    enable_v4_slicing,
+                )? {
                     new_children.push(rewritten_child);
                     any_rewritten = true;
                 } else {
@@ -205,6 +255,8 @@ fn try_rewrite_single_input(
     agg: &AggregateExec,
     input: &Arc<dyn ExecutionPlan>,
     top_proj: Option<&ProjectionExec>,
+    target_partitions: Option<usize>,
+    enable_v4_slicing: bool,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     let (proj_opt, after_proj) = if top_proj.is_some() {
         (top_proj, input)
@@ -223,14 +275,33 @@ fn try_rewrite_single_input(
     let Some(dse) = leaf.downcast_ref::<DataSourceExec>() else {
         return Ok(None);
     };
-    let Some(exec) = try_build_v4_partial_agg(agg, dse, proj_opt)? else {
+    // Determine how many partitions we may split few-file v4 scans into without breaking
+    // upstream `SinglePartition` expectations.
+    let slice_budget = if !enable_v4_slicing {
+        None
+    } else if let Some(n) = round_robin_parts {
+        Some(n)
+    } else if let Some(tp) = target_partitions
+        && agg.properties().output_partitioning().partition_count() > 1
+    {
+        Some(tp)
+    } else {
+        None
+    };
+    let Some(exec) = try_build_v4_partial_agg(agg, dse, proj_opt, slice_budget)? else {
         return Ok(None);
     };
+    let produced_parts = exec.properties().output_partitioning().partition_count();
     let exec_arc: Arc<dyn ExecutionPlan> = Arc::new(exec);
     if let Some(n) = round_robin_parts {
-        // Preserve exact output partition count expected by upstream operators.
-        let repart = RepartitionExec::try_new(exec_arc, Partitioning::RoundRobinBatch(n))?;
-        Ok(Some(Arc::new(repart)))
+        if produced_parts == n {
+            // Intra-file slicing already produced the exact `n` partitions expected upstream.
+            Ok(Some(exec_arc))
+        } else {
+            // Preserve exact output partition count expected by upstream operators.
+            let repart = RepartitionExec::try_new(exec_arc, Partitioning::RoundRobinBatch(n))?;
+            Ok(Some(Arc::new(repart)))
+        }
     } else {
         Ok(Some(exec_arc))
     }
@@ -443,10 +514,162 @@ struct LoweredAggSpec {
     tdigest_max_centroids: Vec<Option<usize>>,
 }
 
+/// Split `file_scan_config.file_groups` across up to `target_partitions` partitions by attaching
+/// disjoint [`VixV4ScanSlice`] ranges to large `.vix` files when `file_count < target_partitions`.
+fn split_v4_file_groups(
+    file_scan_config: &FileScanConfig,
+    target_partitions: usize,
+) -> FileScanConfig {
+    if target_partitions <= 1 || vix_read_mode() != VixReadMode::Ranged {
+        return file_scan_config.clone();
+    }
+    let files: Vec<PartitionedFile> = file_scan_config
+        .file_groups
+        .iter()
+        .flat_map(|g| g.files().iter().cloned())
+        .collect();
+    if files.is_empty() || files.len() >= target_partitions {
+        return file_scan_config.clone();
+    }
+    if files
+        .iter()
+        .any(|f| f.extensions.get::<VixV4ScanSlice>().is_some())
+    {
+        return file_scan_config.clone();
+    }
+
+    // Determine per-file max slice cap (bytes threshold, plus exact page count if already warm).
+    let mut cached_pages: Vec<Option<usize>> = Vec::with_capacity(files.len());
+    let mut max_slices: Vec<usize> = Vec::with_capacity(files.len());
+    for file in &files {
+        let location = &file.object_meta.location;
+        let size = file.object_meta.size;
+        let cleanup_key = stale_row_cleanup_key(location);
+        let (_, fmt_key) = super::storage::format_location(location);
+        let cache_key = cleanup_key.unwrap_or_else(|| fmt_key.as_ref().to_string());
+        let bytes_cap = usize::try_from(size / MIN_BYTES_PER_V4_SLICE)
+            .unwrap_or(target_partitions)
+            .max(1);
+        let pages_opt = get_cached_v4_docs(&cache_key, size).map(|s| s.page_count());
+        let pages_cap = pages_opt
+            .map(|p| (p / MIN_PAGES_PER_V4_SLICE).max(1))
+            .unwrap_or(target_partitions);
+        cached_pages.push(pages_opt);
+        max_slices.push(bytes_cap.min(pages_cap).clamp(1, target_partitions));
+    }
+
+    // D'Hondt size-proportional slice allocation starting from 1 slice per file.
+    let mut alloc: Vec<usize> = vec![1; files.len()];
+    let mut remaining = target_partitions.saturating_sub(files.len());
+    while remaining > 0 {
+        let best = (0..files.len())
+            .filter(|&i| alloc[i] < max_slices[i])
+            .max_by(|&a, &b| {
+                // Compare `size_a / alloc_a` vs `size_b / alloc_b` without float rounding.
+                let lhs = u128::from(files[a].object_meta.size) * (alloc[b] as u128);
+                let rhs = u128::from(files[b].object_meta.size) * (alloc[a] as u128);
+                lhs.cmp(&rhs).then_with(|| b.cmp(&a))
+            });
+        let Some(idx) = best else {
+            break;
+        };
+        alloc[idx] += 1;
+        remaining -= 1;
+    }
+
+    if alloc.iter().all(|&k| k == 1) {
+        return file_scan_config.clone();
+    }
+
+    let mut new_groups: Vec<FileGroup> = Vec::with_capacity(alloc.iter().sum());
+    for (i, file) in files.into_iter().enumerate() {
+        let k = alloc[i];
+        if k <= 1 {
+            new_groups.push(FileGroup::new(vec![file]));
+            continue;
+        }
+        let pages_opt = cached_pages[i];
+        for s in 0..k {
+            let mut sliced = file.clone();
+            let page_range = pages_opt.map(|p| compute_v4_slice_page_range(p, s, k));
+            sliced.extensions.insert(VixV4ScanSlice {
+                page_range,
+                logical_slice: Some((s, k)),
+                str_predicates: Vec::new(),
+                preopened: None,
+            });
+            new_groups.push(FileGroup::new(vec![sliced]));
+        }
+    }
+
+    FileScanConfigBuilder::from(file_scan_config.clone())
+        .with_file_groups(new_groups)
+        .build()
+}
+
+/// Collect all logical column names needed by `lowered`, `column_bounds`, `str_predicates`,
+/// and optional `timestamp_filter` so the primary cold-open handle (which still carries
+/// `tail_bytes`) can warm `page_tables_cache` once for all concurrent slices on both
+/// `META_VERSION_V1` and `META_VERSION_V2`.
+fn collect_preload_col_names<'a>(
+    lowered: &'a LoweredAggSpec,
+    timestamp_filter: Option<(i64, i64)>,
+    column_bounds: &'a [vortex_index::ColumnBound],
+    str_predicates: &'a [vortex_index::VixV4StrPredicate],
+) -> Vec<&'a str> {
+    let mut cols: Vec<&'a str> = Vec::new();
+    let mut push_unique = |name: &'a str| {
+        if !cols.contains(&name) {
+            cols.push(name);
+        }
+    };
+    if timestamp_filter.is_some() {
+        push_unique(vortex_index::TIMESTAMP_COL_NAME);
+    }
+    for k in &lowered.keys {
+        push_unique(k.column.as_str());
+    }
+    for a in &lowered.aggs {
+        match a {
+            V4AggExprSpec::CountAll => {}
+            V4AggExprSpec::CountCol { col }
+            | V4AggExprSpec::SumI64 { col }
+            | V4AggExprSpec::SumU64 { col }
+            | V4AggExprSpec::SumF64 { col }
+            | V4AggExprSpec::AvgF64 { col }
+            | V4AggExprSpec::Min { col, .. }
+            | V4AggExprSpec::Max { col, .. }
+            | V4AggExprSpec::SumCaseEqStr { col, .. }
+            | V4AggExprSpec::CollectF64 { col } => push_unique(col.as_str()),
+        }
+    }
+    for b in column_bounds {
+        push_unique(b.column.as_str());
+    }
+    for sp in str_predicates {
+        push_unique(sp.column.as_str());
+    }
+    cols
+}
+
+/// Clear intra-file page slicing before handing a file to the whole-file DataFusion fallback.
+fn clear_v4_slice_range(mut file: PartitionedFile) -> PartitionedFile {
+    if let Some(prev) = file.extensions.get::<VixV4ScanSlice>().cloned() {
+        file.extensions.insert(VixV4ScanSlice {
+            page_range: None,
+            logical_slice: None,
+            str_predicates: prev.str_predicates,
+            preopened: prev.preopened,
+        });
+    }
+    file
+}
+
 fn try_build_v4_partial_agg(
     agg: &AggregateExec,
     dse: &DataSourceExec,
     proj_opt: Option<&ProjectionExec>,
+    slice_budget: Option<usize>,
 ) -> Result<Option<V4PartialAggExec>> {
     let Some(file_scan_config) = dse.data_source().downcast_ref::<FileScanConfig>() else {
         return Ok(None);
@@ -746,7 +969,11 @@ fn try_build_v4_partial_agg(
         tdigest_max_centroids,
     });
 
-    let num_partitions = file_scan_config.file_groups.len();
+    let effective_scan_config = match slice_budget {
+        Some(tp) => split_v4_file_groups(file_scan_config, tp),
+        None => file_scan_config.clone(),
+    };
+    let num_partitions = effective_scan_config.file_groups.len();
     let properties = Arc::new(PlanProperties::new(
         EquivalenceProperties::new(Arc::clone(&out_schema)),
         Partitioning::UnknownPartitioning(num_partitions),
@@ -755,7 +982,7 @@ fn try_build_v4_partial_agg(
     ));
 
     Ok(Some(V4PartialAggExec {
-        file_scan_config: file_scan_config.clone(),
+        file_scan_config: effective_scan_config,
         vix_source: source.clone(),
         lowered,
         fallback_projection: proj_opt.map(|p| p.expr().to_vec()),
@@ -766,6 +993,7 @@ fn try_build_v4_partial_agg(
         schema: out_schema,
         properties,
         metrics: ExecutionPlanMetricsSet::new(),
+        shared_opens: Arc::new(parking_lot::Mutex::new(HashMap::new())),
     }))
 }
 
@@ -1211,6 +1439,9 @@ pub struct V4PartialAggExec {
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
+    /// Coalesces cold `VixDocs::open_ranged` calls across sibling slices of the same file so
+    /// `K` partitions never pay `K` redundant footer/metadata reads.
+    shared_opens: SharedOpenMap,
 }
 
 impl fmt::Debug for V4PartialAggExec {
@@ -1317,6 +1548,7 @@ impl ExecutionPlan for V4PartialAggExec {
         let batch_size = self.vix_source.batch_size_or_default();
 
         let metrics = self.metrics.clone();
+        let shared_opens = Arc::clone(&self.shared_opens);
         let fallback_scan_config = self.file_scan_config.clone();
         let fallback_projection = self.fallback_projection.clone();
         let fallback_group_by = self.fallback_group_by.clone();
@@ -1459,6 +1691,13 @@ impl ExecutionPlan for V4PartialAggExec {
                             if tx.is_closed() {
                                 break;
                             }
+                            let is_primary_slice = match &item {
+                                PreparedFile::Ranged { file, .. }
+                                | PreparedFile::Whole { file, .. } => file
+                                    .extensions
+                                    .get::<VixV4ScanSlice>()
+                                    .is_none_or(VixV4ScanSlice::is_primary_slice),
+                            };
                             let (file, cleanup_key, docs_res) = match item {
                                 PreparedFile::Ranged {
                                     file,
@@ -1466,19 +1705,92 @@ impl ExecutionPlan for V4PartialAggExec {
                                     cleanup_key,
                                     source,
                                 } => {
-                                    let preopened = file
-                                        .extensions
-                                        .get::<VixV4ScanSlice>()
-                                        .and_then(|s| s.preopened.clone());
+                                    let v4_slice_opt = file.extensions.get::<VixV4ScanSlice>();
+                                    let preopened =
+                                        v4_slice_opt.and_then(|s| s.preopened.clone());
+                                    let is_sliced = v4_slice_opt.is_some_and(|s| {
+                                        s.logical_slice.is_some_and(|(_, n)| n > 1)
+                                    });
                                     let size = file.object_meta.size;
                                     let opened = if let Some(v4) = preopened {
-                                        Ok(VixDocs::from_v4(v4))
+                                        Some(Ok(VixDocs::from_v4(v4)))
                                     } else if let Some(shared) =
                                         get_cached_v4_docs(&cache_key, size)
                                     {
-                                        Ok(VixDocs::from_v4(Arc::new(
+                                        Some(Ok(VixDocs::from_v4(Arc::new(
                                             VixDocsV4::from_shared(shared, source),
-                                        )))
+                                        ))))
+                                    } else if is_sliced {
+                                        let file_lock = {
+                                            let mut map = shared_opens.lock();
+                                            Arc::clone(
+                                                map.entry((cache_key.clone(), size))
+                                                    .or_insert_with(|| {
+                                                        Arc::new(parking_lot::Mutex::new(None))
+                                                    }),
+                                            )
+                                        };
+                                        let mut slot = file_lock.lock();
+                                        match slot.as_ref() {
+                                            Some(CoalescedOpen::V4(shared)) => Some(Ok(
+                                                VixDocs::from_v4(Arc::new(
+                                                    VixDocsV4::from_shared(
+                                                        Arc::clone(shared),
+                                                        source,
+                                                    ),
+                                                )),
+                                            )),
+                                            Some(CoalescedOpen::NonV4) => {
+                                                if is_primary_slice {
+                                                    // Primary slice delegates whole non-v4 file to fallback.
+                                                    None
+                                                } else {
+                                                    // Sibling slices skip non-v4 file cleanly (zero duplication).
+                                                    continue;
+                                                }
+                                            }
+                                            None => {
+                                                if let Some(shared) =
+                                                    get_cached_v4_docs(&cache_key, size)
+                                                {
+                                                    *slot = Some(CoalescedOpen::V4(Arc::clone(
+                                                        &shared,
+                                                    )));
+                                                    Some(Ok(VixDocs::from_v4(Arc::new(
+                                                        VixDocsV4::from_shared(shared, source),
+                                                    ))))
+                                                } else {
+                                                    let o = VixDocs::open_ranged(source);
+                                                    if let Ok(ref d) = o {
+                                                        if let Some(v4) = d.as_v4() {
+                                                            // Warm page tables while `v4` still holds
+                                                            // `tail_bytes` (0-RTT v2 tail hit or 1
+                                                            // coalesced fetch; 1 v1 zstd decode).
+                                                            let preload_cols =
+                                                                collect_preload_col_names(
+                                                                    &lowered_clone,
+                                                                    timestamp_filter,
+                                                                    &column_bounds,
+                                                                    &source_str_predicates,
+                                                                );
+                                                            let _ = v4.preload_columns_by_name(
+                                                                &preload_cols,
+                                                            );
+                                                            let sh = v4.shared();
+                                                            put_cached_v4_docs(
+                                                                cache_key,
+                                                                size,
+                                                                Arc::clone(&sh),
+                                                            );
+                                                            *slot = Some(CoalescedOpen::V4(sh));
+                                                        } else {
+                                                            *slot = Some(CoalescedOpen::NonV4);
+                                                        }
+                                                    }
+                                                    Some(o)
+                                                }
+                                            }
+                                        }
                                     } else {
                                         let o = VixDocs::open_ranged(source);
                                         if let Ok(ref d) = o
@@ -1486,14 +1798,21 @@ impl ExecutionPlan for V4PartialAggExec {
                                         {
                                             put_cached_v4_docs(cache_key, size, v4.shared());
                                         }
-                                        o
+                                        Some(o)
                                     };
                                     (file, cleanup_key, opened)
                                 }
                                 PreparedFile::Whole { file, bytes } => {
                                     let opened = VixDocs::open(bytes);
-                                    (file, None, opened)
+                                    (file, None, Some(opened))
                                 }
+                            };
+
+                            let Some(docs_res) = docs_res else {
+                                // Primary slice notified via coalesced open that file is non-v4.
+                                fb_c.add(1);
+                                fallback_files.push(clear_v4_slice_range(file));
+                                continue;
                             };
 
                             let docs = match docs_res {
@@ -1506,7 +1825,9 @@ impl ExecutionPlan for V4PartialAggExec {
                                         "v4 partial agg: object {} is gone (deleted externally): degrading to empty ({e:#})",
                                         file.object_meta.location
                                     );
-                                    if let Some(key) = cleanup_key {
+                                    if is_primary_slice
+                                        && let Some(key) = cleanup_key
+                                    {
                                         spawn_stale_row_cleanup(handle_clone.as_ref(), key);
                                     }
                                     continue;
@@ -1532,8 +1853,10 @@ impl ExecutionPlan for V4PartialAggExec {
                             }
 
                             let Some(v4) = docs.as_v4() else {
-                                fb_c.add(1);
-                                fallback_files.push(file);
+                                if is_primary_slice {
+                                    fb_c.add(1);
+                                    fallback_files.push(clear_v4_slice_range(file));
+                                }
                                 continue;
                             };
 
@@ -1550,8 +1873,12 @@ impl ExecutionPlan for V4PartialAggExec {
                                 .map(|bits| bits.to_roaring_treemap().iter().collect());
 
                             let page_range = v4_slice
-                                .and_then(|s| s.page_range.clone())
-                                .unwrap_or(0..v4.page_count());
+                                .map_or(0..v4.page_count(), |s| {
+                                    s.resolve_page_range(v4.page_count())
+                                });
+                            if page_range.is_empty() {
+                                continue;
+                            }
                             let mut eff_str_preds = source_str_predicates.clone();
                             if let Some(s) = v4_slice {
                                 eff_str_preds.extend(s.str_predicates.iter().cloned());
@@ -1597,8 +1924,10 @@ impl ExecutionPlan for V4PartialAggExec {
                                     accel_c.add(1);
                                 }
                                 Ok(V4AggOutcome::Fallback) => {
-                                    fb_c.add(1);
-                                    fallback_files.push(file);
+                                    if is_primary_slice {
+                                        fb_c.add(1);
+                                        fallback_files.push(clear_v4_slice_range(file));
+                                    }
                                 }
                                 Err(e) => {
                                     if let Some(he) = hook_err {
@@ -2326,6 +2655,794 @@ mod tests {
         assert!(
             collect(rw_i32, ctx2.task_ctx()).await.is_err(),
             "widened Int64 -> Int32 overflow must fall back and error, never silently truncate"
+        );
+    }
+
+    fn build_padded_v4_file(rows: usize, ts_base: i64, pad_bytes: usize) -> bytes::Bytes {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("_timestamp", DataType::Int64, false),
+            Field::new("service_name", DataType::Utf8, true),
+            Field::new("span_status", DataType::Utf8, true),
+            Field::new("duration", DataType::Int64, true),
+        ]));
+        let svcs = ["api", "worker", "auth", "gateway", "billing"];
+        let mut ts = Vec::with_capacity(rows);
+        let mut svc = Vec::with_capacity(rows);
+        let mut status = Vec::with_capacity(rows);
+        let mut dur = Vec::with_capacity(rows);
+        let mut src = Vec::with_capacity(rows);
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15 ^ (ts_base as u64);
+        let mut next_pad = |len: usize| -> String {
+            let mut s = String::with_capacity(len);
+            for _ in 0..len {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                s.push(char::from(b'a' + (state % 26) as u8));
+            }
+            s
+        };
+        for i in 0..rows {
+            ts.push(ts_base + (i as i64) * 10);
+            svc.push(Some(svcs[i % svcs.len()]));
+            status.push(Some(if i % 7 == 0 { "ERROR" } else { "OK" }));
+            dur.push(Some(((i * 19) % 5000) as i64));
+            // High-entropy per-row payload so compressed file reliably exceeds MIN_BYTES_PER_V4_SLICE.
+            let pad = next_pad(pad_bytes);
+            src.push(format!("{{\"id\":{i},\"p\":\"{pad}\"}}"));
+        }
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ts)),
+                Arc::new(StringArray::from(svc)),
+                Arc::new(StringArray::from(status)),
+                Arc::new(Int64Array::from(dur)),
+            ],
+        )
+        .unwrap();
+        let mut w = VixV4Writer::new(
+            &schema,
+            VixV4WriteOptions {
+                page_rows: 1024,
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        w.push_batch(batch, src, None).unwrap();
+        bytes::Bytes::from(w.finish().unwrap().output.to_bytes().unwrap())
+    }
+
+    fn build_padded_v3_file(rows: usize, ts_base: i64, pad_bytes: usize) -> bytes::Bytes {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("_timestamp", DataType::Int64, false),
+            Field::new("service_name", DataType::Utf8, true),
+            Field::new("span_status", DataType::Utf8, true),
+            Field::new("duration", DataType::Int64, true),
+        ]));
+        let svcs = ["api", "worker", "auth", "gateway", "billing"];
+        let mut ts = Vec::with_capacity(rows);
+        let mut svc = Vec::with_capacity(rows);
+        let mut status = Vec::with_capacity(rows);
+        let mut dur = Vec::with_capacity(rows);
+        let mut src = Vec::with_capacity(rows);
+        let mut state: u64 = 0xD1B5_4A32_D192_ED03 ^ (ts_base as u64);
+        let mut next_pad = |len: usize| -> String {
+            let mut s = String::with_capacity(len);
+            for _ in 0..len {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                s.push(char::from(b'a' + (state % 26) as u8));
+            }
+            s
+        };
+        for i in 0..rows {
+            ts.push(ts_base + (i as i64) * 10);
+            svc.push(Some(svcs[i % svcs.len()]));
+            status.push(Some(if i % 7 == 0 { "ERROR" } else { "OK" }));
+            dur.push(Some(((i * 19) % 5000) as i64));
+            let pad = next_pad(pad_bytes);
+            src.push(format!("{{\"id\":{i},\"p\":\"{pad}\"}}"));
+        }
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ts)),
+                Arc::new(StringArray::from(svc)),
+                Arc::new(StringArray::from(status)),
+                Arc::new(Int64Array::from(dur)),
+            ],
+        )
+        .unwrap();
+        let src_arr = StringArray::from(src);
+        let mut w = VixWriter::new(&schema, VixWriterOptions::default(), false);
+        w.push_batch_with_source(&batch, &src_arr, None).unwrap();
+        bytes::Bytes::from(w.finish().unwrap().0)
+    }
+
+    #[test]
+    fn v4_slice_page_range_is_disjoint_and_complete() {
+        for (total, slices) in [(0, 4), (2, 8), (4, 8), (47, 8), (182, 8), (547, 8), (547, 16)] {
+            let mut covered = Vec::new();
+            for s in 0..slices {
+                let r = compute_v4_slice_page_range(total, s, slices);
+                if !r.is_empty() {
+                    if let Some(&last) = covered.last() {
+                        assert_eq!(r.start, last + 1, "gap/overlap for total={total}, slices={slices}");
+                    } else {
+                        assert_eq!(r.start, 0);
+                    }
+                    covered.extend(r);
+                }
+            }
+            assert_eq!(covered, (0..total).collect::<Vec<_>>());
+        }
+    }
+
+    #[tokio::test]
+    async fn v4_partial_agg_intra_file_slicing_cold_warm_and_mixed_v3_parity() {
+        // Build >=8 MiB v4 file (32 pages of 1024 rows) and >=4 MiB v3 file so 4-way slicing triggers.
+        let big_v4 = build_padded_v4_file(32 * 1024, 1_000, 512);
+        assert!(
+            big_v4.len() as u64 >= MIN_BYTES_PER_V4_SLICE * 4,
+            "expected big_v4 >= 8 MiB, got {}",
+            big_v4.len()
+        );
+        let big_v3 = build_padded_v3_file(16 * 1024, 500_000, 512);
+        assert!(
+            big_v3.len() as u64 >= MIN_BYTES_PER_V4_SLICE * 2,
+            "expected big_v3 >= 4 MiB, got {}",
+            big_v3.len()
+        );
+
+        let logical_schema = Arc::new(Schema::new(vec![
+            Field::new("_timestamp", DataType::Int64, false),
+            Field::new("service_name", DataType::Utf8View, true),
+            Field::new("span_status", DataType::Utf8View, true),
+            Field::new("duration", DataType::Int64, true),
+            Field::new("_source", DataType::Utf8View, false),
+        ]));
+
+        // Case A: Single large v4 file, target_partitions = 4 (cold first run, then warm second run).
+        let store1 = Arc::new(InMemory::new());
+        store1
+            .put(&ObjPath::from("single_big_v4.vix"), big_v4.clone().into())
+            .await
+            .unwrap();
+        let ctx1 = SessionContext::new_with_config(
+            datafusion::prelude::SessionConfig::new().with_target_partitions(4),
+        );
+        let url1 = ObjectStoreUrl::parse("mem://v4slice1/").unwrap();
+        ctx1.runtime_env()
+            .register_object_store(url1.as_ref(), store1 as Arc<dyn ObjectStore>);
+        let cfg1 = datafusion::datasource::listing::ListingTableConfig::new(
+            ListingTableUrl::parse("mem://v4slice1/").unwrap(),
+        )
+        .with_listing_options(
+            datafusion::datasource::listing::ListingOptions::new(Arc::new(VixCoreFormat::new(None)))
+                .with_file_extension(".vix"),
+        )
+        .with_schema(Arc::clone(&logical_schema));
+        ctx1.register_table(
+            "t",
+            Arc::new(datafusion::datasource::listing::ListingTable::try_new(cfg1).unwrap()),
+        )
+        .unwrap();
+
+        let sql = "SELECT service_name, COUNT(*) AS c, SUM(duration) AS sd, \
+                   MIN(duration) AS mi, MAX(duration) AS ma, \
+                   SUM(CASE WHEN span_status = 'ERROR' THEN 1 ELSE 0 END) AS errs \
+                   FROM t GROUP BY service_name ORDER BY service_name";
+        let base_plan = ctx1
+            .sql(sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let base_out = collect(Arc::clone(&base_plan), ctx1.task_ctx())
+            .await
+            .unwrap();
+
+        // Cold run (file not in V4_DOCS_CACHE when plan is rewritten -> logical_slice path + coalesced open).
+        let sliced_cold = push_v4_partial_agg(Arc::clone(&base_plan)).unwrap();
+        let cold_str = displayable(sliced_cold.as_ref()).indent(true).to_string();
+        assert!(
+            cold_str.contains("V4PartialAggExec") && cold_str.contains("partitions=4"),
+            "expected sliced 4-partition V4PartialAggExec, got:\n{cold_str}"
+        );
+        assert!(
+            !cold_str.contains("RoundRobinBatch"),
+            "redundant RoundRobinBatch should be eliminated when slices match n:\n{cold_str}"
+        );
+        let cold_out = collect(sliced_cold, ctx1.task_ctx()).await.unwrap();
+        assert_eq!(
+            arrow::util::pretty::pretty_format_batches(&base_out)
+                .unwrap()
+                .to_string(),
+            arrow::util::pretty::pretty_format_batches(&cold_out)
+                .unwrap()
+                .to_string()
+        );
+
+        // Warm run (file is now in V4_DOCS_CACHE -> eager page_range path).
+        let sliced_warm = push_v4_partial_agg(base_plan).unwrap();
+        let warm_out = collect(sliced_warm, ctx1.task_ctx()).await.unwrap();
+        assert_eq!(
+            arrow::util::pretty::pretty_format_batches(&base_out)
+                .unwrap()
+                .to_string(),
+            arrow::util::pretty::pretty_format_batches(&warm_out)
+                .unwrap()
+                .to_string()
+        );
+
+        // Case B: Mixed large v3 + large v4 files with target_partitions = 4.
+        // Both files receive >1 slices, verifying coalesced NonV4 detection and primary-only fallback
+        // produce ZERO duplicate rows.
+        let store2 = Arc::new(InMemory::new());
+        store2
+            .put(&ObjPath::from("mix_v4.vix"), big_v4.into())
+            .await
+            .unwrap();
+        store2
+            .put(&ObjPath::from("mix_v3.vix"), big_v3.into())
+            .await
+            .unwrap();
+        let ctx2 = SessionContext::new_with_config(
+            datafusion::prelude::SessionConfig::new().with_target_partitions(4),
+        );
+        let url2 = ObjectStoreUrl::parse("mem://v4slice_mix/").unwrap();
+        ctx2.runtime_env()
+            .register_object_store(url2.as_ref(), store2 as Arc<dyn ObjectStore>);
+        let cfg2 = datafusion::datasource::listing::ListingTableConfig::new(
+            ListingTableUrl::parse("mem://v4slice_mix/").unwrap(),
+        )
+        .with_listing_options(
+            datafusion::datasource::listing::ListingOptions::new(Arc::new(VixCoreFormat::new(None)))
+                .with_file_extension(".vix"),
+        )
+        .with_schema(logical_schema);
+        ctx2.register_table(
+            "t",
+            Arc::new(datafusion::datasource::listing::ListingTable::try_new(cfg2).unwrap()),
+        )
+        .unwrap();
+
+        let mix_base = ctx2
+            .sql(sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let mix_base_out = collect(Arc::clone(&mix_base), ctx2.task_ctx())
+            .await
+            .unwrap();
+        let mix_sliced = push_v4_partial_agg(mix_base).unwrap();
+        let mix_str = displayable(mix_sliced.as_ref()).indent(true).to_string();
+        assert!(
+            mix_str.contains("V4PartialAggExec") && mix_str.contains("partitions=4"),
+            "expected sliced 4-partition mixed V4PartialAggExec, got:\n{mix_str}"
+        );
+        let mix_sliced_out = collect(mix_sliced, ctx2.task_ctx()).await.unwrap();
+        assert_eq!(
+            arrow::util::pretty::pretty_format_batches(&mix_base_out)
+                .unwrap()
+                .to_string(),
+            arrow::util::pretty::pretty_format_batches(&mix_sliced_out)
+                .unwrap()
+                .to_string()
+        );
+    }
+
+    fn build_padded_v4_file_ver(
+        rows: usize,
+        ts_base: i64,
+        pad_bytes: usize,
+        meta_version: u16,
+    ) -> bytes::Bytes {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("_timestamp", DataType::Int64, false),
+            Field::new("service_name", DataType::Utf8, true),
+            Field::new("span_status", DataType::Utf8, true),
+            Field::new("sparse_tag", DataType::Utf8, true),
+            Field::new("duration", DataType::Int64, true),
+        ]));
+        let svcs = ["api", "worker", "auth", "gateway", "billing"];
+        let mut ts = Vec::with_capacity(rows);
+        let mut svc = Vec::with_capacity(rows);
+        let mut status = Vec::with_capacity(rows);
+        let mut sparse = Vec::with_capacity(rows);
+        let mut dur = Vec::with_capacity(rows);
+        let mut src = Vec::with_capacity(rows);
+        let mut state: u64 =
+            0x517C_C1B7_2722_0A95 ^ (ts_base as u64) ^ (u64::from(meta_version) << 40);
+        let mut next_pad = |len: usize| -> String {
+            let mut s = String::with_capacity(len);
+            for _ in 0..len {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                s.push(char::from(b'a' + (state % 26) as u8));
+            }
+            s
+        };
+        for i in 0..rows {
+            ts.push(ts_base + (i as i64) * 10);
+            svc.push(Some(svcs[i % svcs.len()]));
+            status.push(Some(if i % 7 == 0 { "ERROR" } else { "OK" }));
+            // Sparse column: NULL on 3 out of every 4 pages so MetaV4 v2 sparse bitmap is exercised.
+            let page = i / 1024;
+            sparse.push(if page % 4 == 1 {
+                Some(if i % 2 == 0 { "hot" } else { "cold" })
+            } else {
+                None
+            });
+            dur.push(Some(((i * 19 + meta_version as usize) % 5000) as i64));
+            let pad = next_pad(pad_bytes);
+            src.push(format!("{{\"id\":{i},\"p\":\"{pad}\"}}"));
+        }
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ts)),
+                Arc::new(StringArray::from(svc)),
+                Arc::new(StringArray::from(status)),
+                Arc::new(StringArray::from(sparse)),
+                Arc::new(Int64Array::from(dur)),
+            ],
+        )
+        .unwrap();
+        let mut w = VixV4Writer::new(
+            &schema,
+            VixV4WriteOptions {
+                page_rows: 1024,
+                meta_version,
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        w.push_batch(batch, src, None).unwrap();
+        bytes::Bytes::from(w.finish().unwrap().output.to_bytes().unwrap())
+    }
+
+    #[derive(Debug)]
+    struct CountingMemStore {
+        inner: Arc<InMemory>,
+        gets: std::sync::atomic::AtomicUsize,
+        bytes: std::sync::atomic::AtomicU64,
+    }
+
+    impl CountingMemStore {
+        fn new(inner: Arc<InMemory>) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                gets: std::sync::atomic::AtomicUsize::new(0),
+                bytes: std::sync::atomic::AtomicU64::new(0),
+            })
+        }
+        fn reset(&self) {
+            self.gets.store(0, std::sync::atomic::Ordering::Relaxed);
+            self.bytes.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        fn stats(&self) -> (usize, u64) {
+            (
+                self.gets.load(std::sync::atomic::Ordering::Relaxed),
+                self.bytes.load(std::sync::atomic::Ordering::Relaxed),
+            )
+        }
+    }
+
+    impl std::fmt::Display for CountingMemStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "CountingMemStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for CountingMemStore {
+        async fn put_opts(
+            &self,
+            location: &ObjPath,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &ObjPath,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(
+            &self,
+            location: &ObjPath,
+            options: GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.gets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let res = self.inner.get_opts(location, options).await?;
+            self.bytes.fetch_add(
+                res.range.end.saturating_sub(res.range.start),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            Ok(res)
+        }
+        async fn get_ranges(
+            &self,
+            location: &ObjPath,
+            ranges: &[std::ops::Range<u64>],
+        ) -> object_store::Result<Vec<bytes::Bytes>> {
+            self.gets
+                .fetch_add(ranges.len(), std::sync::atomic::Ordering::Relaxed);
+            let total: u64 = ranges
+                .iter()
+                .map(|r| r.end.saturating_sub(r.start))
+                .sum();
+            self.bytes
+                .fetch_add(total, std::sync::atomic::Ordering::Relaxed);
+            self.inner.get_ranges(location, ranges).await
+        }
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<ObjPath>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjPath>> {
+            self.inner.delete_stream(locations)
+        }
+        fn list(
+            &self,
+            prefix: Option<&ObjPath>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&ObjPath>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(
+            &self,
+            from: &ObjPath,
+            to: &ObjPath,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[tokio::test]
+    async fn v4_partial_agg_meta_v1_v2_v3_mixed_coalesced_and_selection_parity() {
+        let v4_m1 = build_padded_v4_file_ver(32 * 1024, 1_000, 512, 1);
+        let v4_m2 = build_padded_v4_file_ver(32 * 1024, 1_000_000, 512, 2);
+        let v3_file = build_padded_v3_file(16 * 1024, 2_000_000, 512);
+        assert!(v4_m1.len() as u64 >= MIN_BYTES_PER_V4_SLICE * 4);
+        assert!(v4_m2.len() as u64 >= MIN_BYTES_PER_V4_SLICE * 4);
+        assert!(v3_file.len() as u64 >= MIN_BYTES_PER_V4_SLICE * 2);
+
+        // Verify actual MetaV4 versions of the generated files.
+        assert_eq!(
+            VixDocs::open(v4_m1.clone()).unwrap().as_v4().unwrap().meta().meta_version,
+            1
+        );
+        assert_eq!(
+            VixDocs::open(v4_m2.clone()).unwrap().as_v4().unwrap().meta().meta_version,
+            2
+        );
+
+        let logical_schema = Arc::new(Schema::new(vec![
+            Field::new("_timestamp", DataType::Int64, false),
+            Field::new("service_name", DataType::Utf8View, true),
+            Field::new("span_status", DataType::Utf8View, true),
+            Field::new("sparse_tag", DataType::Utf8View, true),
+            Field::new("duration", DataType::Int64, true),
+            Field::new("_source", DataType::Utf8View, false),
+        ]));
+        let sql = "SELECT service_name, sparse_tag, COUNT(*) AS c, \
+                   COUNT(sparse_tag) AS cs, SUM(duration) AS sd, \
+                   MIN(duration) AS mi, MAX(duration) AS ma, \
+                   SUM(CASE WHEN span_status = 'ERROR' THEN 1 ELSE 0 END) AS errs \
+                   FROM t GROUP BY service_name, sparse_tag ORDER BY service_name, sparse_tag";
+
+        // 1. Cold MetaV4 v2 single-file 4-way slicing: verify exact parity AND coalesced cold open
+        //    + page-table fetch (zero bytes amplification vs unsliced!).
+        let raw_u = Arc::new(InMemory::new());
+        raw_u
+            .put(&ObjPath::from("cold_v2_unsliced.vix"), v4_m2.clone().into())
+            .await
+            .unwrap();
+        let store_u = CountingMemStore::new(raw_u);
+        let ctx_u = SessionContext::new_with_config(
+            datafusion::prelude::SessionConfig::new().with_target_partitions(4),
+        );
+        let url_u = ObjectStoreUrl::parse("mem://v4m2u/").unwrap();
+        ctx_u
+            .runtime_env()
+            .register_object_store(url_u.as_ref(), Arc::clone(&store_u) as Arc<dyn ObjectStore>);
+        let cfg_u = datafusion::datasource::listing::ListingTableConfig::new(
+            ListingTableUrl::parse("mem://v4m2u/").unwrap(),
+        )
+        .with_listing_options(
+            datafusion::datasource::listing::ListingOptions::new(Arc::new(VixCoreFormat::new(None)))
+                .with_file_extension(".vix"),
+        )
+        .with_schema(Arc::clone(&logical_schema));
+        ctx_u
+            .register_table(
+                "t",
+                Arc::new(datafusion::datasource::listing::ListingTable::try_new(cfg_u).unwrap()),
+            )
+            .unwrap();
+        let plan_u_base = ctx_u
+            .sql(sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        store_u.reset();
+        let plan_u = push_v4_partial_agg_with_options(Arc::clone(&plan_u_base), Some(4), false)
+            .unwrap();
+        let out_u = collect(plan_u, ctx_u.task_ctx()).await.unwrap();
+        let (gets_u, bytes_u) = store_u.stats();
+
+        let raw_s = Arc::new(InMemory::new());
+        raw_s
+            .put(&ObjPath::from("cold_v2_sliced.vix"), v4_m2.clone().into())
+            .await
+            .unwrap();
+        let store_s = CountingMemStore::new(raw_s);
+        let ctx_s = SessionContext::new_with_config(
+            datafusion::prelude::SessionConfig::new().with_target_partitions(4),
+        );
+        let url_s = ObjectStoreUrl::parse("mem://v4m2s/").unwrap();
+        ctx_s
+            .runtime_env()
+            .register_object_store(url_s.as_ref(), Arc::clone(&store_s) as Arc<dyn ObjectStore>);
+        let cfg_s = datafusion::datasource::listing::ListingTableConfig::new(
+            ListingTableUrl::parse("mem://v4m2s/").unwrap(),
+        )
+        .with_listing_options(
+            datafusion::datasource::listing::ListingOptions::new(Arc::new(VixCoreFormat::new(None)))
+                .with_file_extension(".vix"),
+        )
+        .with_schema(Arc::clone(&logical_schema));
+        ctx_s
+            .register_table(
+                "t",
+                Arc::new(datafusion::datasource::listing::ListingTable::try_new(cfg_s).unwrap()),
+            )
+            .unwrap();
+        let plan_s_base = ctx_s
+            .sql(sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        store_s.reset();
+        let plan_s = push_v4_partial_agg_with_options(Arc::clone(&plan_s_base), Some(4), true)
+            .unwrap();
+        let plan_s_str = displayable(plan_s.as_ref()).indent(true).to_string();
+        assert!(
+            plan_s_str.contains("V4PartialAggExec") && plan_s_str.contains("partitions=4"),
+            "expected 4-partition V4PartialAggExec on MetaV4 v2:\n{plan_s_str}"
+        );
+        let out_s = collect(plan_s, ctx_s.task_ctx()).await.unwrap();
+        let (gets_s, bytes_s) = store_s.stats();
+        assert_eq!(
+            arrow::util::pretty::pretty_format_batches(&out_u)
+                .unwrap()
+                .to_string(),
+            arrow::util::pretty::pretty_format_batches(&out_s)
+                .unwrap()
+                .to_string(),
+            "MetaV4 v2 sliced vs unsliced parity mismatch"
+        );
+        // Coalesced open + coalesced v2 page_tables_v4 preload: 4 slices must perform strictly
+        // 1 open GET and 0 duplicate page-table GETs (at most 1 data GET per slice on a 1-stripe
+        // file, never 4x open/metadata fetches).
+        assert!(
+            gets_s <= gets_u + 3,
+            "cold MetaV4 v2 sliced GETs not coalesced: sliced={gets_s} ({bytes_s}B) vs unsliced={gets_u} ({bytes_u}B)"
+        );
+        assert!(
+            bytes_s < bytes_u * 2,
+            "cold MetaV4 v2 sliced bytes unexpectedly high: sliced={bytes_s}B vs unsliced={bytes_u}B"
+        );
+
+        // 2. Three-way mixed table: MetaV4 v1 + MetaV4 v2 + legacy v3 in one query, target_partitions=8
+        //    (cold first run, then warm second run).
+        let store_mix = Arc::new(InMemory::new());
+        store_mix
+            .put(&ObjPath::from("mix_m1.vix"), v4_m1.clone().into())
+            .await
+            .unwrap();
+        store_mix
+            .put(&ObjPath::from("mix_m2.vix"), v4_m2.clone().into())
+            .await
+            .unwrap();
+        store_mix
+            .put(&ObjPath::from("mix_v3.vix"), v3_file.into())
+            .await
+            .unwrap();
+        let ctx_mix = SessionContext::new_with_config(
+            datafusion::prelude::SessionConfig::new().with_target_partitions(8),
+        );
+        let url_mix = ObjectStoreUrl::parse("mem://v4m1m2v3/").unwrap();
+        ctx_mix
+            .runtime_env()
+            .register_object_store(url_mix.as_ref(), store_mix as Arc<dyn ObjectStore>);
+        let cfg_mix = datafusion::datasource::listing::ListingTableConfig::new(
+            ListingTableUrl::parse("mem://v4m1m2v3/").unwrap(),
+        )
+        .with_listing_options(
+            datafusion::datasource::listing::ListingOptions::new(Arc::new(VixCoreFormat::new(None)))
+                .with_file_extension(".vix"),
+        )
+        .with_schema(Arc::clone(&logical_schema));
+        ctx_mix
+            .register_table(
+                "t",
+                Arc::new(datafusion::datasource::listing::ListingTable::try_new(cfg_mix).unwrap()),
+            )
+            .unwrap();
+        let mix_base_plan = ctx_mix
+            .sql(sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let mix_base_out = collect(Arc::clone(&mix_base_plan), ctx_mix.task_ctx())
+            .await
+            .unwrap();
+        // Cold sliced run
+        let mix_cold = push_v4_partial_agg(Arc::clone(&mix_base_plan)).unwrap();
+        let mix_cold_str = displayable(mix_cold.as_ref()).indent(true).to_string();
+        assert!(
+            mix_cold_str.contains("V4PartialAggExec") && mix_cold_str.contains("partitions=8"),
+            "expected 8-partition mixed v1+v2+v3 V4PartialAggExec:\n{mix_cold_str}"
+        );
+        let mix_cold_out = collect(mix_cold, ctx_mix.task_ctx()).await.unwrap();
+        assert_eq!(
+            arrow::util::pretty::pretty_format_batches(&mix_base_out)
+                .unwrap()
+                .to_string(),
+            arrow::util::pretty::pretty_format_batches(&mix_cold_out)
+                .unwrap()
+                .to_string(),
+            "mixed v1+v2+v3 cold sliced parity mismatch"
+        );
+        // Warm sliced run
+        let mix_warm = push_v4_partial_agg(mix_base_plan).unwrap();
+        let mix_warm_out = collect(mix_warm, ctx_mix.task_ctx()).await.unwrap();
+        assert_eq!(
+            arrow::util::pretty::pretty_format_batches(&mix_base_out)
+                .unwrap()
+                .to_string(),
+            arrow::util::pretty::pretty_format_batches(&mix_warm_out)
+                .unwrap()
+                .to_string(),
+            "mixed v1+v2+v3 warm sliced parity mismatch"
+        );
+
+        // 3. `.vxi` v1/v2 `VixScanSelection` bitmap parity across sliced MetaV4 v1 + MetaV4 v2 files.
+        let store_sel = Arc::new(InMemory::new());
+        store_sel
+            .put(&ObjPath::from("sel_m1.vix"), v4_m1.into())
+            .await
+            .unwrap();
+        store_sel
+            .put(&ObjPath::from("sel_m2.vix"), v4_m2.into())
+            .await
+            .unwrap();
+        let ctx_sel = SessionContext::new_with_config(
+            datafusion::prelude::SessionConfig::new().with_target_partitions(8),
+        );
+        let url_sel = ObjectStoreUrl::parse("mem://v4sel/").unwrap();
+        ctx_sel
+            .runtime_env()
+            .register_object_store(url_sel.as_ref(), store_sel as Arc<dyn ObjectStore>);
+        let cfg_sel = datafusion::datasource::listing::ListingTableConfig::new(
+            ListingTableUrl::parse("mem://v4sel/").unwrap(),
+        )
+        .with_listing_options(
+            datafusion::datasource::listing::ListingOptions::new(Arc::new(VixCoreFormat::new(None)))
+                .with_file_extension(".vix"),
+        )
+        .with_schema(logical_schema);
+        ctx_sel
+            .register_table(
+                "t",
+                Arc::new(datafusion::datasource::listing::ListingTable::try_new(cfg_sel).unwrap()),
+            )
+            .unwrap();
+        // Attach a sparse RowIdBitmap (crossing every page/slice boundary) to both files' DataSourceExec.
+        let selected_rows: Vec<u32> = (0..(32 * 1024) as u32).filter(|r| r % 13 == 3).collect();
+        let bitmap = Arc::new(config::meta::stream::RowIdBitmap::from_row_ids(
+            32 * 1024,
+            selected_rows,
+        ));
+        let raw_sel_plan = ctx_sel
+            .sql(sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let attach_sel = |plan: Arc<dyn ExecutionPlan>,
+                          bm: Arc<config::meta::stream::RowIdBitmap>|
+         -> Arc<dyn ExecutionPlan> {
+            plan.transform_up(|node| {
+                let Some(dse) = node.downcast_ref::<DataSourceExec>() else {
+                    return Ok(Transformed::no(node));
+                };
+                let Some(fsc) = dse.data_source().downcast_ref::<FileScanConfig>() else {
+                    return Ok(Transformed::no(node));
+                };
+                let groups: Vec<FileGroup> = fsc
+                    .file_groups
+                    .iter()
+                    .map(|g| {
+                        let files = g
+                            .files()
+                            .iter()
+                            .cloned()
+                            .map(|mut f| {
+                                f.extensions.insert(VixScanSelection {
+                                    row_ids: Some(Arc::clone(&bm)),
+                                    native_predicate: Default::default(),
+                                });
+                                f
+                            })
+                            .collect();
+                        FileGroup::new(files)
+                    })
+                    .collect();
+                let new_fsc = FileScanConfigBuilder::from(fsc.clone())
+                    .with_file_groups(groups)
+                    .build();
+                Ok(Transformed::yes(DataSourceExec::from_data_source(new_fsc)))
+            })
+            .unwrap()
+            .data
+        };
+        let sel_base = attach_sel(raw_sel_plan, bitmap);
+        let sel_df_out = collect(Arc::clone(&sel_base), ctx_sel.task_ctx())
+            .await
+            .unwrap();
+        let sel_unsliced =
+            push_v4_partial_agg_with_options(Arc::clone(&sel_base), Some(8), false).unwrap();
+        let sel_unsliced_out = collect(sel_unsliced, ctx_sel.task_ctx()).await.unwrap();
+        let sel_sliced = push_v4_partial_agg_with_options(sel_base, Some(8), true).unwrap();
+        let sel_sliced_str = displayable(sel_sliced.as_ref()).indent(true).to_string();
+        assert!(
+            sel_sliced_str.contains("V4PartialAggExec") && sel_sliced_str.contains("partitions=8"),
+            "expected 8-partition VixScanSelection V4PartialAggExec:\n{sel_sliced_str}"
+        );
+        let sel_sliced_out = collect(sel_sliced, ctx_sel.task_ctx()).await.unwrap();
+        let expected = arrow::util::pretty::pretty_format_batches(&sel_df_out)
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            expected,
+            arrow::util::pretty::pretty_format_batches(&sel_unsliced_out)
+                .unwrap()
+                .to_string()
+        );
+        assert_eq!(
+            expected,
+            arrow::util::pretty::pretty_format_batches(&sel_sliced_out)
+                .unwrap()
+                .to_string(),
+            "VixScanSelection sliced parity mismatch across MetaV4 v1 + v2"
         );
     }
 }
