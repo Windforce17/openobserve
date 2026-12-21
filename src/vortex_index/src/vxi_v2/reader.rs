@@ -9,7 +9,7 @@
 //! and `o2-vix-bloom-v1`!
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ops::Range,
     sync::{Arc, OnceLock},
 };
@@ -55,7 +55,7 @@ use crate::{
     },
     source::{
         VixRangeSource, acquire_decode_permit, block_fetch, block_fetch_many_sparse,
-        check_read_cancelled,
+        check_read_cancelled, compact_bytes,
     },
 };
 
@@ -246,7 +246,7 @@ enum BlobRegion {
         base: u64,
         len: u64,
         /// Optional eager-tail slice covering `[tail_start..tail_start + tail_bytes.len()]` in
-        /// absolute object coordinates (used by standalone `open_ranged`).
+        /// absolute object coordinates. Dropped on `VxiV2Reader::demote()`.
         tail: Option<(u64, Bytes)>,
     },
 }
@@ -256,12 +256,32 @@ impl BlobRegion {
         match handle {
             None => Self::Empty,
             Some(BlobHandle::Mem(b)) => Self::Mem(b),
-            Some(BlobHandle::Ranged(r)) => Self::RangedWindow {
-                source: Arc::clone(&r.source),
-                base: r.range.start,
-                len: r.range.end.saturating_sub(r.range.start),
-                tail: None,
-            },
+            Some(BlobHandle::Ranged(r)) => {
+                let base = r.range.start;
+                let len = r.range.end.saturating_sub(r.range.start);
+                if let Some((raw_source, tail_start, tail_bytes)) = r.source.unwrap_retained_tail() {
+                    let tail_end = tail_start.saturating_add(tail_bytes.len() as u64);
+                    // Retain the eager-tail copy ONLY when the whole blob landed inside the
+                    // tail (small files stay 0-IO while hot and drop it on `demote()`). Drop
+                    // partial straddling tails (~500-768 KiB suffixes of multi-MB blobs)
+                    // immediately at open since `dict_v3`/`terms_dir_v2` are already parsed.
+                    let tail = (tail_start <= base && tail_end >= r.range.end)
+                        .then_some((tail_start, tail_bytes));
+                    Self::RangedWindow {
+                        source: raw_source,
+                        base,
+                        len,
+                        tail,
+                    }
+                } else {
+                    Self::RangedWindow {
+                        source: Arc::clone(&r.source),
+                        base,
+                        len,
+                        tail: None,
+                    }
+                }
+            }
         }
     }
 
@@ -295,14 +315,65 @@ impl BlobRegion {
         if range.start >= tail_start && range.end <= tail_end {
             let s = (range.start - tail_start) as usize;
             let e = (range.end - tail_start) as usize;
-            return Ok(Self::Mem(tail_bytes.slice(s..e)));
+            // Compact to just this blob's bytes and retain `source` so `demote()` can drop
+            // the copy and fall back to ranged fetches without pinning the whole tail buffer.
+            return Ok(Self::RangedWindow {
+                source,
+                base: range.start,
+                len: range.end - range.start,
+                tail: Some((range.start, compact_bytes(tail_bytes.slice(s..e)))),
+            });
         }
         Ok(Self::RangedWindow {
             source,
             base: range.start,
             len: range.end - range.start,
-            tail: Some((tail_start, tail_bytes)),
+            tail: None,
         })
+    }
+
+    fn retained_bytes(&self, include_mem: bool, seen_sources: &mut HashSet<usize>) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Mem(b) => {
+                if include_mem && !b.is_empty() {
+                    b.len() + crate::reader::RETAINED_BYTES_OVERHEAD
+                } else {
+                    0
+                }
+            }
+            Self::RangedWindow { source, tail, .. } => {
+                let mut bytes = tail
+                    .as_ref()
+                    .map_or(0, |(_, b)| b.len() + crate::reader::RETAINED_BYTES_OVERHEAD);
+                let ptr = Arc::as_ptr(source) as *const () as usize;
+                if seen_sources.insert(ptr) {
+                    bytes = bytes.saturating_add(source.retained_bytes());
+                }
+                bytes
+            }
+        }
+    }
+
+    fn drop_retained_tail(&mut self, seen_sources: &mut HashSet<usize>) -> usize {
+        match self {
+            Self::RangedWindow { source, tail, .. } => {
+                let mut released = tail
+                    .take()
+                    .map_or(0, |(_, b)| b.len() + crate::reader::RETAINED_BYTES_OVERHEAD);
+                if let Some((raw_source, _, _)) = source.unwrap_retained_tail() {
+                    let ptr = Arc::as_ptr(source) as *const () as usize;
+                    let before = source.retained_bytes();
+                    *source = raw_source;
+                    let after = source.retained_bytes();
+                    if seen_sources.insert(ptr) {
+                        released = released.saturating_add(before.saturating_sub(after));
+                    }
+                }
+                released
+            }
+            Self::Empty | Self::Mem(_) => 0,
+        }
     }
 
     fn len(&self) -> u64 {
@@ -428,10 +499,39 @@ impl BlobRegion {
 }
 
 /// Reader for `.vxi` Format Version 2 (`layout_gen = 3`).
+enum FieldLookup {
+    Shared(crate::sidecar_meta::FieldTable),
+    Owned(HashMap<String, u16>),
+}
+
+impl FieldLookup {
+    fn get(&self, field: &str) -> Option<u16> {
+        match self {
+            Self::Shared(table) => table
+                .iter()
+                .enumerate()
+                .find(|(_, entry)| entry.name == field)
+                .and_then(|(idx, _)| u16::try_from(idx).ok()),
+            Self::Owned(map) => map.get(field).copied(),
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            // Owned by `VixReader` and charged once in `VixReader::initialize_memory`.
+            Self::Shared(_) => 0,
+            Self::Owned(map) => {
+                crate::reader::hash_table_bytes::<(String, u16)>(map.capacity())
+                    + map.keys().map(String::capacity).sum::<usize>()
+            }
+        }
+    }
+}
+
 pub struct VxiV2Reader {
     row_count: u32,
     term_count: u32,
-    fields_by_name: HashMap<String, u16>,
+    fields: FieldLookup,
     dict_index: DictV2Index,
     terms_dir: TermsV2Dir,
     plist_region: BlobRegion,
@@ -454,7 +554,7 @@ impl VxiV2Reader {
     pub(crate) fn from_container_blobs(
         row_count: u64,
         term_count: u64,
-        fields_by_name: HashMap<String, u16>,
+        fields: crate::sidecar_meta::FieldTable,
         dict_v3: Option<BlobHandle>,
         terms_dir_v2: Option<BlobHandle>,
         dict_blocks_v2: Option<BlobHandle>,
@@ -525,7 +625,7 @@ impl VxiV2Reader {
         Ok(Self {
             row_count: row_count_u32,
             term_count: term_count_u32,
-            fields_by_name,
+            fields: FieldLookup::Shared(fields),
             dict_index,
             terms_dir,
             plist_region: BlobRegion::from_handle(plist_v2),
@@ -757,7 +857,7 @@ impl VxiV2Reader {
         Ok(Self {
             row_count,
             term_count,
-            fields_by_name,
+            fields: FieldLookup::Owned(fields_by_name),
             dict_index,
             terms_dir,
             plist_region: make_region(plist_range)?,
@@ -797,7 +897,7 @@ impl VxiV2Reader {
     }
 
     pub fn field_id(&self, field: &str) -> Option<u16> {
-        self.fields_by_name.get(field).copied()
+        self.fields.get(field)
     }
 
     pub fn dict_index(&self) -> &DictV2Index {
@@ -813,17 +913,79 @@ impl VxiV2Reader {
     }
 
     pub fn retained_bytes(&self) -> usize {
+        self.retained_bytes_with_mode(true)
+    }
+
+    pub(crate) fn retained_bytes_with_mode(&self, include_mem_regions: bool) -> usize {
+        let mut seen_sources = HashSet::new();
+        let region_bytes = [
+            Some(&self.plist_region),
+            Some(&self.dict_blocks_region),
+            Some(&self.terms_region),
+            self.bloom_region.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|r| r.retained_bytes(include_mem_regions, &mut seen_sources))
+        .sum::<usize>();
+        let bloom_sections_bytes =
+            crate::reader::hash_table_bytes::<(String, (u64, u32))>(self.bloom_sections.capacity())
+                + self
+                    .bloom_sections
+                    .keys()
+                    .map(String::capacity)
+                    .sum::<usize>();
+        let blooms_bytes = self.blooms.read().as_ref().map_or(0, Self::blooms_map_bytes);
         self.dict_index.memory_size()
             + self.terms_dir.memory_size()
+            + self.fields.heap_bytes()
+            + bloom_sections_bytes
+            + blooms_bytes
+            + region_bytes
             + self.dict_block_cache.read().bytes
             + self.doc_count_cache.read().bytes
             + self.slot_block_cache.read().bytes
+    }
+
+    fn blooms_map_bytes(map: &HashMap<String, FileBloom>) -> usize {
+        crate::reader::hash_table_bytes::<(String, FileBloom)>(map.capacity())
+            + map
+                .iter()
+                .map(|(k, b)| {
+                    k.capacity()
+                        + b.field.capacity()
+                        + b.bytes.len()
+                        + crate::reader::RETAINED_BYTES_OVERHEAD
+                })
+                .sum::<usize>()
     }
 
     pub fn clear_caches(&self) -> usize {
         self.dict_block_cache.write().clear()
             + self.doc_count_cache.write().clear()
             + self.slot_block_cache.write().clear()
+    }
+
+    /// Release all re-fetchable caches AND eager-tail copies held by `BlobRegion`s.
+    /// Returns the exact bytes released (matching `retained_bytes_with_mode`).
+    pub fn demote(&mut self) -> usize {
+        let mut released = self.clear_caches();
+        if let Some(blooms) = self.blooms.get_mut().take() {
+            released = released.saturating_add(Self::blooms_map_bytes(&blooms));
+        }
+        let mut seen_sources = HashSet::new();
+        for region in [
+            Some(&mut self.plist_region),
+            Some(&mut self.dict_blocks_region),
+            Some(&mut self.terms_region),
+            self.bloom_region.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            released = released.saturating_add(region.drop_retained_tail(&mut seen_sources));
+        }
+        released
     }
 
     fn composite_key(fid: u16, token: &[u8]) -> Vec<u8> {

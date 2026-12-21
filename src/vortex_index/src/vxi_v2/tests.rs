@@ -1546,3 +1546,168 @@ fn vxi_v2_decode_permit_bounds_concurrency_and_never_wraps_io() {
     );
     assert_eq!(*op_inner.state.lock().unwrap(), 0, "all permits released");
 }
+
+#[test]
+fn vxi_v2_ranged_tail_accounting_straddling_drop_demote_and_shared_fields() {
+    use arrow::{
+        array::{Int64Array, RecordBatch, StringArray},
+        datatypes::{DataType, Field, Schema},
+    };
+
+    // Build a v4 data object + vxi_v2 sidecar (>200 KiB so we can test BOTH a straddling
+    // eager tail and a whole-sidecar eager tail!) with binary `SidecarMeta` (`FieldTable::Flat`).
+    let n_rows = 6_000usize;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("_timestamp", DataType::Int64, false),
+        Field::new("service", DataType::Utf8, true),
+        Field::new("trace_id", DataType::Utf8, true),
+    ]));
+    let ts: Vec<i64> = (0..n_rows).map(|i| 1_700_000_000_000 - i as i64).collect();
+    let svcs: Vec<String> = (0..n_rows).map(|i| format!("svc-{:02}", i % 16)).collect();
+    // High-entropy tokens so zstd-compressed `dict_blocks_v2` + `terms_v2` exceed 200 KiB.
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next_u64 = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let tids: Vec<String> = (0..n_rows)
+        .map(|i| {
+            format!(
+                "tid-{i:06}-{:016x}{:016x}{:016x}{:016x}",
+                next_u64(),
+                next_u64(),
+                next_u64(),
+                next_u64()
+            )
+        })
+        .collect();
+    let sources: Vec<String> = (0..n_rows)
+        .map(|i| format!("{{\"service\":\"{}\",\"trace_id\":\"{}\"}}", svcs[i], tids[i]))
+        .collect();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(ts)),
+            Arc::new(StringArray::from(svcs.clone())),
+            Arc::new(StringArray::from(tids.clone())),
+        ],
+    )
+    .unwrap();
+
+    let mut dw =
+        crate::v4::VixV4Writer::new(&schema, crate::v4::VixV4WriteOptions::default(), false)
+            .unwrap();
+    dw.push_batch(batch.clone(), sources.clone(), None).unwrap();
+    let fin = dw.finish().unwrap();
+    let data_bytes = Bytes::from(fin.output.to_bytes().unwrap());
+
+    let mut idx_opts = crate::VixWriterOptions::default();
+    idx_opts.docs_passthrough = true;
+    idx_opts.vxi_v2 = true;
+    idx_opts.sidecar_meta_fb = true;
+    let mut iw = crate::VixWriter::new(&schema, idx_opts, false);
+    iw.push_batch_with_source_index_only(&batch, &StringArray::from(sources), None)
+        .unwrap();
+    iw.set_data_footer(fin.footer_payload);
+    iw.set_data_object_bytes(data_bytes.len() as u64);
+    let (idx_raw, _) = iw.finish_index_sidecar(n_rows as u64).unwrap();
+    let idx_bytes = Bytes::from(idx_raw);
+    assert!(
+        idx_bytes.len() > 160 * 1024,
+        "fixture sidecar should exceed 160 KiB to exercise straddling tail (got {} B)",
+        idx_bytes.len()
+    );
+
+    let needle_query = crate::VixQuery::Exact {
+        field: "trace_id".to_string(),
+        token: tids[1_234].as_bytes().to_vec(),
+    };
+
+    // (A) Straddling eager tail (half the sidecar): partial `TailRangeSource` must be dropped
+    //     immediately inside `VxiV2Reader::from_container_blobs`, keeping `memory_size()` lean.
+    let half_tail = (idx_bytes.len() / 2) as u64;
+    let data_src_a = CountingSource::new(data_bytes.clone());
+    let idx_src_a = CountingSource::new(idx_bytes.clone());
+    let mut rdr_a = crate::VixReader::open_ranged_with_index_mode(
+        Arc::clone(&data_src_a) as Arc<dyn VixRangeSource>,
+        Some(Arc::clone(&idx_src_a) as Arc<dyn VixRangeSource>),
+        half_tail,
+        true,
+    )
+    .unwrap();
+    let v2_a = rdr_a.vxi_v2().expect("vxi_v2 active");
+    assert!(v2_a.field_id("trace_id").is_some(), "shared FieldTable must resolve fields");
+    assert!(v2_a.field_id("nonexistent").is_none());
+    // Exact point query works after dropping partial straddling tail:
+    let bm_a = rdr_a.eval(&needle_query).unwrap();
+    assert_eq!(bm_a.count_set_bits(), 1);
+    assert!(bm_a.value(1_234));
+    let mem_a_before_demote = rdr_a.memory_size();
+    let released_a = rdr_a.demote();
+    assert_eq!(
+        mem_a_before_demote - rdr_a.memory_size(),
+        released_a,
+        "straddling reader demote accounting must be exact"
+    );
+    let mem_a_demoted = rdr_a.memory_size();
+
+    // (B) Whole-sidecar eager tail (small file landed fully in 768 KiB+ tail):
+    //     hot reads pay 0 extra index fetches; `memory_size()` accounts for retained tails;
+    //     `demote()` releases all tail copies with exact accounting; post-demote queries still work.
+    let full_tail = (idx_bytes.len() + 65_536) as u64;
+    let data_src_b = CountingSource::new(data_bytes);
+    let idx_src_b = CountingSource::new(idx_bytes.clone());
+    let mut rdr_b = crate::VixReader::open_ranged_with_index_mode(
+        Arc::clone(&data_src_b) as Arc<dyn VixRangeSource>,
+        Some(Arc::clone(&idx_src_b) as Arc<dyn VixRangeSource>),
+        full_tail,
+        true,
+    )
+    .unwrap();
+    let fetches_after_open = idx_src_b.fetches();
+    assert_eq!(fetches_after_open, 1, "whole-sidecar eager tail opens in 1 RTT");
+    let mem_b_hot_open = rdr_b.memory_size();
+    assert!(
+        mem_b_hot_open > mem_a_demoted + 64 * 1024,
+        "full-in-tail v2 blobs must be accounted in memory_size(): hot={mem_b_hot_open}, demoted_ref={mem_a_demoted}"
+    );
+
+    // Hot query hits retained full-blob tail with 0 extra index fetches:
+    let bm_b_hot = rdr_b.eval(&needle_query).unwrap();
+    assert_eq!(bm_b_hot.count_set_bits(), 1);
+    assert!(bm_b_hot.value(1_234));
+    assert_eq!(
+        idx_src_b.fetches(),
+        fetches_after_open,
+        "hot full-in-tail v2 query must pay 0 extra index fetches"
+    );
+
+    // Demote releases BOTH block caches AND the full-in-tail BlobRegion copies!
+    let mem_b_before_demote = rdr_b.memory_size();
+    let released_b = rdr_b.demote();
+    let mem_b_after_demote = rdr_b.memory_size();
+    assert_eq!(
+        mem_b_before_demote - mem_b_after_demote,
+        released_b,
+        "full-in-tail demote must subtract the exact released bytes"
+    );
+    assert!(
+        released_b > 64 * 1024,
+        "demote must release the retained v2 tail blobs (released={released_b})"
+    );
+    assert_eq!(
+        mem_b_after_demote, mem_a_demoted,
+        "both readers must converge to the exact same demoted metadata size"
+    );
+
+    // Querying after demote transparently falls back to raw ranged source and returns exact rows:
+    let bm_b_cold = rdr_b.eval(&needle_query).unwrap();
+    assert_eq!(bm_b_cold.count_set_bits(), 1);
+    assert!(bm_b_cold.value(1_234));
+    assert!(
+        idx_src_b.fetches() > fetches_after_open,
+        "post-demote query must fetch released v2 data blobs on demand"
+    );
+}

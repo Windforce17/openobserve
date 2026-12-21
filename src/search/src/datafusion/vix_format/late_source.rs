@@ -515,12 +515,10 @@ impl LateSourcePredicate {
         // A registry cast can fail on a row outside the timestamp window.
         // Do not introduce that failure by evaluating the cast earlier.
         if self.schema.fields().iter().any(|field| {
-            docs.schema()
-                .field_with_name(field.name())
-                .is_ok_and(|stored| {
-                    stored.data_type() != field.data_type()
-                        && !(is_string(stored.data_type()) && is_string(field.data_type()))
-                })
+            docs.field_by_name(field.name()).is_some_and(|stored| {
+                stored.data_type() != field.data_type()
+                    && !(is_string(stored.data_type()) && is_string(field.data_type()))
+            })
         }) {
             return Ok(Streaming(StreamingReason::TypeChange));
         }

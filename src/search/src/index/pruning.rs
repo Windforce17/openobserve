@@ -347,12 +347,10 @@ pub(crate) fn arm_candidates_safe(
                     if may_match_scalar_substring(needle) {
                         return Ok(false);
                     }
-                    let schema = docs
-                        .schema()
+                    let field_meta = docs
+                        .field_by_name(field)
                         .with_context(|| format!("cannot prove stored string type for {field:?}"))?;
-                    Ok(schema
-                        .field_with_name(field)
-                        .is_ok_and(|f| string_type(f.data_type())))
+                    Ok(field_meta.is_some_and(|f| string_type(f.data_type())))
                 }
                 Condition::Prefix(..) | Condition::Like(..) => {
                     conjunct_candidates_safe(arm, reader, docs)
@@ -421,12 +419,10 @@ pub(crate) fn conjunct_candidates_safe(
     if reader.columns_complete() && !reader.has_field(field) {
         return Ok(true);
     }
-    let schema = docs
-        .schema()
+    let field_meta = docs
+        .field_by_name(field)
         .with_context(|| format!("cannot prove stored string type for {field:?}"))?;
-    Ok(schema
-        .field_with_name(field)
-        .is_ok_and(|f| string_type(f.data_type())))
+    Ok(field_meta.is_some_and(|f| string_type(f.data_type())))
 }
 
 /// Apply only to newly extracted paths. No row/column decoding: the detached

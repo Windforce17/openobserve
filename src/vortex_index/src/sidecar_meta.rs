@@ -562,12 +562,21 @@ impl FieldRef<'_> {
 
 /// A reader's `fields` table in field-id order: the entries parsed from the
 /// JSON property, or the binary blob read in place.
+#[derive(Clone)]
 pub(crate) enum FieldTable {
-    Owned(Vec<FieldEntry>),
+    Owned(Arc<Vec<FieldEntry>>),
     Flat(Arc<SidecarMeta>),
 }
 
 impl FieldTable {
+    pub(crate) fn entries_heap_bytes(entries: &Vec<FieldEntry>) -> usize {
+        entries.capacity() * std::mem::size_of::<FieldEntry>()
+            + entries
+                .iter()
+                .map(|entry| entry.name.capacity())
+                .sum::<usize>()
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         match self {
@@ -592,13 +601,7 @@ impl FieldTable {
     /// is charged once by the reader that holds it.
     pub(crate) fn heap_bytes(&self) -> usize {
         match self {
-            Self::Owned(entries) => {
-                entries.capacity() * std::mem::size_of::<FieldEntry>()
-                    + entries
-                        .iter()
-                        .map(|entry| entry.name.capacity())
-                        .sum::<usize>()
-            }
+            Self::Owned(entries) => Self::entries_heap_bytes(entries),
             Self::Flat(_) => 0,
         }
     }
@@ -1005,7 +1008,7 @@ mod tests {
         let flat = FieldTable::Flat(Arc::new(
             SidecarMeta::parse(Bytes::from(blob)).unwrap().unwrap(),
         ));
-        let owned = FieldTable::Owned(fields());
+        let owned = FieldTable::Owned(Arc::new(fields()));
         let dump = |table: &FieldTable| -> Vec<(String, u16)> {
             table
                 .iter()

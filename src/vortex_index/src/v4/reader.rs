@@ -575,12 +575,18 @@ impl VixDocsV4Shared {
                     .map(|f| std::mem::size_of::<Field>() + f.name().capacity() + 16)
                     .sum::<usize>()
         });
-        let pt_bytes: usize = self
-            .page_tables_cache
-            .read()
-            .values()
-            .map(|v| v.capacity() * std::mem::size_of::<PageMeta>())
-            .sum();
+        let pt_bytes: usize = {
+            let guard = self.page_tables_cache.read();
+            crate::reader::hash_table_bytes::<(usize, Arc<Vec<PageMeta>>)>(guard.capacity())
+                + guard
+                    .values()
+                    .map(|v| {
+                        v.capacity() * std::mem::size_of::<PageMeta>()
+                            + v.iter().map(PageMeta::heap_bytes).sum::<usize>()
+                            + crate::reader::RETAINED_BYTES_OVERHEAD
+                    })
+                    .sum::<usize>()
+        };
         let v1_rs_bytes = self
             .v1_source_block_row_starts
             .get()
@@ -606,6 +612,11 @@ impl VixDocsV4Shared {
             + v1_rs_bytes
             + v2_sd_bytes
             + dict_bytes
+    }
+
+    /// Whether the full Arrow `Schema` has been eagerly materialized and pinned on this handle.
+    pub fn is_schema_materialized(&self) -> bool {
+        self.schema.get().is_some()
     }
 }
 

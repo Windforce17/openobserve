@@ -56,7 +56,7 @@ use arrow::{
     array::{Array, BooleanArray, BooleanBufferBuilder, RecordBatch},
     buffer::BooleanBuffer,
 };
-use arrow_schema::{DataType, SchemaRef};
+use arrow_schema::DataType;
 use datafusion::{physical_plan::ColumnarValue, scalar::ScalarValue};
 use vortex_index::{DocsPointReader, VixReader};
 
@@ -89,10 +89,10 @@ enum Docs<'a> {
 }
 
 impl Docs<'_> {
-    fn schema(&self) -> anyhow::Result<SchemaRef> {
+    fn field_by_name(&self, name: &str) -> anyhow::Result<Option<arrow::datatypes::Field>> {
         match self {
-            Docs::Detached(docs) => docs.schema(),
-            Docs::Retained(reader) => reader.docs_schema(),
+            Docs::Detached(docs) => docs.field_by_name(name),
+            Docs::Retained(reader) => reader.docs_field_by_name(name),
         }
     }
 
@@ -371,12 +371,12 @@ pub(super) fn refine_superset_within(
         Shape::Aggregate => Docs::Detached(reader.detached_docs()),
         Shape::Select => Docs::Retained(reader),
     };
-    let schema = docs.schema()?;
-    let present_fts: Vec<String> = fts_fields
-        .iter()
-        .filter(|field| schema.index_of(field).is_ok())
-        .cloned()
-        .collect();
+    let mut present_fts = Vec::with_capacity(fts_fields.len());
+    for field in fts_fields {
+        if docs.field_by_name(field)?.is_some() {
+            present_fts.push(field.clone());
+        }
+    }
     let uses_full_text = conjuncts.iter().any(|c| c.uses_full_text());
     if uses_full_text && present_fts.is_empty() {
         return Ok(Err(Refusal::NoFullTextColumn));
@@ -396,8 +396,8 @@ pub(super) fn refine_superset_within(
     }
     for (_, fields) in &plan {
         for name in fields {
-            match schema.index_of(name) {
-                Ok(index) if is_string_type(schema.field(index).data_type()) => {}
+            match docs.field_by_name(name)? {
+                Some(field) if is_string_type(field.data_type()) => {}
                 _ => return Ok(Err(Refusal::UnsupportedColumn(name.clone()))),
             }
         }

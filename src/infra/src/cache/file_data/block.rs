@@ -167,7 +167,7 @@ pub async fn init() -> Result<(), anyhow::Error> {
     // with another layout or block size must never serve a byte.
     prepare_root(&root, block_size, read_boot_id().as_deref())?;
     let per_bucket = cfg.disk_cache.block_max_size as u64;
-    let cache = BlockCache::new(
+    let cache = BlockCache::new_with_direct_io(
         root,
         block_size,
         per_bucket,
@@ -175,6 +175,7 @@ pub async fn init() -> Result<(), anyhow::Error> {
         cfg.disk_cache.effective_block_strategy(),
         cfg.disk_cache.bucket_num,
         cfg.disk_cache.block_fill_queue_size as u64,
+        cfg.disk_cache.block_direct_io,
     );
     if GLOBAL.set(Arc::clone(&cache)).is_err() {
         return Ok(());
@@ -678,8 +679,8 @@ fn plan_ranges(
 /// buffer, `Stitch` fills one allocation of the range's length piece by
 /// piece. Any error (NotFound = evicted under us) fails the whole read;
 /// the caller then re-fetches the unserved ranges.
-fn read_plans(path: &Path, plans: &[Plan]) -> std::io::Result<Vec<Bytes>> {
-    let file = super::uring_io::open_cached(path)?;
+fn read_plans(path: &Path, plans: &[Plan], direct_io: bool) -> std::io::Result<Vec<Bytes>> {
+    let file = super::uring_io::open_cached(path, direct_io)?;
     let len_of = |range: &Range<u64>| {
         usize::try_from(range.end - range.start)
             .map_err(|_| std::io::Error::other("range exceeds address space"))
@@ -712,9 +713,9 @@ fn read_plans(path: &Path, plans: &[Plan]) -> std::io::Result<Vec<Bytes>> {
         .iter()
         .map(|plan| match plan {
             Plan::Ready(bytes) => Ok(bytes.clone()),
-            Plan::Disk(_) => Ok(Bytes::from(
+            Plan::Disk(_) => Ok(
                 disk_bufs.next().expect("batched disk buffer for Plan::Disk"),
-            )),
+            ),
             Plan::Stitch { range, pieces } => {
                 let mut buf = Vec::with_capacity(len_of(range)?);
                 for piece in pieces {
@@ -840,6 +841,7 @@ pub struct BlockCache {
     root: PathBuf,
     block_size: u64,
     touch_enabled: bool,
+    direct_io: bool,
     buckets: Vec<Bucket>,
     fills: Arc<FillQueue>,
 }
@@ -1135,6 +1137,29 @@ impl BlockCache {
         bucket_num: usize,
         fill_queue_bytes: u64,
     ) -> Arc<Self> {
+        Self::new_with_direct_io(
+            root,
+            block_size,
+            max_size,
+            release_size,
+            strategy,
+            bucket_num,
+            fill_queue_bytes,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_direct_io(
+        root: PathBuf,
+        block_size: u64,
+        max_size: u64,
+        release_size: u64,
+        strategy: &str,
+        bucket_num: usize,
+        fill_queue_bytes: u64,
+        direct_io: bool,
+    ) -> Arc<Self> {
         assert!(block_size.is_power_of_two() && block_size >= 512);
         let buckets = (0..bucket_num.max(1))
             .map(|_| Bucket {
@@ -1156,6 +1181,7 @@ impl BlockCache {
             root,
             block_size,
             touch_enabled: !strategy.eq_ignore_ascii_case("fifo"),
+            direct_io,
             buckets,
             fills: Arc::clone(&fills),
         });
@@ -1545,13 +1571,14 @@ impl BlockCache {
         }
         let bytes = if plans.iter().any(|plan| plan.unserved().is_some()) {
             let reader = Arc::clone(&entry);
+            let direct_io = self.direct_io;
             // The read holds its own clone, so a read that started keeps the
             // owner until it returns even if this future is dropped; one
             // dropped while still queued releases it at once. `owner` itself
             // stays held through a remote fallback.
             let (read, plans, evicted) =
                 crate::runtime::spawn_blocking_owned(owner.clone(), move || {
-                    let read = read_plans(&reader.path, &plans);
+                    let read = read_plans(&reader.path, &plans, direct_io);
                     // Checked after the read: the path names this entry's file
                     // only until its eviction schedules the unlink. Once the
                     // unlink ran, a successor may have recreated the file, with
@@ -1893,7 +1920,7 @@ impl BlockCache {
         } = job;
         let outcome = if entry.state.lock().evicted {
             "skipped"
-        } else if let Err(error) = write_runs(&entry, &writes) {
+        } else if let Err(error) = write_runs(&entry, &writes, self.direct_io) {
             log::warn!(
                 "[BlockCache] {} fill write failed, dropping the entry: {error}",
                 entry.key
@@ -2046,10 +2073,94 @@ async fn serve_remote(
 /// what [`present_blocks`] reads back. The file may also be gone (unlinked
 /// by an eviction sweep that raced the lookup); it is recreated and the
 /// caller's orphan check cleans up.
-fn write_runs(entry: &Entry, writes: &[(Range<u64>, Bytes)]) -> std::io::Result<()> {
+fn write_runs(
+    entry: &Entry,
+    writes: &[(Range<u64>, Bytes)],
+    direct_io: bool,
+) -> std::io::Result<()> {
     if let Some(parent) = entry.path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    #[cfg(target_os = "linux")]
+    if direct_io {
+        use std::os::unix::fs::OpenOptionsExt;
+        let align = super::uring_io::DIRECT_IO_ALIGN;
+        let align_u64 = align as u64;
+        let has_aligned_chunk = writes
+            .iter()
+            .any(|(run, bytes)| (run.start * entry.block_size) % align_u64 == 0 && bytes.len() >= align);
+        let mut direct_file = if has_aligned_chunk {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .custom_flags(libc::O_DIRECT)
+                .open(&entry.path)
+            {
+                Ok(f) => Some(f),
+                Err(e) if e.raw_os_error() == Some(libc::EINVAL) => None,
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
+        let mut sized = false;
+        if let Some(ref df) = direct_file {
+            df.set_len(entry.object_size)?;
+            sized = true;
+        }
+        let mut buffered_file: Option<std::fs::File> = None;
+        let mut buffered_spans: Vec<(u64, usize)> = Vec::new();
+        for (run, bytes) in writes {
+            let offset = run.start * entry.block_size;
+            let aligned_len = if direct_file.is_some() && offset % align_u64 == 0 {
+                bytes.len() & !(align - 1)
+            } else {
+                0
+            };
+            let mut wrote_direct = false;
+            if aligned_len > 0
+                && let Some(ref df) = direct_file
+            {
+                let aligned_buf = super::uring_io::AlignedBuf::from_slice(&bytes[..aligned_len])?;
+                match pwrite_all(df, aligned_buf.as_slice(), offset) {
+                    Ok(()) => wrote_direct = true,
+                    Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
+                        // Runtime fallback if filesystem rejects O_DIRECT pwrite.
+                        direct_file = None;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            let rem_start = if wrote_direct { aligned_len } else { 0 };
+            if rem_start < bytes.len() {
+                let rem_off = offset + rem_start as u64;
+                let rem = &bytes[rem_start..];
+                if buffered_file.is_none() {
+                    let f = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(false)
+                        .open(&entry.path)?;
+                    if !sized {
+                        f.set_len(entry.object_size)?;
+                        sized = true;
+                    }
+                    buffered_file = Some(f);
+                }
+                let bf = buffered_file.as_ref().unwrap();
+                pwrite_all(bf, rem, rem_off)?;
+                buffered_spans.push((rem_off, rem.len()));
+            }
+        }
+        if let Some(ref bf) = buffered_file {
+            // Flush any buffered remainder (unaligned EOF tail or tmpfs fallback) before
+            // returning so blocks become clean on disk and do not stay pinned in page cache.
+            super::uring_io::flush_and_drop_page_cache(bf, &buffered_spans);
+        }
+        return Ok(());
+    }
+    let _ = direct_io;
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -4354,5 +4465,126 @@ mod tests {
             wait_gone(&dir.path().join(&key)).await;
         }
         assert_eq!(cache.stats(), (1 << 30, 0, 0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn block_cache_direct_io_roundtrip_and_zero_page_cache_residency() {
+        use std::os::fd::AsRawFd;
+
+        let target_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        let dir = if target_dir.is_dir() {
+            tempfile::tempdir_in(&target_dir).unwrap()
+        } else {
+            tempfile::tempdir().unwrap()
+        };
+        // 64 KiB prod block size, non-4 KiB-aligned object size (4 blocks + 777-byte EOF tail)
+        let bs: u64 = 64 * 1024;
+        let object_size: u64 = 4 * bs + 777;
+        let remote = Remote::new(object_size as usize);
+        let fetch = remote.fetcher();
+        let cache = BlockCache::new_with_direct_io(
+            dir.path().to_path_buf(),
+            bs,
+            1 << 30,
+            bs,
+            "lru",
+            1,
+            1 << 20,
+            true,
+        );
+
+        // Cold fill of block 0, block 2, and the unaligned short tail block 4:
+        let ranges = [
+            0..bs,
+            2 * bs + 13..2 * bs + 9_000,
+            4 * bs..object_size,
+        ];
+        let miss = cache
+            .read_through_many(KEY, &ranges, None, &fetch)
+            .await
+            .unwrap();
+        assert_eq!(miss.outcome, Outcome::Miss);
+        for (r, b) in ranges.iter().zip(&miss.bytes) {
+            assert_eq!(*b, remote.data.slice(r.start as usize..r.end as usize));
+        }
+        settle(&cache).await;
+
+        // Warm hit via O_DIRECT (io_uring multi-range + pread single-range):
+        let calls_before = remote.calls();
+        let hit = cache
+            .read_through_many(KEY, &ranges, None, &fetch)
+            .await
+            .unwrap();
+        assert_eq!(hit.outcome, Outcome::Hit);
+        assert_eq!(remote.calls(), calls_before);
+        for (r, b) in ranges.iter().zip(&hit.bytes) {
+            assert_eq!(*b, remote.data.slice(r.start as usize..r.end as usize));
+        }
+        let single_hit = cache
+            .read_through(KEY, 4 * bs + 100..object_size, None, &fetch)
+            .await
+            .unwrap();
+        assert_eq!(single_hit.outcome, Outcome::Hit);
+        assert_eq!(
+            single_hit.bytes,
+            remote
+                .data
+                .slice((4 * bs + 100) as usize..object_size as usize)
+        );
+
+        // Verify sparse hole map survives O_DIRECT writes on reload:
+        let path = dir.path().join(KEY);
+        let cached_fd = crate::cache::file_data::uring_io::open_cached(&path, true).unwrap();
+        let is_direct =
+            cached_fd.mode() == crate::cache::file_data::uring_io::PageCacheMode::DirectIo;
+        drop(cached_fd);
+        crate::cache::file_data::uring_io::invalidate_fd(&path);
+
+        if is_direct {
+            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize };
+            let len = object_size as usize;
+            let n_pages = len.div_ceil(page_size);
+            let f = std::fs::File::open(&path).unwrap();
+            let map = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    f.as_raw_fd(),
+                    0,
+                )
+            };
+            assert_ne!(map, libc::MAP_FAILED);
+            let mut residency = vec![0u8; n_pages];
+            let rc = unsafe { libc::mincore(map, len, residency.as_mut_ptr()) };
+            unsafe {
+                libc::munmap(map, len);
+            }
+            assert_eq!(rc, 0);
+            let resident_pages = residency.iter().filter(|&&b| (b & 1) != 0).count();
+            assert_eq!(
+                resident_pages, 0,
+                "BlockCache O_DIRECT write + read must leave 0 OS page-cache pages resident (got {resident_pages})"
+            );
+        }
+
+        // Reload on a fresh BlockCache: only blocks 0, 2, and short block 4 are present.
+        // (Block 3 was coalesced into the 2..5 fill run since the 1-block gap <= COALESCE_GAP_BYTES.)
+        let expected_used = cache.stats().1;
+        assert_eq!(expected_used, 3 * bs + 777);
+        let reloaded = BlockCache::new_with_direct_io(
+            dir.path().to_path_buf(),
+            bs,
+            1 << 30,
+            bs,
+            "lru",
+            1,
+            1 << 20,
+            true,
+        );
+        assert_eq!(reloaded.load().await.unwrap(), 1);
+        assert_eq!(reloaded.stats().1, expected_used);
     }
 }

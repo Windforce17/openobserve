@@ -390,14 +390,52 @@ impl V4DocsHandleCache {
             return;
         }
         let bytes = shared.retained_bytes().max(4096);
-        if bytes > self.max_bytes / 2 {
-            return;
-        }
         let mut g = self.inner.lock();
         let k = (key, size);
-        if let Some((existing, _, _)) = g.entries.get(&k)
-            && Arc::ptr_eq(existing, &shared)
-        {
+        if bytes > self.max_bytes / 2 {
+            // If an already-cached handle grew past the single-entry cap (e.g., via lazy
+            // page-table or schema materialization), remove it instead of leaving it under-counted.
+            if let Some((_, old_bytes, _)) = g.entries.remove(&k) {
+                g.total_bytes = g.total_bytes.saturating_sub(old_bytes);
+            }
+            return;
+        }
+        let same_ptr = g
+            .entries
+            .get(&k)
+            .is_some_and(|(existing, _, _)| Arc::ptr_eq(existing, &shared));
+        if same_ptr {
+            // Refresh accounting when the same handle grew (e.g., after `preload_page_tables`).
+            g.clock = g.clock.wrapping_add(1);
+            let next_stamp = g.clock;
+            let old_bytes = {
+                let (_, recorded_bytes, stamp) = g.entries.get_mut(&k).unwrap();
+                *stamp = next_stamp;
+                let old = *recorded_bytes;
+                *recorded_bytes = bytes;
+                old
+            };
+            if bytes != old_bytes {
+                if bytes > old_bytes {
+                    g.total_bytes = g.total_bytes.saturating_add(bytes - old_bytes);
+                } else {
+                    g.total_bytes = g.total_bytes.saturating_sub(old_bytes - bytes);
+                }
+                while g.total_bytes > self.max_bytes {
+                    let Some((evict_k, evict_stamp)) = g.order.pop_front() else {
+                        break;
+                    };
+                    if evict_k == k {
+                        continue;
+                    }
+                    if g.entries.get(&evict_k).is_some_and(|e| e.2 == evict_stamp)
+                        && let Some((_, eb, _)) = g.entries.remove(&evict_k)
+                    {
+                        g.total_bytes = g.total_bytes.saturating_sub(eb);
+                    }
+                }
+            }
+            g.order.push_back((k, next_stamp));
             return;
         }
         if let Some((_, old_bytes, _)) = g.entries.remove(&k) {
@@ -7423,6 +7461,57 @@ mod v4_cache_tests {
         assert!(
             !g.entries.contains_key(&("b".to_string(), 2)),
             "LRU entry `b` must be evicted when `a`'s lazy growth pushes total over budget"
+        );
+        drop(g);
+
+        // Same-Arc `put()` after lazy growth (e.g. post-scan `preload_page_tables` publish)
+        // must ALSO refresh `recorded_bytes` and evict LRU overflow instead of returning early.
+        let grown_bytes = lazy_a.retained_bytes();
+        let put_budget = grown_bytes * 2 + 4096; // keeps `grown_bytes <= put_budget / 2`
+        // Fill the cache close to `put_budget` before `a` grows, with `oldest` at the LRU front.
+        let peer_count = (put_budget.saturating_sub(init_a) / init_b).max(2);
+        let (put_a, v4_put_a) = make_lazy();
+        let put_cache = V4DocsHandleCache::new(put_budget);
+        put_cache.put("oldest".into(), 0, make_lazy().0);
+        for idx in 1..peer_count {
+            put_cache.put(format!("peer-{idx}"), idx as u64, make_lazy().0);
+        }
+        put_cache.put("a".into(), 999, Arc::clone(&put_a));
+        assert!(
+            put_cache.inner.lock().entries.contains_key(&("oldest".to_string(), 0)),
+            "`oldest` must be resident at the LRU front before `a` grows"
+        );
+        let _ = v4_put_a.schema();
+        assert!(put_a.retained_bytes() <= put_budget / 2);
+        put_cache.put("a".into(), 999, Arc::clone(&put_a));
+        {
+            let g = put_cache.inner.lock();
+            assert!(
+                g.total_bytes <= put_budget,
+                "same-Arc put() must enforce budget after growth: total={} > cap={put_budget}",
+                g.total_bytes
+            );
+            assert!(
+                g.entries.contains_key(&("a".to_string(), 999)),
+                "updated handle `a` must stay cached when <= max_bytes / 2"
+            );
+            assert!(
+                !g.entries.contains_key(&("oldest".to_string(), 0)),
+                "same-Arc put() after growth must evict LRU entry `oldest`"
+            );
+        }
+        // If a cached handle grows past `max_bytes / 2`, re-putting it evicts the stale entry
+        // rather than leaving it pinned at its old small `recorded_bytes`.
+        let (over_a, v4_over_a) = make_lazy();
+        let small_cap = init_a * 2 + 16 * 1024;
+        let over_cache = V4DocsHandleCache::new(small_cap);
+        over_cache.put("over".into(), 1, Arc::clone(&over_a));
+        let _ = v4_over_a.schema();
+        assert!(over_a.retained_bytes() > small_cap / 2);
+        over_cache.put("over".into(), 1, Arc::clone(&over_a));
+        assert!(
+            over_cache.get("over", 1).is_none(),
+            "handle growing past max_bytes / 2 must be removed on re-put"
         );
     }
 

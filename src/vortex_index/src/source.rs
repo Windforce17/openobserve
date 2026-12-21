@@ -716,6 +716,13 @@ pub trait VixRangeSource: Send + Sync + 'static {
         None
     }
 
+    /// If this source wraps an eager-tail copy (e.g. `TailRangeSource`), return
+    /// `(underlying_source, tail_start, tail_bytes)` so readers managing their own
+    /// tail lifecycle (`VxiV2Reader`) can drop or demote the tail buffer cleanly.
+    fn unwrap_retained_tail(&self) -> Option<(Arc<dyn VixRangeSource>, u64, Bytes)> {
+        None
+    }
+
     /// Whether the object is empty.
     fn is_empty(&self) -> bool {
         self.len() == 0

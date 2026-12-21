@@ -1513,6 +1513,12 @@ impl V4DocsBacking {
             let _ = opened.set(shared);
         }
     }
+
+    fn clear_opened(&mut self) {
+        if let Self::Ranged { opened, .. } = self {
+            opened.take();
+        }
+    }
 }
 
 /// One resolved dictionary index for a field-qualified operation: the
@@ -1574,6 +1580,16 @@ impl DocsPointReader<'_> {
     /// The docs blob's arrow schema (one footer open on first call).
     pub fn schema(&self) -> anyhow::Result<SchemaRef> {
         Ok(self.schema_inner()?)
+    }
+
+    /// Single-column Arrow `Field` lookup without materializing or pinning the full
+    /// Arrow `Schema` on Format Version 4 files (critical for 25k-column wide streams).
+    pub fn field_by_name(&self, name: &str) -> anyhow::Result<Option<arrow::datatypes::Field>> {
+        if let Some(v4) = self.reader.v4_docs()? {
+            return Ok(v4.field_by_name(name));
+        }
+        let schema = self.schema_inner()?;
+        Ok(schema.field_with_name(name).ok().cloned())
     }
 
     fn schema_inner(&self) -> Result<SchemaRef> {
@@ -1971,7 +1987,7 @@ impl VixReader {
                             // the reader is charged for it (on wide files
                             // capacity can be ~2x len).
                             fields.shrink_to_fit();
-                            FieldTable::Owned(fields)
+                            FieldTable::Owned(Arc::new(fields))
                         }
                     };
                     let partial_fields: HashSet<String> =
@@ -2020,7 +2036,14 @@ impl VixReader {
                         })
                         .collect();
                     fields.shrink_to_fit();
-                    (FieldTable::Owned(fields), HashSet::new(), 0, None, 0, None)
+                    (
+                        FieldTable::Owned(Arc::new(fields)),
+                        HashSet::new(),
+                        0,
+                        None,
+                        0,
+                        None,
+                    )
                 }
             };
         // The file's fts-marked field set, resolved once: any-field token
@@ -2079,16 +2102,10 @@ impl VixReader {
                     || index.dict_v3.is_some()
                     || index.terms_v2.is_some();
                 if is_vxi_v2 {
-                    let mut fields_by_name = HashMap::new();
-                    for (idx, entry) in fields.iter().enumerate() {
-                        if let Ok(fid) = u16::try_from(idx) {
-                            fields_by_name.insert(entry.name.to_owned(), fid);
-                        }
-                    }
                     let v2_reader = crate::vxi_v2::VxiV2Reader::from_container_blobs(
                         row_count,
                         term_count,
-                        fields_by_name,
+                        fields.clone(),
                         index.dict_v3.take(),
                         index.terms_dir_v2.take(),
                         index.dict_blocks_v2.take(),
@@ -2758,6 +2775,19 @@ impl VixReader {
         Ok(self.docs_schema_inner()?)
     }
 
+    /// Single-column Arrow `Field` lookup of the `docs` blob without materializing
+    /// or pinning the full Arrow `Schema` on Format Version 4 files.
+    pub fn docs_field_by_name(
+        &self,
+        name: &str,
+    ) -> anyhow::Result<Option<arrow::datatypes::Field>> {
+        if let Some(v4) = self.v4_docs()? {
+            return Ok(v4.field_by_name(name));
+        }
+        let schema = self.docs_schema_inner()?;
+        Ok(schema.field_with_name(name).ok().cloned())
+    }
+
     /// Retained reader allocations, maintained incrementally in constant
     /// time. Shared source ownership is conservatively charged per reader.
     pub fn memory_size(&self) -> usize {
@@ -2859,8 +2889,17 @@ impl VixReader {
         if let Some(schema) = self.docs_schema.take() {
             released += schema_memory_size(&schema);
         }
-        if let Some(v2) = &self.vxi_v2 {
-            released += v2.clear_caches();
+        if let Some(v2) = self.vxi_v2.as_mut() {
+            if let Some(v2_mut) = Arc::get_mut(v2) {
+                released += v2_mut.demote();
+            } else {
+                released += v2.clear_caches();
+            }
+        }
+        // Release any strong reference to `VixDocsV4Shared` on demoted readers so
+        // `V4_DOCS_CACHE` owns its lifecycle and evicted v4 handles can actually free.
+        if let Some(v4_docs) = self.v4_docs.as_mut() {
+            v4_docs.clear_opened();
         }
         // Eager-tail prefixes retained by ranged sources: keep each
         // blob's Vortex footer window servable (the RETAINED footer state
@@ -2934,7 +2973,7 @@ impl VixReader {
             p.pages.capacity() * std::mem::size_of::<crate::dict_blocks::DictFieldPage>()
         });
         if let Some(v2) = &self.vxi_v2 {
-            bytes += v2.retained_bytes();
+            bytes += v2.retained_bytes_with_mode(!whole_objects);
             v2.track_memory(Arc::clone(&self.memory));
         }
         let mut sources = HashSet::new();
@@ -3737,8 +3776,7 @@ impl VixReader {
             FieldTable::Owned(entries) => entries,
             FieldTable::Flat(meta) => self.owned_field_entries.get_or_init(|| {
                 let entries = meta.field_entries();
-                self.memory
-                    .add(FieldTable::Owned(entries.clone()).heap_bytes());
+                self.memory.add(FieldTable::entries_heap_bytes(&entries));
                 self.memory.notify();
                 entries
             }),
@@ -9159,7 +9197,7 @@ pub(crate) fn stats_memory_size(stats: &crate::stats::FileColumnStats) -> usize 
 /// Only a fresh/non-deleting table exposes all usable slots. For a deleting
 /// table retain the allocation high-water: tombstones reduce `capacity()`
 /// without deallocating buckets.
-fn hash_table_bytes<T>(capacity: usize) -> usize {
+pub(crate) fn hash_table_bytes<T>(capacity: usize) -> usize {
     if capacity == 0 {
         0
     } else {

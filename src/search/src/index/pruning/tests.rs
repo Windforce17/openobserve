@@ -455,3 +455,94 @@ fn rc6_prefix_string_types_and_unsafe_patterns() {
         .is_none()
     );
 }
+
+#[test]
+fn v4_pruning_str_match_prefix_like_never_materializes_full_arrow_schema() {
+    use arrow::{
+        array::{Int64Array, RecordBatch, StringArray},
+        datatypes::{DataType, Field, Schema},
+    };
+    use bytes::Bytes;
+    use futures::future::BoxFuture;
+
+    struct MemRangeSource(Bytes);
+    impl vortex_index::VixRangeSource for MemRangeSource {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn fetch(&self, range: std::ops::Range<u64>) -> BoxFuture<'static, anyhow::Result<Bytes>> {
+            let slice = self.0.slice(range.start as usize..range.end as usize);
+            Box::pin(async move { Ok(slice) })
+        }
+    }
+
+    let mut fields = vec![
+        Field::new("_timestamp", DataType::Int64, false),
+        Field::new("service", DataType::Utf8, true),
+        Field::new("code", DataType::Int64, true),
+    ];
+    for i in 0..200usize {
+        fields.push(Field::new(format!("wide_col_{i:03}"), DataType::Utf8, true));
+    }
+    let schema = Arc::new(Schema::new(fields));
+    let mut cols: Vec<Arc<dyn arrow::array::Array>> = vec![
+        Arc::new(Int64Array::from(vec![200i64, 100])),
+        Arc::new(StringArray::from(vec!["auth-api", "billing-api"])),
+        Arc::new(Int64Array::from(vec![200i64, 404])),
+    ];
+    for _ in 0..200usize {
+        cols.push(Arc::new(StringArray::from(vec![None::<&str>, None])));
+    }
+    let batch = RecordBatch::try_new(Arc::clone(&schema), cols).unwrap();
+    let sources = vec![
+        r#"{"service":"auth-api","code":200}"#.to_string(),
+        r#"{"service":"billing-api","code":404}"#.to_string(),
+    ];
+
+    let mut dw = vortex_index::VixV4Writer::new(
+        &schema,
+        vortex_index::VixV4WriteOptions::default(),
+        false,
+    )
+    .unwrap();
+    dw.push_batch(batch.clone(), sources.clone(), None).unwrap();
+    let fin = dw.finish().unwrap();
+    let data_bytes = Bytes::from(fin.output.to_bytes().unwrap());
+
+    let mut idx_opts = vortex_index::VixWriterOptions::default();
+    idx_opts.docs_passthrough = true;
+    idx_opts.vxi_v2 = true;
+    let mut iw = vortex_index::VixWriter::new(&schema, idx_opts, false);
+    iw.push_batch_with_source_index_only(&batch, &StringArray::from(sources), None)
+        .unwrap();
+    iw.set_data_footer(fin.footer_payload);
+    iw.set_data_object_bytes(data_bytes.len() as u64);
+    let (idx_raw, _) = iw.finish_index_sidecar(2).unwrap();
+
+    let reader = vortex_index::VixReader::open_ranged_with_index_sidecar_first(
+        Arc::new(MemRangeSource(data_bytes)),
+        Some(Arc::new(MemRangeSource(Bytes::from(idx_raw)))),
+        true,
+    )
+    .unwrap();
+    let docs = reader.detached_docs();
+
+    // Exercise both pruning.rs:351 (`Condition::StrMatch`) and pruning.rs:425 (`Prefix`/`Like`).
+    let str_match_arm = Condition::StrMatch("service".into(), "auth-api".into(), false);
+    assert!(arm_candidates_safe(&str_match_arm, FieldCap::Term, &reader, &docs).unwrap());
+    let prefix_arm = Condition::Prefix("service".into(), "auth-".into());
+    assert!(conjunct_candidates_safe(&prefix_arm, &reader, &docs).unwrap());
+    let like_arm = Condition::Like("service".into(), "%billing%".into());
+    assert!(conjunct_candidates_safe(&like_arm, &reader, &docs).unwrap());
+    // Non-string column must still fail open (return false) without materializing full schema:
+    let int_str_match = Condition::StrMatch("code".into(), "xyz".into(), false);
+    assert!(!arm_candidates_safe(&int_str_match, FieldCap::Term, &reader, &docs).unwrap());
+
+    let shared = reader
+        .v4_docs_shared()
+        .expect("v4 handle opened for field type check");
+    assert!(
+        !shared.is_schema_materialized(),
+        "pruning must check field types via field_by_name() without materializing full v4 Arrow Schema"
+    );
+}

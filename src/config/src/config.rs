@@ -4191,6 +4191,13 @@ pub struct DiskCache {
     /// fills took 105-120 ms.
     #[env_config(name = "ZO_DISK_CACHE_BLOCK_FILL_QUEUE_SIZE", default = 512)]
     pub block_fill_queue_size: usize,
+    /// Bypass the OS page cache on the block-granular disk cache (`O_DIRECT` on
+    /// 4 KiB-aligned reads/writes, with automatic fallback to `POSIX_FADV_RANDOM` +
+    /// `sync_file_range` + `POSIX_FADV_DONTNEED` on unaligned EOF tails or filesystems
+    /// without `O_DIRECT` support such as `tmpfs`). Prevents a multi-hundred-GiB block
+    /// cache from pinning container cgroup `memory.current` at `memory.max`.
+    #[env_config(name = "ZO_DISK_CACHE_BLOCK_DIRECT_IO", default = true)]
+    pub block_direct_io: bool,
 }
 
 impl DiskCache {

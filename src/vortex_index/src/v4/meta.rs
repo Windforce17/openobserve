@@ -420,7 +420,10 @@ impl PageTablesStore {
                 comp.len() + decoded.get().map_or(0, |v| v.capacity())
             }
             Self::V2External { inline_ts } => {
-                inline_ts.as_ref().map_or(0, |v| v.capacity() * std::mem::size_of::<PageMeta>())
+                inline_ts.as_ref().map_or(0, |v| {
+                    v.capacity() * std::mem::size_of::<PageMeta>()
+                        + v.iter().map(PageMeta::heap_bytes).sum::<usize>()
+                })
             }
         }
     }
@@ -437,6 +440,14 @@ pub struct PageMeta {
     pub non_null_count: u16,
     pub min: Option<StatScalar>,
     pub max: Option<StatScalar>,
+}
+
+impl PageMeta {
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        self.min.as_ref().map_or(0, StatScalar::heap_bytes)
+            + self.max.as_ref().map_or(0, StatScalar::heap_bytes)
+    }
 }
 
 /// Directory entry for one column in `meta_v4` (sorted by `name`).
@@ -585,12 +596,18 @@ impl MetaV4 {
                     + stats_bytes
             })
             .sum();
+        let cols_slack = self
+            .columns
+            .capacity()
+            .saturating_sub(self.columns.len())
+            * std::mem::size_of::<ColDirEntry>();
         std::mem::size_of::<Self>()
             + self.stripes.capacity() * std::mem::size_of::<StripeMeta>()
             + self.zones.capacity() * std::mem::size_of::<ZonePage>()
             + self.source_blocks.retained_bytes()
             + self.original_blocks.retained_bytes()
             + cols_bytes
+            + cols_slack
             + self.page_tables.retained_bytes()
     }
 

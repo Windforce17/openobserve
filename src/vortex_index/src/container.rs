@@ -915,7 +915,7 @@ pub(crate) struct VixContainer {
 fn container_from_meta(
     meta: PuffinMeta,
     total_len: u64,
-    mut slice: impl FnMut(std::ops::Range<u64>) -> BlobHandle,
+    mut slice: impl FnMut(std::ops::Range<u64>, bool) -> BlobHandle,
 ) -> Result<VixContainer> {
     let mut dict = None;
     let mut dict_codec = None;
@@ -983,7 +983,20 @@ fn container_from_meta(
             }
             _ => continue,
         };
-        *target = Some(slice(range));
+        let keep_ranged_backing = matches!(
+            key,
+            (
+                Some(crate::vxi_v2::BLOB_TAG_DICT_BLOCKS_V2),
+                crate::vxi_v2::BLOB_TYPE_DICT_BLOCKS_V2,
+            ) | (
+                Some(crate::vxi_v2::BLOB_TAG_TERMS_V2),
+                crate::vxi_v2::BLOB_TYPE_TERMS_V2,
+            ) | (
+                Some(crate::vxi_v2::BLOB_TAG_PLIST_V2),
+                crate::vxi_v2::BLOB_TYPE_PLIST_V2,
+            )
+        );
+        *target = Some(slice(range, keep_ranged_backing));
     }
 
     if let Some(BlobHandle::Ranged(blob)) = &mut docs {
@@ -1024,7 +1037,7 @@ pub(crate) fn parse_container(data: &Bytes) -> Result<VixContainer> {
     ))?;
     let meta = parse_puffin_footer_from_bytes(data)
         .map_err(|e| VixError::Malformed(format!("puffin footer: {e:#}")))?;
-    let mut container = container_from_meta(meta, data.len() as u64, |range| {
+    let mut container = container_from_meta(meta, data.len() as u64, |range, _| {
         BlobHandle::Mem(data.slice(range.start as usize..range.end as usize))
     })?;
     container.pending_memory = Some(pending);
@@ -1096,6 +1109,10 @@ impl VixRangeSource for TailRangeSource {
             start: keep.start,
             bytes: compact_bytes(bytes),
         }) as _)
+    }
+
+    fn unwrap_retained_tail(&self) -> Option<(Arc<dyn VixRangeSource>, u64, Bytes)> {
+        Some((Arc::clone(&self.source), self.start, self.bytes.clone()))
     }
 
     fn describe(&self) -> String {
@@ -1296,7 +1313,7 @@ pub(crate) fn parse_docs_ranged_with_tail(
             tail_bytes: tail,
         });
     }
-    let mut container = container_from_meta(meta, total, |range| {
+    let mut container = container_from_meta(meta, total, |range, _| {
         if range.start >= tail_start {
             let start = (range.start - tail_start) as usize;
             let end = (range.end - tail_start) as usize;
@@ -1479,11 +1496,21 @@ impl FooterTail<'_> {
         // instead would pin the whole eager window (footer JSON included)
         // behind any one surviving blob — `demote` keeps the `Mem` blobs —
         // while the reader accounted only the slices.
-        let mut container = container_from_meta(meta, total, |range| {
+        let mut container = container_from_meta(meta, total, |range, keep_ranged_backing| {
             if range.start >= tail_start {
                 let start = (range.start - tail_start) as usize;
                 let end = (range.end - tail_start) as usize;
-                BlobHandle::Mem(Bytes::copy_from_slice(&tail[start..end]))
+                let bytes = Bytes::copy_from_slice(&tail[start..end]);
+                if keep_ranged_backing {
+                    let source: Arc<dyn VixRangeSource> = Arc::new(TailRangeSource {
+                        source: Arc::clone(source),
+                        start: range.start,
+                        bytes,
+                    });
+                    BlobHandle::Ranged(RangedBlob::new(source, range))
+                } else {
+                    BlobHandle::Mem(bytes)
+                }
             } else if range.end > tail_start {
                 let source: Arc<dyn VixRangeSource> = Arc::new(TailRangeSource {
                     source: Arc::clone(source),
@@ -1530,7 +1557,7 @@ pub(crate) fn container_from_data_footer(
     let pending = memory.reserve(footer_memory_bound(payload.len()))?;
     let meta: PuffinMeta = serde_json::from_str(payload)
         .map_err(|e| VixError::Malformed(format!("sidecar {PROP_DATA_FOOTER} payload: {e}")))?;
-    let mut container = container_from_meta(meta, source.len(), |range| {
+    let mut container = container_from_meta(meta, source.len(), |range, _| {
         BlobHandle::Ranged(RangedBlob::new(Arc::clone(source), range))
     })?;
     container.pending_memory = Some(pending);

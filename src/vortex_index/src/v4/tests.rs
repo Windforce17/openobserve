@@ -3427,3 +3427,123 @@ fn v4_page_filter_prunes_source_reads_and_streams_broad_source_waves() {
         }
     }
 }
+
+#[test]
+fn v4_demote_releases_shared_handle_page_meta_heap_bytes_and_lazy_field_lookup() {
+    // 32 pages x 128 rows with string columns so `PageMeta.min/max` carry `StatScalar::Str`
+    // heap allocations, plus 300 extra columns so materializing full Arrow `Schema` is obvious.
+    let page_rows = 128usize;
+    let n_pages = 32usize;
+    let n_rows = page_rows * n_pages;
+    let mut fields = vec![
+        Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
+        Field::new("service", DataType::Utf8View, true),
+        Field::new("pod", DataType::Utf8View, true),
+    ];
+    for i in 0..300usize {
+        fields.push(Field::new(format!("extra_attr_{i:03}"), DataType::Utf8View, true));
+    }
+    let schema = Arc::new(Schema::new(fields));
+    let ts: Vec<i64> = (0..n_rows).map(|i| 1_700_000_000_000 - i as i64).collect();
+    let svcs: Vec<String> = (0..n_rows)
+        .map(|i| format!("service-long-prefix-{:04}-xyz", i / page_rows))
+        .collect();
+    let pods: Vec<String> = (0..n_rows)
+        .map(|i| format!("pod-deployment-replica-{:05}", i))
+        .collect();
+    let mut cols: Vec<Arc<dyn Array>> = vec![
+        Arc::new(Int64Array::from(ts)),
+        Arc::new(StringViewArray::from(
+            svcs.iter().map(|s| Some(s.as_str())).collect::<Vec<_>>(),
+        )),
+        Arc::new(StringViewArray::from(
+            pods.iter().map(|s| Some(s.as_str())).collect::<Vec<_>>(),
+        )),
+    ];
+    for _ in 0..300usize {
+        cols.push(Arc::new(StringViewArray::from(vec![None::<&str>; n_rows])));
+    }
+    let batch = RecordBatch::try_new(Arc::clone(&schema), cols).unwrap();
+    let sources: Vec<String> = (0..n_rows)
+        .map(|i| format!("{{\"service\":\"{}\"}}", svcs[i]))
+        .collect();
+
+    let mut dw = VixV4Writer::new(
+        &schema,
+        VixV4WriteOptions {
+            page_rows,
+            stripe_pages: 16,
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap();
+    dw.push_batch(batch.clone(), sources.clone(), None).unwrap();
+    let fin = dw.finish().unwrap();
+    let data_bytes = Bytes::from(fin.output.to_bytes().unwrap());
+
+    let mut idx_opts = crate::VixWriterOptions::default();
+    idx_opts.docs_passthrough = true;
+    idx_opts.vxi_v2 = true;
+    let mut iw = crate::VixWriter::new(&schema, idx_opts, false);
+    iw.push_batch_with_source_index_only(&batch, &StringArray::from(sources), None)
+        .unwrap();
+    iw.set_data_footer(fin.footer_payload);
+    iw.set_data_object_bytes(data_bytes.len() as u64);
+    let (idx_raw, _) = iw.finish_index_sidecar(n_rows as u64).unwrap();
+    let idx_bytes = Bytes::from(idx_raw);
+
+    let data_src = CountingRangeSource::new(data_bytes.clone());
+    let idx_src = CountingRangeSource::new(idx_bytes);
+    let mut rdr = crate::VixReader::open_ranged_with_index_sidecar_first(
+        Arc::clone(&data_src) as Arc<dyn VixRangeSource>,
+        Some(Arc::clone(&idx_src) as Arc<dyn VixRangeSource>),
+        true,
+    )
+    .unwrap();
+
+    // 1. Both `DocsPointReader::field_by_name` and `VixReader::docs_field_by_name` must resolve
+    //    stored field types WITHOUT materializing the full Arrow Schema.
+    let detached = rdr.detached_docs();
+    let f1 = detached.field_by_name("service").unwrap().unwrap();
+    assert_eq!(f1.data_type(), &DataType::Utf8View);
+    assert!(detached.field_by_name("no_such_col").unwrap().is_none());
+    let f2 = rdr.docs_field_by_name("pod").unwrap().unwrap();
+    assert_eq!(f2.data_type(), &DataType::Utf8View);
+    let shared = rdr
+        .v4_docs_shared()
+        .expect("lazy v4 handle opened during field lookup");
+    assert!(
+        !shared.is_schema_materialized(),
+        "field_by_name must never eagerly materialize full v4 Arrow Schema"
+    );
+
+    // 2. Loading string column page tables must account for `StatScalar::Str` heap bytes
+    //    inside `PageMeta.min/max`, strictly exceeding raw `n_pages * size_of::<PageMeta>()`.
+    let bytes_before_pt = shared.retained_bytes();
+    let _ = rdr.read_docs_columns_rows(&["service", "pod"], &[0, 500]).unwrap();
+    let bytes_after_pt = shared.retained_bytes();
+    let raw_struct_bytes = 2 * n_pages * std::mem::size_of::<PageMeta>();
+    assert!(
+        bytes_after_pt > bytes_before_pt + raw_struct_bytes + 1_024,
+        "retained_bytes must account for PageMeta StatScalar::Str heap bytes + map overhead \
+         (delta={} vs raw_struct_bytes={raw_struct_bytes})",
+        bytes_after_pt.saturating_sub(bytes_before_pt)
+    );
+
+    // 3. `VixReader::demote()` must release its strong reference to `VixDocsV4Shared` so
+    //    `V4_DOCS_CACHE` evictions actually free memory, while subsequent reads still work.
+    assert_eq!(Arc::strong_count(&shared), 2);
+    let _ = rdr.demote();
+    assert!(
+        rdr.v4_docs_shared().is_none(),
+        "demote() must release V4DocsBacking::Ranged.opened"
+    );
+    assert_eq!(
+        Arc::strong_count(&shared),
+        1,
+        "demoted VixReader must not pin VixDocsV4Shared after cache eviction"
+    );
+    let after_demote = rdr.read_docs_columns_rows(&["service"], &[10]).unwrap();
+    assert_eq!(after_demote.num_rows(), 1);
+}
