@@ -2929,6 +2929,15 @@ pub struct Limit {
     )]
     pub vix_fetch_timeout: u64,
     #[env_config(
+        name = "ZO_V4_COALESCE_GAP_BYTES",
+        default = 65536,
+        help = "Coalescing gap (bytes) for adjacent v4 analytical column range reads \
+                (scan, partial aggregation, native docs expr, residual reads). Higher \
+                values can bridge skipped columns between projected columns subject to \
+                per-range span and read-amplification guardrails. 0 falls back to 64 KiB."
+    )]
+    pub v4_coalesce_gap_bytes: u64,
+    #[env_config(
         name = "ZO_FILE_DOWNLOAD_PIPELINED_WRITE",
         default = true,
         help = "Overlap network reads with bounded double-buffered disk writes. False restores per-chunk blocking writes."
@@ -4422,8 +4431,27 @@ pub struct S3 {
     #[env_config(name = "ZO_S3_MAX_IDLE_PER_HOST", default = 0)]
     pub max_idle_per_host: usize,
     // https://github.com/hyperium/hyper/issues/2136#issuecomment-589488526
-    #[env_config(name = "ZO_S3_CONNECTION_KEEPALIVE_TIMEOUT", default = 20)] // seconds
+    #[env_config(
+        name = "ZO_S3_CONNECTION_KEEPALIVE_TIMEOUT",
+        default = 20,
+        help = "HTTP/2 keepalive interval and timeout in seconds when \
+                ZO_S3_FEATURE_HTTP2_ONLY is true (0 resets to 20s)."
+    )]
     pub keepalive_timeout: u64, // aws s3 by has timeout of 20 sec
+    #[env_config(
+        name = "ZO_S3_POOL_IDLE_TIMEOUT",
+        default = 0,
+        help = "Idle HTTP connection pool timeout in seconds for object-store clients. \
+                0 keeps the HTTP client default (90s)."
+    )]
+    pub pool_idle_timeout: u64,
+    #[env_config(
+        name = "ZO_S3_READ_TIMEOUT",
+        default = 0,
+        help = "Per-read socket timeout in seconds for object-store responses (resets on \
+                every received chunk). 0 disables."
+    )]
+    pub read_timeout: u64,
     #[env_config(
         name = "ZO_S3_MULTI_PART_UPLOAD_SIZE",
         default = 100,

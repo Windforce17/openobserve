@@ -367,6 +367,17 @@ impl Default for VixV4ScanOptions {
     }
 }
 
+impl VixV4ScanOptions {
+    /// Scan options initialized with the process-wide configured coalescing gap
+    /// (`ZO_V4_COALESCE_GAP_BYTES`), while keeping [`Default::default`] stable at 64 KiB.
+    pub fn configured() -> Self {
+        Self {
+            coalesce_gap_bytes: super::v4_coalesce_gap_bytes(),
+            ..Self::default()
+        }
+    }
+}
+
 /// Caller-supplied page-level row filter evaluated inside each scan wave BEFORE
 /// fetching non-filter projected columns and `_source` micro-blocks.
 ///
@@ -1417,7 +1428,6 @@ impl VixDocsV4 {
         if missing.is_empty() {
             return Ok(());
         }
-
         let mut decoded = Vec::with_capacity(missing.len());
         if self.shared.meta.is_v2() {
             let pt_blob = self
@@ -1433,7 +1443,9 @@ impl VixDocsV4 {
                 let s = pt_blob.start + col.page_table_offset;
                 ranges.push(s..s + u64::from(col.page_table_len));
             }
-            let fetched = self.storage.fetch_many(ranges, 64 * 1024)?;
+            let fetched = self
+                .storage
+                .fetch_many(ranges, super::v4_coalesce_gap_bytes())?;
             for (idx, raw) in missing.into_iter().zip(fetched) {
                 let col = &self.shared.meta.columns[idx];
                 let pt =

@@ -1999,7 +1999,7 @@ impl VixCoreOpener {
                                     .common
                                     .vix_scan_decode_threads,
                                 utf8_as_view,
-                                ..Default::default()
+                                ..vortex_index::VixV4ScanOptions::configured()
                             };
                             let op_mem = Some(&operation)
                                 .filter(|op| op.reservation.lock().is_some());

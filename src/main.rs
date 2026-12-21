@@ -353,6 +353,9 @@ async fn run() -> Result<(), anyhow::Error> {
             openobserve::service::search::vix::set_sidecar_first_open(
                 config::get_config().limit.vix_sidecar_first_open,
             );
+            openobserve::service::search::vix::set_v4_coalesce_gap_bytes(
+                config::get_config().limit.v4_coalesce_gap_bytes,
+            );
 
             // ingester init
             if let Err(e) = ingester::init().await {

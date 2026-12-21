@@ -19,8 +19,8 @@
 //!   active dict slot and emits one batched `push_slice` per group per page (cutting dynamic
 //!   virtual dispatch by ~1,000x!).
 //! - Selective filters (`column_bounds` / `str_predicates`): two-phase late materialization
-//!   with 64 KiB coalescing gap, reusing bound-decoded arrays and fetching key/agg columns
-//!   only for pages with surviving rows!
+//!   with `v4_coalesce_gap_bytes()` coalescing gap, reusing bound-decoded arrays and fetching
+//!   key/agg columns only for pages with surviving rows!
 //! - High-cardinality safety: exposes `estimated_bytes()`, `clear()`, and per-wave flush hook
 //!   so callers can enforce DataFusion `MemoryPool` bounds and early-emit partial batches.
 
@@ -55,9 +55,6 @@ use crate::{
     error::{Result, VixError},
     source::check_read_cancelled,
 };
-
-/// Default coalescing gap for `cols_v4` analytical column reads (matches `VixV4ScanOptions`).
-const AGG_COLS_COALESCE_GAP_BYTES: u64 = 64 * 1024;
 
 /// Logical grouping key type supported by `v4::agg`.
 /// 32-bit variants (`I32`, `U32`) require exact 32-bit physical storage so wider 64-bit files
@@ -737,7 +734,7 @@ fn is_reserved_absent_unsafe(name: &str) -> bool {
     )
 }
 
-/// Fetch ranges in byte-bounded chunks (`<= cap`) using `AGG_COLS_COALESCE_GAP_BYTES` (64 KiB).
+/// Fetch ranges in byte-bounded chunks (`<= cap`) using the configured `v4_coalesce_gap_bytes()`.
 fn fetch_ranges_bounded(
     storage: &super::reader::V4Storage,
     ranges: Vec<Range<u64>>,
@@ -746,9 +743,10 @@ fn fetch_ranges_bounded(
     if ranges.is_empty() {
         return Ok(Vec::new());
     }
+    let gap = super::v4_coalesce_gap_bytes();
     let total: u64 = ranges.iter().map(|r| r.end - r.start).sum();
     if total <= cap_bytes || ranges.len() <= 1 {
-        return storage.fetch_many(ranges, AGG_COLS_COALESCE_GAP_BYTES);
+        return storage.fetch_many(ranges, gap);
     }
     let mut out = Vec::with_capacity(ranges.len());
     let mut start = 0usize;
@@ -763,7 +761,7 @@ fn fetch_ranges_bounded(
             acc += len;
             end += 1;
         }
-        let chunk = storage.fetch_many(ranges[start..end].to_vec(), AGG_COLS_COALESCE_GAP_BYTES)?;
+        let chunk = storage.fetch_many(ranges[start..end].to_vec(), gap)?;
         out.extend(chunk);
         start = end;
     }

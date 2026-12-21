@@ -255,6 +255,38 @@ impl ObjectStore for Remote {
     }
 }
 
+fn build_aws_client_options(s3: &config::S3) -> object_store::ClientOptions {
+    let mut opts = object_store::ClientOptions::default()
+        .with_connect_timeout(std::time::Duration::from_secs(s3.connect_timeout))
+        .with_timeout(std::time::Duration::from_secs(s3.request_timeout))
+        .with_allow_invalid_certificates(s3.allow_invalid_certificates)
+        .with_allow_http(true);
+    if s3.read_timeout > 0 {
+        opts = opts.with_read_timeout(Duration::from_secs(s3.read_timeout));
+    }
+    if s3.pool_idle_timeout > 0 {
+        // `object_store` defaults to `http1_only = true`, `randomize_addresses = true`,
+        // and reqwest's 90s `pool_idle_timeout`. Override only when explicitly configured.
+        opts = opts.with_pool_idle_timeout(Duration::from_secs(s3.pool_idle_timeout));
+    }
+    if s3.feature_http1_only {
+        opts = opts.with_http1_only();
+    }
+    if s3.feature_http2_only {
+        opts = opts.with_http2_only();
+        if s3.keepalive_timeout > 0 {
+            let ka = Duration::from_secs(s3.keepalive_timeout);
+            opts = opts
+                .with_http2_keep_alive_interval(ka)
+                .with_http2_keep_alive_timeout(ka);
+        }
+    }
+    if s3.max_idle_per_host > 0 {
+        opts = opts.with_pool_max_idle_per_host(s3.max_idle_per_host)
+    }
+    opts
+}
+
 fn cos_forbid_overwrite_headers() -> reqwest::header::HeaderMap {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(
@@ -274,23 +306,9 @@ fn init_aws_config_with_headers(
 ) -> object_store::Result<object_store::aws::AmazonS3> {
     let cfg = get_config();
     let is_cos = config::is_cos_endpoint(&config.provider, &config.server_url);
-    let mut opts = object_store::ClientOptions::default()
-        .with_connect_timeout(std::time::Duration::from_secs(cfg.s3.connect_timeout))
-        .with_timeout(std::time::Duration::from_secs(cfg.s3.request_timeout))
-        .with_allow_invalid_certificates(cfg.s3.allow_invalid_certificates)
-        .with_http2_keep_alive_timeout(Duration::from_secs(cfg.s3.keepalive_timeout))
-        .with_allow_http(true);
+    let mut opts = build_aws_client_options(&cfg.s3);
     if let Some(headers) = default_headers {
         opts = opts.with_default_headers(headers);
-    }
-    if cfg.s3.feature_http1_only {
-        opts = opts.with_http1_only();
-    }
-    if cfg.s3.feature_http2_only {
-        opts = opts.with_http2_only();
-    }
-    if cfg.s3.max_idle_per_host > 0 {
-        opts = opts.with_pool_max_idle_per_host(cfg.s3.max_idle_per_host)
     }
     let force_hosted_style = cfg.s3.feature_force_hosted_style || is_cos;
     let retry_config = object_store::RetryConfig {
@@ -823,5 +841,71 @@ mod download_io_metrics_tests {
             .unwrap();
         assert_eq!(response.bytes().await.unwrap(), b"23456".as_slice());
         assert_eq!(bytes.get(), 5);
+    }
+
+    #[test]
+    fn aws_client_options_separates_pool_idle_timeout_from_h2_keepalive() {
+        use object_store::ClientConfigKey;
+
+        let mut s3 = config::S3::default();
+        s3.connect_timeout = 10;
+        s3.request_timeout = 60;
+        s3.keepalive_timeout = 20;
+        s3.pool_idle_timeout = 0;
+        s3.read_timeout = 15;
+        s3.max_idle_per_host = 128;
+
+        let opts = build_aws_client_options(&s3);
+        assert_eq!(
+            opts.get_config_value(&ClientConfigKey::PoolIdleTimeout),
+            None,
+            "pool_idle_timeout=0 must leave reqwest default (90s) untouched even when keepalive_timeout=20"
+        );
+        assert_eq!(
+            opts.get_config_value(&ClientConfigKey::ReadTimeout)
+                .as_deref(),
+            Some("15s")
+        );
+        assert_eq!(
+            opts.get_config_value(&ClientConfigKey::PoolMaxIdlePerHost)
+                .as_deref(),
+            Some("128")
+        );
+        assert_eq!(
+            opts.get_config_value(&ClientConfigKey::RandomizeAddresses)
+                .as_deref(),
+            Some("true"),
+            "object_store DNS IP shuffling must stay enabled"
+        );
+        assert_eq!(
+            opts.get_config_value(&ClientConfigKey::Http2KeepAliveTimeout),
+            None,
+            "HTTP/2 keepalive must not be set on HTTP/1.1 default clients"
+        );
+
+        s3.pool_idle_timeout = 20;
+        let idle_opts = build_aws_client_options(&s3);
+        assert_eq!(
+            idle_opts
+                .get_config_value(&ClientConfigKey::PoolIdleTimeout)
+                .as_deref(),
+            Some("20s"),
+            "explicit pool_idle_timeout must configure PoolIdleTimeout"
+        );
+
+        s3.feature_http2_only = true;
+        let h2_opts = build_aws_client_options(&s3);
+        assert_eq!(
+            h2_opts
+                .get_config_value(&ClientConfigKey::Http2KeepAliveInterval)
+                .as_deref(),
+            Some("20s")
+        );
+        assert_eq!(
+            h2_opts
+                .get_config_value(&ClientConfigKey::Http2KeepAliveTimeout)
+                .as_deref(),
+            Some("20s")
+        );
     }
 }

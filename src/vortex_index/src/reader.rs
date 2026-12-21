@@ -4416,7 +4416,7 @@ impl VixReader {
                 None,
                 &[],
                 &[],
-                &crate::v4::VixV4ScanOptions::default(),
+                &crate::v4::VixV4ScanOptions::configured(),
                 &mut |b| {
                     batches.push(b);
                     Ok(())
@@ -4518,7 +4518,7 @@ impl VixReader {
                     None,
                     &[],
                     &[],
-                    &crate::v4::VixV4ScanOptions::default(),
+                    &crate::v4::VixV4ScanOptions::configured(),
                     &mut |batch| {
                         check_read_cancelled()?;
                         if batch.num_rows() > count - next {

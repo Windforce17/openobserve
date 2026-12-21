@@ -590,6 +590,15 @@ pub async fn range_bytes_with_owner(
             "range response exceeds its admitted byte length",
         )),
     };
+    let short_body = |got: usize, expected: usize| object_store::Error::Generic {
+        store: "VIX admitted read",
+        source: Box::new(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!(
+                "range response shorter than its declared byte length: expected {expected}, got {got}"
+            ),
+        )),
+    };
     let limit = result
         .range
         .end
@@ -633,12 +642,18 @@ pub async fn range_bytes_with_owner(
         } => {
             let _owner = owner;
             let Some(first) = stream.next().await.transpose()? else {
+                if limit > 0 {
+                    return Err(short_body(0, limit));
+                }
                 return Ok(Bytes::new());
             };
             if first.len() > limit {
                 return Err(invalid_body());
             }
             let Some(second) = stream.next().await.transpose()? else {
+                if first.len() != limit {
+                    return Err(short_body(first.len(), limit));
+                }
                 return Ok(first);
             };
             if second.len() > limit - first.len() {
@@ -658,6 +673,9 @@ pub async fn range_bytes_with_owner(
                     return Err(invalid_body());
                 }
                 bytes.extend_from_slice(&chunk);
+            }
+            if bytes.len() != limit {
+                return Err(short_body(bytes.len(), limit));
             }
             Ok(Bytes::from(bytes))
         }
@@ -1169,5 +1187,84 @@ mod tests {
         let result = cache_fs.rename_if_not_exists("default", &from, &to).await;
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), Error::NotImplemented { .. }));
+    }
+
+    #[tokio::test]
+    async fn admitted_stream_rejects_short_body_and_allows_empty_or_clipped_range() {
+        let short_single = GetResult {
+            extensions: Default::default(),
+            payload: object_store::GetResultPayload::Stream(
+                futures::stream::iter([Ok(Bytes::from_static(b"12"))]).boxed(),
+            ),
+            range: 0..4,
+            meta: ObjectMeta {
+                location: Path::from("short-single"),
+                last_modified: *BASE_TIME,
+                size: 4,
+                e_tag: None,
+                version: None,
+            },
+            attributes: Default::default(),
+        };
+        assert!(range_bytes_with_owner(short_single, None, 4).await.is_err());
+
+        let short_multi = GetResult {
+            extensions: Default::default(),
+            payload: object_store::GetResultPayload::Stream(
+                futures::stream::iter([
+                    Ok(Bytes::from_static(b"1")),
+                    Ok(Bytes::from_static(b"2")),
+                ])
+                .boxed(),
+            ),
+            range: 0..4,
+            meta: ObjectMeta {
+                location: Path::from("short-multi"),
+                last_modified: *BASE_TIME,
+                size: 4,
+                e_tag: None,
+                version: None,
+            },
+            attributes: Default::default(),
+        };
+        assert!(range_bytes_with_owner(short_multi, None, 4).await.is_err());
+
+        let empty = GetResult {
+            extensions: Default::default(),
+            payload: object_store::GetResultPayload::Stream(futures::stream::empty().boxed()),
+            range: 0..0,
+            meta: ObjectMeta {
+                location: Path::from("empty-range"),
+                last_modified: *BASE_TIME,
+                size: 4,
+                e_tag: None,
+                version: None,
+            },
+            attributes: Default::default(),
+        };
+        assert_eq!(
+            range_bytes_with_owner(empty, None, 0).await.unwrap(),
+            Bytes::new()
+        );
+
+        let clipped = GetResult {
+            extensions: Default::default(),
+            payload: object_store::GetResultPayload::Stream(
+                futures::stream::iter([Ok(Bytes::from_static(b"eof"))]).boxed(),
+            ),
+            range: 10..13,
+            meta: ObjectMeta {
+                location: Path::from("clipped-eof"),
+                last_modified: *BASE_TIME,
+                size: 13,
+                e_tag: None,
+                version: None,
+            },
+            attributes: Default::default(),
+        };
+        assert_eq!(
+            range_bytes_with_owner(clipped, None, 100).await.unwrap(),
+            Bytes::from_static(b"eof")
+        );
     }
 }

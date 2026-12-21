@@ -2059,7 +2059,7 @@ impl VixDocs {
                 io_wave_pages: 1,
                 max_wave_pages: 1,
                 utf8_as_view: false,
-                ..Default::default()
+                ..crate::v4::VixV4ScanOptions::configured()
             };
             v4.scan_page_range(
                 0..v4.page_count(),
@@ -2166,7 +2166,7 @@ impl VixDocs {
             let opts = crate::v4::VixV4ScanOptions {
                 decode_threads,
                 limit: limit.map(|l| l as usize),
-                ..Default::default()
+                ..crate::v4::VixV4ScanOptions::configured()
             };
             v4.scan_page_range(
                 0..v4.page_count(),
@@ -3120,21 +3120,21 @@ impl VixDocs {
                                             decode_threads: 4,
                                             max_wave_pages: 64,
                                             progressive_wave_start: 4,
-                                            ..Default::default()
+                                            ..crate::v4::VixV4ScanOptions::configured()
                                         }
                                     } else if wants_source {
                                         crate::v4::VixV4ScanOptions {
                                             decode_threads: 4,
                                             max_wave_pages: 8,
                                             progressive_wave_start: 1,
-                                            ..Default::default()
+                                            ..crate::v4::VixV4ScanOptions::configured()
                                         }
                                     } else {
                                         crate::v4::VixV4ScanOptions {
                                             decode_threads: 4,
                                             max_wave_pages: 32,
                                             progressive_wave_start: 1,
-                                            ..Default::default()
+                                            ..crate::v4::VixV4ScanOptions::configured()
                                         }
                                     };
                                     let mut emit_v4 = |batch: RecordBatch| -> Result<()> {

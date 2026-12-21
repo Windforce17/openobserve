@@ -1561,7 +1561,7 @@ impl VixDocsInput {
 
 pub use vortex_index::{
     initialize_reader_compact, set_sidecar_first_open, set_source_prefix_decode,
-    set_tail_fetch_size, set_walk_verify_min_bytes,
+    set_tail_fetch_size, set_v4_coalesce_gap_bytes, set_walk_verify_min_bytes,
 };
 
 /// A warmup attempt distinguishes retryable contention from terminal skips.

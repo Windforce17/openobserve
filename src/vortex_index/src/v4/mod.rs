@@ -29,6 +29,31 @@ pub mod writer;
 #[cfg(test)]
 mod tests;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Default coalescing gap for `v4` column range reads when unconfigured (64 KiB).
+pub const DEFAULT_V4_COALESCE_GAP_BYTES: u64 = 64 * 1024;
+
+static V4_COALESCE_GAP_BYTES: AtomicU64 = AtomicU64::new(DEFAULT_V4_COALESCE_GAP_BYTES);
+
+/// Process-wide coalescing gap for `v4` analytical column range fetches
+/// (`ZO_V4_COALESCE_GAP_BYTES`). `0` restores [`DEFAULT_V4_COALESCE_GAP_BYTES`] (64 KiB).
+pub fn set_v4_coalesce_gap_bytes(bytes: u64) {
+    V4_COALESCE_GAP_BYTES.store(
+        if bytes == 0 {
+            DEFAULT_V4_COALESCE_GAP_BYTES
+        } else {
+            bytes
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// Active process-wide coalescing gap for `v4` analytical column range fetches.
+pub fn v4_coalesce_gap_bytes() -> u64 {
+    V4_COALESCE_GAP_BYTES.load(Ordering::Relaxed)
+}
+
 pub use agg::{
     NoopF64Sink, V4AggColState, V4AggExprSpec, V4AggOutcome, V4AggQuery, V4AggTable, V4F64Sink,
     V4GroupKeyKind, V4GroupKeySpec, V4KeyVal, V4ScalarKind,

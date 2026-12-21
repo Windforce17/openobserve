@@ -38,7 +38,6 @@ use crate::{
 };
 
 const FULL_SCAN_WAVE_PAGES: usize = 32;
-const COALESCE_GAP_BYTES: u64 = 64 * 1024;
 
 /// Native v4 columnar predicate AST evaluated directly over `cols_v4` pages.
 #[derive(Debug, Clone)]
@@ -1205,7 +1204,7 @@ fn fetch_wave_column(
     let fetched = if ranges.is_empty() {
         Vec::new()
     } else {
-        v4.storage.fetch_many(ranges, COALESCE_GAP_BYTES)?
+        v4.storage.fetch_many(ranges, super::v4_coalesce_gap_bytes())?
     };
     Ok(slots
         .into_iter()

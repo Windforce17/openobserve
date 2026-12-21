@@ -981,6 +981,14 @@ impl Drop for FetchAdmissionTimer<'_> {
     }
 }
 
+/// Maximum single coalesced physical range span (4 MiB): prevents multi-gap
+/// snowballing past wave memory bounds and keeping single GETs bounded.
+const MAX_COALESCED_RANGE_BYTES: u64 = 4 * 1024 * 1024;
+/// Small coalesced spans (up to 256 KiB, where S3 transfer time is still far below
+/// an extra Range GET RTT) bridge freely within `max_gap` without enforcing the
+/// read-amplification ratio; larger spans enforce <= 1.5x amplification.
+const COALESCE_SMALL_SPAN_BYTES: u64 = 256 * 1024;
+
 /// Coalesce using the object_store gap policy capped at `max_gap`, but never
 /// create a physical request larger than the process byte ceiling. The
 /// resulting total is the reservation: slices retain their coalesced owner,
@@ -1043,16 +1051,29 @@ fn plan_ranges(
     // must split backend requests rather than fail because optional gaps do not.
     let max_gap = max_gap.min(object_store::OBJECT_STORE_COALESCE_DEFAULT);
     let mut coalesced: Vec<Range<u64>> = Vec::with_capacity(physical.len());
+    let mut coalesced_useful: Vec<u64> = Vec::with_capacity(physical.len());
     for range in physical {
+        let range_len = range.end - range.start;
         if let Some(last) = coalesced.last_mut() {
             let gap = range.start - last.end;
-            if gap <= max_gap && gap <= (budget - bytes) as u64 {
+            let new_span = range.end - last.start;
+            let new_useful = *coalesced_useful.last().unwrap() + range_len;
+            let new_gap_total = new_span - new_useful;
+            let amp_ok = new_span <= COALESCE_SMALL_SPAN_BYTES
+                || new_gap_total.saturating_mul(2) <= new_useful;
+            if gap <= max_gap
+                && gap <= (budget - bytes) as u64
+                && new_span <= MAX_COALESCED_RANGE_BYTES
+                && amp_ok
+            {
                 last.end = range.end;
+                *coalesced_useful.last_mut().unwrap() = new_useful;
                 bytes += gap as usize;
                 continue;
             }
         }
         coalesced.push(range);
+        coalesced_useful.push(range_len);
     }
     Ok((coalesced, bytes))
 }
@@ -2309,6 +2330,47 @@ mod tests {
         let (physical, bytes) = plan_ranges(&[20..22, 0..2], 22, overhead + 64, 16).unwrap();
         assert_eq!(physical, vec![0..2, 20..22]);
         assert_eq!(bytes, overhead + 4);
+    }
+
+    #[test]
+    fn plan_ranges_caps_read_amplification_and_max_coalesced_span() {
+        const KIB: u64 = 1024;
+        const MIB: u64 = 1024 * 1024;
+        let gap_256k = 256 * KIB;
+        let budget = 256 * MIB as usize;
+
+        // Sparse 64 KiB slices separated by 192 KiB gaps would amplify reads 2.5x-3.9x:
+        // guardrail keeps them separate instead of bridging.
+        let sparse: Vec<Range<u64>> = (0..32u64)
+            .map(|i| i * 256 * KIB..i * 256 * KIB + 64 * KIB)
+            .collect();
+        let (physical, _) = plan_ranges(&sparse, 32 * 256 * KIB, budget, gap_256k).unwrap();
+        assert_eq!(physical.len(), 32);
+
+        // Small multi-column slice reads (total span <= 256 KiB, gaps <= 64 KiB) still
+        // coalesce into one GET to avoid paying extra S3 RTTs for tiny spans.
+        let small_sliced = [0..12 * KIB, 44 * KIB..56 * KIB, 88 * KIB..100 * KIB];
+        let (physical, _) = plan_ranges(&small_sliced, 256 * KIB, budget, 64 * KIB).unwrap();
+        assert_eq!(physical, vec![0..100 * KIB]);
+
+        // Dense 256 KiB slices separated by 200 KiB gap (1.39x <= 1.5x, 712 KiB <= 4 MiB)
+        // still coalesce to cut S3 RTTs.
+        let dense = [0..256 * KIB, 456 * KIB..712 * KIB];
+        let (physical, _) = plan_ranges(&dense, 1024 * KIB, budget, gap_256k).unwrap();
+        assert_eq!(physical, vec![0..712 * KIB]);
+
+        // Multi-range snowballing stops at MAX_COALESCED_RANGE_BYTES (4 MiB) so every
+        // coalesced GET stays within wave memory bounds.
+        let wide: Vec<Range<u64>> = (0..10u64)
+            .map(|i| i * 576 * KIB..i * 576 * KIB + 512 * KIB)
+            .collect();
+        let (physical, _) = plan_ranges(&wide, 10 * 576 * KIB, budget, gap_256k).unwrap();
+        assert!(physical.len() >= 2);
+        assert!(
+            physical
+                .iter()
+                .all(|r| r.end - r.start <= MAX_COALESCED_RANGE_BYTES)
+        );
     }
 
     #[tokio::test]
