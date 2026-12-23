@@ -110,8 +110,8 @@ mod stats;
 mod term_accumulator;
 pub mod test_support;
 mod tokenizer;
-mod view_detach;
 pub mod v4;
+mod view_detach;
 pub mod vxi_v2;
 mod writer;
 mod zstd_prefix;
@@ -157,16 +157,16 @@ pub use stats::{
     ColumnChunkStat, ColumnChunkStats, DEFAULT_STATS_MAX_BYTES, DEFAULT_STATS_MIN_DENSITY,
     FileColumnStats, SpliceableStats, StatValue, validate_spliceable,
 };
+pub use tokenizer::{o2_tokenize, o2_tokenize_each};
 pub use v4::{
-    DEFAULT_V4_COALESCE_GAP_BYTES, META_VERSION_V1, META_VERSION_V2, V4AggColState,
-    V4AggExprSpec, V4AggOutcome, V4AggQuery, V4AggTable, V4F64Sink, V4GroupKeyKind,
-    V4GroupKeySpec, V4KeyVal, V4ScalarKind, VIX_DATA_FORMAT_V4, VixDocsV4, VixDocsV4Shared,
-    VixV4PageFilter, VixV4PageFilterDecision, VixV4ScanOptions, VixV4StrMatch, VixV4StrPredicate,
-    VixV4WriteOptions, VixV4Writer,
-    merge_v4_passthrough_with_meta_version, set_v4_coalesce_gap_bytes, v4_coalesce_gap_bytes,
+    DEFAULT_V4_COALESCE_GAP_BYTES, META_VERSION_V1, META_VERSION_V2, V4AggColState, V4AggExprSpec,
+    V4AggOutcome, V4AggQuery, V4AggTable, V4F64Sink, V4GroupKeyKind, V4GroupKeySpec, V4KeyVal,
+    V4ScalarKind, VIX_DATA_FORMAT_V4, VixDocsV4, VixDocsV4Shared, VixV4PageFilter,
+    VixV4PageFilterDecision, VixV4ScanOptions, VixV4StrMatch, VixV4StrPredicate, VixV4WriteOptions,
+    VixV4Writer, merge_v4_passthrough_with_meta_version, set_v4_coalesce_gap_bytes,
+    v4_coalesce_gap_bytes,
 };
 pub use vxi_v2::{VxiV2Reader, VxiV2WriteOptions};
-pub use tokenizer::o2_tokenize;
 pub use writer::{
     BloomOnlyHasher, DEFAULT_DOCS_CHUNK_BYTES, DEFAULT_DOCS_CHUNK_MAX_ROWS, ID_COL_NAME,
     ORIGINAL_DATA_COL_NAME, RawValueSink, SOURCE_COL_NAME, SOURCE_RENAMED_COL_NAME,

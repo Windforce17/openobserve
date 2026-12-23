@@ -134,25 +134,85 @@ impl TermAccumulator {
     }
 
     pub(crate) fn into_sorted_shards(self) -> Vec<SortedTermShard> {
-        let mut shards = Vec::new();
+        let mut non_empty: Vec<(u16, FastMap<Vec<u8>, Vec<u32>>)> = Vec::new();
         for (field_id, map) in self.fields.into_iter().enumerate() {
-            Self::push_sorted_shard(&mut shards, field_id as u16, map);
+            if !map.is_empty() {
+                non_empty.push((field_id as u16, map));
+            }
         }
-        Self::push_sorted_shard(&mut shards, KEY_FIELD_ID, self.key_terms);
-        shards
+        if !self.key_terms.is_empty() {
+            non_empty.push((KEY_FIELD_ID, self.key_terms));
+        }
+
+        let total_terms: usize = non_empty.iter().map(|(_, m)| m.len()).sum();
+        let max_threads = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .min(8);
+        let workers = if non_empty.len() >= 2 && total_terms >= 4_096 && max_threads > 1 {
+            max_threads.min(non_empty.len())
+        } else {
+            1
+        };
+
+        if workers <= 1 {
+            return non_empty
+                .into_iter()
+                .map(|(field_id, map)| Self::sort_shard(field_id, map))
+                .collect();
+        }
+
+        let shard_count = non_empty.len();
+        let mut indexed: Vec<(usize, u16, FastMap<Vec<u8>, Vec<u32>>)> = non_empty
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (fid, map))| (idx, fid, map))
+            .collect();
+        indexed.sort_unstable_by(|a, b| b.2.len().cmp(&a.2.len()));
+
+        let mut buckets: Vec<Vec<(usize, u16, FastMap<Vec<u8>, Vec<u32>>)>> =
+            (0..workers).map(|_| Vec::new()).collect();
+        let mut loads = vec![0usize; workers];
+        for item in indexed {
+            let lightest = loads
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, &load)| load)
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            loads[lightest] = loads[lightest].saturating_add(item.2.len());
+            buckets[lightest].push(item);
+        }
+
+        let mut ordered: Vec<Option<SortedTermShard>> = (0..shard_count).map(|_| None).collect();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers - 1);
+            let mut iter = buckets.into_iter();
+            let first_bucket = iter.next().unwrap_or_default();
+            for bucket in iter {
+                handles.push(scope.spawn(move || {
+                    bucket
+                        .into_iter()
+                        .map(|(idx, fid, map)| (idx, Self::sort_shard(fid, map)))
+                        .collect::<Vec<_>>()
+                }));
+            }
+            for (idx, fid, map) in first_bucket {
+                ordered[idx] = Some(Self::sort_shard(fid, map));
+            }
+            for handle in handles {
+                for (idx, shard) in handle.join().expect("term shard sort worker panicked") {
+                    ordered[idx] = Some(shard);
+                }
+            }
+        });
+        ordered.into_iter().map(Option::unwrap).collect()
     }
 
-    fn push_sorted_shard(
-        shards: &mut Vec<SortedTermShard>,
-        field_id: u16,
-        map: FastMap<Vec<u8>, Vec<u32>>,
-    ) {
-        if map.is_empty() {
-            return;
-        }
+    fn sort_shard(field_id: u16, map: FastMap<Vec<u8>, Vec<u32>>) -> SortedTermShard {
         let mut terms: Vec<_> = map.into_iter().collect();
         terms.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-        shards.push(SortedTermShard { field_id, terms });
+        SortedTermShard { field_id, terms }
     }
 
     fn map(&self, field_id: u16) -> Option<&FastMap<Vec<u8>, Vec<u32>>> {
@@ -271,6 +331,31 @@ mod tests {
         let bytes = terms.estimated_bytes();
         assert!(bytes >= 1024 * size_of::<u32>() + b"value".len());
         assert_eq!(terms.len(), 1);
+    }
+
+    #[test]
+    fn parallel_shard_sort_preserves_field_major_and_token_order() {
+        let mut terms = TermAccumulator::new(4);
+        for i in (0..2_000u32).rev() {
+            let tok = format!("tok_{i:05}");
+            terms.push(0, tok.as_bytes(), i);
+            terms.push(2, tok.as_bytes(), i + 1);
+            terms.push(3, tok.as_bytes(), i + 2);
+        }
+        terms.extend(KEY_FIELD_ID, b"f_b", [0, 1]);
+        terms.extend(KEY_FIELD_ID, b"f_a", [2, 3]);
+
+        let shards = terms.into_sorted_shards();
+        assert_eq!(
+            shards.iter().map(|s| s.field_id).collect::<Vec<_>>(),
+            [0, 2, 3, KEY_FIELD_ID]
+        );
+        for shard in &shards[..3] {
+            assert_eq!(shard.terms.len(), 2_000);
+            assert!(shard.terms.windows(2).all(|w| w[0].0 < w[1].0));
+        }
+        assert_eq!(shards[3].terms[0].0, b"f_a");
+        assert_eq!(shards[3].terms[1].0, b"f_b");
     }
 
     /// Run with:

@@ -6,17 +6,21 @@
 //! Replaces the Vortex-container `o2-vix-terms-v1` (28-46% of sidecar bytes in v1) with
 //! two independent, 4,096-ordinal block-addressed regions:
 //!
-//! 1. **`doc_count` blocks**: `BitPacker4x` packed `u32` arrays (~1-4 KiB per 4,096 terms).
-//!    Lets queries probe `doc_count` in O(1) without touching any posting slot or `plist`,
-//!    powering 0-plist cost estimation & bail-out.
+//! 1. **`doc_count` blocks**: `BitPacker4x` packed `u32` arrays (~1-4 KiB per 4,096 terms). Lets
+//!    queries probe `doc_count` in O(1) without touching any posting slot or `plist`, powering
+//!    0-plist cost estimation & bail-out.
 //! 2. **`posting_slot` blocks**: fixed 8-byte tagged `u64` slots + block-local `inline_pool`
 //!    (per-block `zstd-1` compressed if it shrinks by >= 10%):
-//!    - `tag 00` (`doc_count == 1`): `bits 31..0` = `doc_id: u32` (zero extra bytes, zero plist RTT)
-//!    - `tag 01` (`doc_count == 2`, `doc0 < 2^31`, `delta < 2^31`): `bits 61..31 = doc0`, `bits 30..0 = delta`
+//!    - `tag 00` (`doc_count == 1`): `bits 31..0` = `doc_id: u32` (zero extra bytes, zero plist
+//!      RTT)
+//!    - `tag 01` (`doc_count == 2`, `doc0 < 2^31`, `delta < 2^31`): `bits 61..31 = doc0`, `bits
+//!      30..0 = delta`
 //!    - `tag 10` (`doc_count == row_count`): `DenseAll` (zero bytes)
-//!    - `tag 11, bit 61 = 0` (`0` or `3..=16` docs inline): `bits 60..29 = inline_off (u32)`, `bits 28..0 = inline_len (u32)`
+//!    - `tag 11, bit 61 = 0` (`0` or `3..=16` docs inline): `bits 60..29 = inline_off (u32)`, `bits
+//!      28..0 = inline_len (u32)`
 //!    - `tag 11, bit 61 = 1` (`> 16` docs external `plist_v2`): `bits 60..21 = plist_offset (u40)`,
-//!      `bits 20..0 = plist_len (u21, or `0x1F_FFFF` sentinel -> 4B length stored at start of external record)`
+//!      `bits 20..0 = plist_len (u21, or `0x1F_FFFF` sentinel -> 4B length stored at start of
+//!      external record)`
 //!
 //! Directory header (`o2-vix-terms-dir-v2`) sits adjacent to the Puffin footer so a single
 //! 128 KiB fat-tail read opens the sidecar in 1 RTT.
@@ -58,9 +62,9 @@ impl PostingSlot {
         match *self {
             Self::Single(doc) => Ok(u64::from(doc)),
             Self::Pair(doc0, doc1) => {
-                let delta = doc1.checked_sub(doc0).ok_or_else(|| {
-                    VixError::Writer("pair slot doc_ids not ascending".into())
-                })?;
+                let delta = doc1
+                    .checked_sub(doc0)
+                    .ok_or_else(|| VixError::Writer("pair slot doc_ids not ascending".into()))?;
                 if doc0 >= (1 << 31) || delta >= (1 << 31) {
                     return Err(VixError::Writer("pair slot exceeds 31-bit bound".into()));
                 }
@@ -144,9 +148,8 @@ impl TermsV2Dir {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(
-            16 + self.doc_count_blocks.len() * 14 + self.slot_blocks.len() * 19,
-        );
+        let mut out =
+            Vec::with_capacity(16 + self.doc_count_blocks.len() * 14 + self.slot_blocks.len() * 19);
         out.extend_from_slice(TERMS_V2_MAGIC);
         out.extend_from_slice(&self.term_count.to_le_bytes());
         out.extend_from_slice(&self.block_ordinals.to_le_bytes());
@@ -463,71 +466,61 @@ impl TermsV2PartBuilder {
     }
 }
 
-/// Stitch one or more [`TermsV2Part`]s into `(terms_v2_bytes, terms_dir_v2_zstd_bytes, plist_v2_bytes)`.
+/// Stitch one or more [`TermsV2Part`]s into `(terms_v2_bytes, terms_dir_v2_zstd_bytes,
+/// plist_v2_bytes)`.
 pub fn stitch_terms_v2_parts(parts: Vec<TermsV2Part>) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    struct PendingBlock {
+        counts: Vec<u32>,
+        slots: Vec<u64>,
+        inline: Vec<u8>,
+    }
+    struct EncodedBlock {
+        dc_bytes: Vec<u8>,
+        slot_bytes: Vec<u8>,
+        raw_len: u32,
+        count: u16,
+        flags: u8,
+    }
+
+    let encode_block =
+        |block: &PendingBlock, compressor: &mut Compressor<'static>| -> Result<EncodedBlock> {
+            let count = block.counts.len() as u16;
+            let dc_bytes = encode_doc_count_block(&block.counts);
+            let mut raw = Vec::with_capacity(block.slots.len() * 8 + block.inline.len());
+            for &s in &block.slots {
+                raw.extend_from_slice(&s.to_le_bytes());
+            }
+            raw.extend_from_slice(&block.inline);
+            let raw_len = u32::try_from(raw.len())
+                .map_err(|_| VixError::Writer("terms_v2 slot block > 4 GiB".into()))?;
+            let comp = compressor
+                .compress(&raw)
+                .map_err(|e| VixError::Writer(format!("terms_v2 slot zstd: {e}")))?;
+            let (flags, slot_bytes) = if comp.len() * 100 < raw.len() * 90 {
+                (SLOT_BLOCK_FLAG_ZSTD, comp)
+            } else {
+                (0u8, raw)
+            };
+            let _ = u32::try_from(slot_bytes.len())
+                .map_err(|_| VixError::Writer("terms_v2 encoded slot block > 4 GiB".into()))?;
+            Ok(EncodedBlock {
+                dc_bytes,
+                slot_bytes,
+                raw_len,
+                count,
+                flags,
+            })
+        };
+
     let total_plist: usize = parts.iter().map(|p| p.plist_blob.len()).sum();
     let mut plist_blob = Vec::with_capacity(total_plist);
-    let mut terms_blob = Vec::new();
-    let mut doc_count_blocks = Vec::new();
-    let mut slot_blocks = Vec::new();
+    let total_terms_hint: usize = parts.iter().map(|p| p.doc_counts.len()).sum();
+    let mut pending_blocks: Vec<PendingBlock> =
+        Vec::with_capacity(total_terms_hint.div_ceil(TERMS_V2_BLOCK_ORDINALS));
     let mut cur_counts: Vec<u32> = Vec::with_capacity(TERMS_V2_BLOCK_ORDINALS);
     let mut cur_slots: Vec<u64> = Vec::with_capacity(TERMS_V2_BLOCK_ORDINALS);
     let mut cur_inline: Vec<u8> = Vec::with_capacity(16 * 1024);
     let mut term_count = 0u32;
-    let mut compressor = Compressor::new(VXI_V2_ZSTD_LEVEL)
-        .map_err(|e| VixError::Writer(format!("terms_v2 stitch zstd init: {e}")))?;
-
-    let flush_cur = |cur_counts: &mut Vec<u32>,
-                     cur_slots: &mut Vec<u64>,
-                     cur_inline: &mut Vec<u8>,
-                     terms_blob: &mut Vec<u8>,
-                     doc_count_blocks: &mut Vec<DocCountBlockMeta>,
-                     slot_blocks: &mut Vec<SlotBlockMeta>,
-                     compressor: &mut Compressor<'static>|
-     -> Result<()> {
-        if cur_counts.is_empty() {
-            return Ok(());
-        }
-        let count = cur_counts.len() as u16;
-        let dc_bytes = encode_doc_count_block(cur_counts);
-        let dc_off = terms_blob.len() as u64;
-        terms_blob.extend_from_slice(&dc_bytes);
-        doc_count_blocks.push(DocCountBlockMeta {
-            offset: dc_off,
-            len: dc_bytes.len() as u32,
-            count,
-        });
-
-        let mut raw = Vec::with_capacity(cur_slots.len() * 8 + cur_inline.len());
-        for &s in cur_slots.iter() {
-            raw.extend_from_slice(&s.to_le_bytes());
-        }
-        raw.extend_from_slice(cur_inline);
-        let raw_len = u32::try_from(raw.len())
-            .map_err(|_| VixError::Writer("terms_v2 slot block > 4 GiB".into()))?;
-        let sl_off = terms_blob.len() as u64;
-        let comp = compressor
-            .compress(&raw)
-            .map_err(|e| VixError::Writer(format!("terms_v2 slot zstd: {e}")))?;
-        let (flags, comp_len) = if comp.len() * 100 < raw.len() * 90 {
-            terms_blob.extend_from_slice(&comp);
-            (SLOT_BLOCK_FLAG_ZSTD, comp.len() as u32)
-        } else {
-            terms_blob.extend_from_slice(&raw);
-            (0u8, raw_len)
-        };
-        slot_blocks.push(SlotBlockMeta {
-            offset: sl_off,
-            comp_len,
-            raw_len,
-            count,
-            flags,
-        });
-        cur_counts.clear();
-        cur_slots.clear();
-        cur_inline.clear();
-        Ok(())
-    };
 
     for part in parts {
         let plist_base = plist_blob.len() as u64;
@@ -559,30 +552,108 @@ pub fn stitch_terms_v2_parts(parts: Vec<TermsV2Part>) -> Result<(Vec<u8>, Vec<u8
                 .checked_add(1)
                 .ok_or_else(|| VixError::Writer("terms_v2 term_count > u32::MAX".into()))?;
             if cur_counts.len() >= TERMS_V2_BLOCK_ORDINALS {
-                flush_cur(
-                    &mut cur_counts,
-                    &mut cur_slots,
-                    &mut cur_inline,
-                    &mut terms_blob,
-                    &mut doc_count_blocks,
-                    &mut slot_blocks,
-                    &mut compressor,
-                )?;
+                pending_blocks.push(PendingBlock {
+                    counts: std::mem::replace(
+                        &mut cur_counts,
+                        Vec::with_capacity(TERMS_V2_BLOCK_ORDINALS),
+                    ),
+                    slots: std::mem::replace(
+                        &mut cur_slots,
+                        Vec::with_capacity(TERMS_V2_BLOCK_ORDINALS),
+                    ),
+                    inline: std::mem::replace(&mut cur_inline, Vec::with_capacity(16 * 1024)),
+                });
             }
         }
     }
-    flush_cur(
-        &mut cur_counts,
-        &mut cur_slots,
-        &mut cur_inline,
-        &mut terms_blob,
-        &mut doc_count_blocks,
-        &mut slot_blocks,
-        &mut compressor,
-    )?;
+    if !cur_counts.is_empty() {
+        pending_blocks.push(PendingBlock {
+            counts: cur_counts,
+            slots: cur_slots,
+            inline: cur_inline,
+        });
+    }
 
     if term_count == 0 {
         return Ok((Vec::new(), Vec::new(), Vec::new()));
+    }
+
+    let max_threads = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(8);
+    let workers = if pending_blocks.len() >= 2 && max_threads > 1 {
+        max_threads.min(pending_blocks.len())
+    } else {
+        1
+    };
+
+    let encoded_blocks: Vec<EncodedBlock> = if workers <= 1 {
+        let mut compressor = Compressor::new(VXI_V2_ZSTD_LEVEL)
+            .map_err(|e| VixError::Writer(format!("terms_v2 stitch zstd init: {e}")))?;
+        let mut out = Vec::with_capacity(pending_blocks.len());
+        for b in &pending_blocks {
+            out.push(encode_block(b, &mut compressor)?);
+        }
+        out
+    } else {
+        let chunk_size = pending_blocks.len().div_ceil(workers);
+        let mut chunks_iter = pending_blocks.chunks(chunk_size);
+        let first_chunk = chunks_iter.next().unwrap_or(&[]);
+        std::thread::scope(|scope| -> Result<Vec<EncodedBlock>> {
+            let mut handles = Vec::with_capacity(workers - 1);
+            for chunk in chunks_iter {
+                handles.push(scope.spawn(move || -> Result<Vec<EncodedBlock>> {
+                    let mut compressor = Compressor::new(VXI_V2_ZSTD_LEVEL)
+                        .map_err(|e| VixError::Writer(format!("terms_v2 stitch zstd init: {e}")))?;
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for b in chunk {
+                        out.push(encode_block(b, &mut compressor)?);
+                    }
+                    Ok(out)
+                }));
+            }
+            let mut all = Vec::with_capacity(pending_blocks.len());
+            let mut compressor = Compressor::new(VXI_V2_ZSTD_LEVEL)
+                .map_err(|e| VixError::Writer(format!("terms_v2 stitch zstd init: {e}")))?;
+            for b in first_chunk {
+                all.push(encode_block(b, &mut compressor)?);
+            }
+            for h in handles {
+                let part = h
+                    .join()
+                    .map_err(|_| VixError::Writer("terms_v2 stitch worker panicked".into()))??;
+                all.extend(part);
+            }
+            Ok(all)
+        })?
+    };
+
+    let total_terms_bytes: usize = encoded_blocks
+        .iter()
+        .map(|b| b.dc_bytes.len() + b.slot_bytes.len())
+        .sum();
+    let mut terms_blob = Vec::with_capacity(total_terms_bytes);
+    let mut doc_count_blocks = Vec::with_capacity(encoded_blocks.len());
+    let mut slot_blocks = Vec::with_capacity(encoded_blocks.len());
+    for eb in encoded_blocks {
+        let dc_off = terms_blob.len() as u64;
+        terms_blob.extend_from_slice(&eb.dc_bytes);
+        doc_count_blocks.push(DocCountBlockMeta {
+            offset: dc_off,
+            len: eb.dc_bytes.len() as u32,
+            count: eb.count,
+        });
+        let sl_off = terms_blob.len() as u64;
+        let comp_len = eb.slot_bytes.len() as u32;
+        terms_blob.extend_from_slice(&eb.slot_bytes);
+        slot_blocks.push(SlotBlockMeta {
+            offset: sl_off,
+            comp_len,
+            raw_len: eb.raw_len,
+            count: eb.count,
+            flags: eb.flags,
+        });
     }
 
     let dir = TermsV2Dir {

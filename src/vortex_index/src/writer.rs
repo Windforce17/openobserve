@@ -59,6 +59,8 @@ use arrow::{
 };
 use rapidhash::fast::GlobalState;
 
+#[cfg(test)]
+use crate::tokenizer::o2_tokenize;
 use crate::{
     container::{
         BLOB_TAG_BLOOM, BLOB_TAG_DICT, BLOB_TAG_DICT_BLOCKS, BLOB_TAG_PLIST, BLOB_TAG_STATS,
@@ -86,7 +88,7 @@ use crate::{
     spill,
     stats::{ColumnStatsFolder, SpliceableStats},
     term_accumulator::{FieldTermMap, SortedTermShard, TermAccumulator, extend_map, push_map},
-    tokenizer::o2_tokenize,
+    tokenizer::o2_tokenize_each,
 };
 
 /// The timestamp column: never term-indexed, always stored (as `i64`)
@@ -3248,11 +3250,17 @@ impl VixWriter {
                             // `max_raw_term_len` (a RAW-term bound) never
                             // applies, oversize values still tokenize, and
                             // the field never degrades to `partial_fields`.
-                            for token in
-                                o2_tokenize(value, self.opts.min_token_len, self.opts.max_token_len)
-                            {
-                                self.terms.push(field_id, token.as_bytes(), doc);
-                            }
+                            let mut scratch = std::mem::take(&mut self.scratch);
+                            o2_tokenize_each(
+                                value,
+                                self.opts.min_token_len,
+                                self.opts.max_token_len,
+                                &mut scratch,
+                                |token| {
+                                    self.terms.push(field_id, token, doc);
+                                },
+                            );
+                            self.scratch = scratch;
                         } else if value.len() > self.opts.max_raw_term_len {
                             // oversize raw value: skipped WITHOUT degrading
                             // the field (owner call 2026-08-12) — identical
@@ -3482,14 +3490,12 @@ impl VixWriter {
         } else {
             self.opts.encode_threads
         };
-        let workers = if max_threads > 1
-            && total_weight >= PARALLEL_INDEX_MIN_WORK
-            && active.len() >= 2
-        {
-            max_threads.min(active.len())
-        } else {
-            1
-        };
+        let workers =
+            if max_threads > 1 && total_weight >= PARALLEL_INDEX_MIN_WORK && active.len() >= 2 {
+                max_threads.min(active.len())
+            } else {
+                1
+            };
 
         let min_token_len = self.opts.min_token_len;
         let max_token_len = self.opts.max_token_len;
@@ -3610,11 +3616,7 @@ impl VixWriter {
         let (field_maps, key_map) = self.terms.split_mut();
         let last_docs = self.raw_value_incidence.last_docs_mut();
         let mut buckets: Vec<Vec<FieldWork<'_>>> = (0..workers).map(|_| Vec::new()).collect();
-        for (fid, (map, last_doc)) in field_maps
-            .iter_mut()
-            .zip(last_docs.iter_mut())
-            .enumerate()
-        {
+        for (fid, (map, last_doc)) in field_maps.iter_mut().zip(last_docs.iter_mut()).enumerate() {
             let Some((bucket_idx, col_idx)) = bucket_of[fid] else {
                 continue;
             };
@@ -3634,59 +3636,58 @@ impl VixWriter {
             });
         }
 
-        let run_bucket = |mut work: Vec<FieldWork<'_>>,
-                          key_slot: Option<&mut FieldTermMap>|
-         -> BucketResult {
-            let mut scratch = Vec::with_capacity(128);
-            let mut tag_scratch = Vec::with_capacity(64);
-            let mut inserted = 0usize;
-            let mut bytes = 0usize;
-            let mut disjoint = check_disjoint;
-            let mut oversize = Vec::new();
-            let mut partials = Vec::new();
-            let mut bloom_returns = Vec::new();
-            for item in &mut work {
-                let column = batch.column(item.col_idx).as_ref();
-                let outcome = index_one_value_field(
-                    item.flags,
-                    column,
-                    first_doc,
-                    min_token_len,
-                    max_token_len,
-                    max_raw_term_len,
-                    item.map,
-                    item.last_doc,
-                    &mut disjoint,
-                    item.bloom_entry.as_mut(),
-                    &mut scratch,
-                    &mut tag_scratch,
-                );
-                inserted += outcome.inserted;
-                bytes += outcome.bytes;
-                if outcome.oversize > 0 {
-                    oversize.push((item.field_id, outcome.oversize));
+        let run_bucket =
+            |mut work: Vec<FieldWork<'_>>, key_slot: Option<&mut FieldTermMap>| -> BucketResult {
+                let mut scratch = Vec::with_capacity(128);
+                let mut tag_scratch = Vec::with_capacity(64);
+                let mut inserted = 0usize;
+                let mut bytes = 0usize;
+                let mut disjoint = check_disjoint;
+                let mut oversize = Vec::new();
+                let mut partials = Vec::new();
+                let mut bloom_returns = Vec::new();
+                for item in &mut work {
+                    let column = batch.column(item.col_idx).as_ref();
+                    let outcome = index_one_value_field(
+                        item.flags,
+                        column,
+                        first_doc,
+                        min_token_len,
+                        max_token_len,
+                        max_raw_term_len,
+                        item.map,
+                        item.last_doc,
+                        &mut disjoint,
+                        item.bloom_entry.as_mut(),
+                        &mut scratch,
+                        &mut tag_scratch,
+                    );
+                    inserted += outcome.inserted;
+                    bytes += outcome.bytes;
+                    if outcome.oversize > 0 {
+                        oversize.push((item.field_id, outcome.oversize));
+                    }
+                    if outcome.is_partial {
+                        partials.push(item.field_id);
+                    }
+                    if let Some(entry) = item.bloom_entry.take() {
+                        bloom_returns.push((item.field_id, entry));
+                    }
                 }
-                if outcome.is_partial {
-                    partials.push(item.field_id);
+                if let Some(km) = key_slot {
+                    let (k_ins, k_bytes) = index_key_terms_into(km, batch, &key_columns, first_doc);
+                    inserted += k_ins;
+                    bytes += k_bytes;
                 }
-                if let Some(entry) = item.bloom_entry.take() {
-                    bloom_returns.push((item.field_id, entry));
+                BucketResult {
+                    inserted,
+                    bytes,
+                    disjoint,
+                    oversize,
+                    partials,
+                    bloom_returns,
                 }
-            }
-            if let Some(km) = key_slot {
-                let (k_ins, k_bytes) = index_key_terms_into(km, batch, &key_columns, first_doc);
-                inserted += k_ins;
-                bytes += k_bytes;
-            }
-            BucketResult {
-                inserted,
-                bytes,
-                disjoint,
-                oversize,
-                partials,
-                bloom_returns,
-            }
-        };
+            };
 
         let mut key_map_opt = Some(key_map);
         let results: Vec<BucketResult> = std::thread::scope(|scope| {
@@ -4165,8 +4166,8 @@ impl VixWriter {
                             Vec::new()
                         };
                         let (v2_set, count, bloom) = if ranges.is_empty() {
-                            let mut sink =
-                                crate::vxi_v2::VxiV2TermSink::new(row_count)?.with_bloom(make_acc());
+                            let mut sink = crate::vxi_v2::VxiV2TermSink::new(row_count)?
+                                .with_bloom(make_acc());
                             push_sorted_shards_v2(&resident, &mut sink, row_count)?;
                             crate::vxi_v2::stitch_vxi_v2_sink_parts(vec![sink.into_parts()?])?
                         } else {
@@ -4195,9 +4196,14 @@ impl VixWriter {
                                         if !composite_pairs.is_empty() {
                                             acc.enable_composite(composite_pairs.iter().cloned());
                                         }
-                                        let mut sink = crate::vxi_v2::VxiV2TermSink::new(row_count)?
-                                            .with_bloom(acc);
-                                        push_sorted_shards_v2(&resident[range], &mut sink, row_count)?;
+                                        let mut sink =
+                                            crate::vxi_v2::VxiV2TermSink::new(row_count)?
+                                                .with_bloom(acc);
+                                        push_sorted_shards_v2(
+                                            &resident[range],
+                                            &mut sink,
+                                            row_count,
+                                        )?;
                                         sink.into_parts()
                                     })
                                 })
@@ -5526,11 +5532,11 @@ fn index_one_value_field(
         if is_fts {
             strings.for_each_present(|row, value| {
                 let doc = (first_doc + row as u64) as u32;
-                for token in o2_tokenize(value, min_token_len, max_token_len) {
-                    let (ins, b) = push_map(field_map, token.as_bytes(), doc);
+                o2_tokenize_each(value, min_token_len, max_token_len, scratch, |token| {
+                    let (ins, b) = push_map(field_map, token, doc);
                     inserted += usize::from(ins);
                     bytes += b;
-                }
+                });
             });
         } else if let Some((name, hashes)) = bloom_entry {
             strings.for_each_present(|_row, value| {
@@ -6670,10 +6676,7 @@ impl<'a> NumericColumn<'a> {
                 .as_any()
                 .downcast_ref::<BooleanArray>()
                 .map(Self::Bool),
-            DataType::Int64 => column
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .map(Self::Int),
+            DataType::Int64 => column.as_any().downcast_ref::<Int64Array>().map(Self::Int),
             DataType::Int8 | DataType::Int16 | DataType::Int32 => {
                 cast_to::<Int64Array>(column, &DataType::Int64).map(Self::IntOwned)
             }
@@ -6714,18 +6717,22 @@ impl<'a> NumericColumn<'a> {
                 write_tagged_bool(array.value(row), out);
                 true
             }
-            Self::Int(array) => {
-                array.is_valid(row).then(|| write_tagged_i64(array.value(row), out)).is_some()
-            }
-            Self::IntOwned(array) => {
-                array.is_valid(row).then(|| write_tagged_i64(array.value(row), out)).is_some()
-            }
-            Self::UInt(array) => {
-                array.is_valid(row).then(|| write_tagged_u64(array.value(row), out)).is_some()
-            }
-            Self::UIntOwned(array) => {
-                array.is_valid(row).then(|| write_tagged_u64(array.value(row), out)).is_some()
-            }
+            Self::Int(array) => array
+                .is_valid(row)
+                .then(|| write_tagged_i64(array.value(row), out))
+                .is_some(),
+            Self::IntOwned(array) => array
+                .is_valid(row)
+                .then(|| write_tagged_i64(array.value(row), out))
+                .is_some(),
+            Self::UInt(array) => array
+                .is_valid(row)
+                .then(|| write_tagged_u64(array.value(row), out))
+                .is_some(),
+            Self::UIntOwned(array) => array
+                .is_valid(row)
+                .then(|| write_tagged_u64(array.value(row), out))
+                .is_some(),
             Self::F32(array) => array.is_valid(row) && write_tagged_f32(array.value(row), out),
             Self::F32Owned(array) => array.is_valid(row) && write_tagged_f32(array.value(row), out),
             Self::F64(array) => {
@@ -7158,11 +7165,13 @@ mod plist_sink_tests {
         rows_per_batch: usize,
         extra_sparse_cols: usize,
     ) -> (SchemaRef, Vec<(RecordBatch, Vec<String>)>) {
-        use arrow::array::{
-            BooleanBuilder, Float32Builder, Float64Builder, Int64Builder, StringBuilder,
-            TimestampMicrosecondBuilder, UInt64Builder,
+        use arrow::{
+            array::{
+                BooleanBuilder, Float32Builder, Float64Builder, Int64Builder, StringBuilder,
+                TimestampMicrosecondBuilder, UInt64Builder,
+            },
+            datatypes::TimeUnit,
         };
-        use arrow::datatypes::TimeUnit;
 
         let mut fields = vec![
             Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
@@ -7246,7 +7255,11 @@ mod plist_sink_tests {
                     log_detail.append_null();
                 }
                 if doc % 13 == 0 {
-                    error_stack.append_value(format!("panic at frame_{} retry_{}", doc % 19, doc % 5));
+                    error_stack.append_value(format!(
+                        "panic at frame_{} retry_{}",
+                        doc % 19,
+                        doc % 5
+                    ));
                 } else {
                     error_stack.append_null();
                 }
@@ -7304,7 +7317,10 @@ mod plist_sink_tests {
                     unidx_ts.append_null();
                 }
                 all_null.append_null();
-                sources.push(format!(r#"{{"_timestamp":{},"doc":{doc}}}"#, 1_700_000_000_000_000 - doc as i64 * 10));
+                sources.push(format!(
+                    r#"{{"_timestamp":{},"doc":{doc}}}"#,
+                    1_700_000_000_000_000 - doc as i64 * 10
+                ));
             }
 
             cols.push(Arc::new(ts.finish()));
@@ -7424,8 +7440,14 @@ mod plist_sink_tests {
         assert_eq!(stats_1.oversize_skipped, stats_4.oversize_skipped);
         assert!(stats_1.oversize_skipped > 0, "must exercise oversize skips");
         assert_eq!(stats_1.index_size, stats_4.index_size);
-        assert_eq!(vix_1, vix_4, ".vix bytes must be bit-identical (1 vs 4 threads)");
-        assert_eq!(vxi_1, vxi_4, ".vxi bytes must be bit-identical (1 vs 4 threads)");
+        assert_eq!(
+            vix_1, vix_4,
+            ".vix bytes must be bit-identical (1 vs 4 threads)"
+        );
+        assert_eq!(
+            vxi_1, vxi_4,
+            ".vxi bytes must be bit-identical (1 vs 4 threads)"
+        );
 
         let spill_a = tempfile::tempdir().expect("spill dir a");
         let spill_b = tempfile::tempdir().expect("spill dir b");

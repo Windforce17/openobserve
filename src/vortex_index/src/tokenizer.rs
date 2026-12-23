@@ -67,41 +67,105 @@ const MAX_TOKEN_LENGTH: usize = 64;
 /// filter applies to the original bytes; lowercasing happens after, exactly
 /// like the tantivy pipeline order.
 pub fn o2_tokenize(text: &str, min_len: usize, max_len: usize) -> impl Iterator<Item = String> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut scratch = Vec::new();
+    o2_tokenize_each(text, min_len, max_len, &mut scratch, |tok| {
+        let s = std::str::from_utf8(tok).expect("o2_tokenize_each emits valid UTF-8");
+        tokens.push(s.to_owned());
+    });
+    tokens.into_iter()
+}
+
+/// Zero-allocation callback variant of [`o2_tokenize`].
+///
+/// Emits identical UTF-8 token byte slices in identical order while reusing
+/// `scratch` for ASCII upper->lower conversion and borrowing lowercase ASCII
+/// and unchanged non-ASCII tokens directly from `text`.
+pub fn o2_tokenize_each(
+    text: &str,
+    min_len: usize,
+    max_len: usize,
+    scratch: &mut Vec<u8>,
+    mut on_token: impl FnMut(&[u8]),
+) {
     let min = min_len.max(MIN_TOKEN_LENGTH);
     let max = max_len.max(MAX_TOKEN_LENGTH);
-    let keep = |token: &str| token.len() >= min && token.len() < max;
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut run_start = usize::MAX;
+    let mut run_has_upper = false;
 
-    let mut tokens: Vec<String> = Vec::new();
-    let mut run_start: Option<usize> = None;
-    for (index, ch) in text.char_indices() {
-        if ch.is_ascii_alphanumeric() {
-            if run_start.is_none() {
-                run_start = Some(index);
-            }
-            continue;
+    let emit_ascii = |bytes: &[u8],
+                      start: usize,
+                      end: usize,
+                      has_upper: bool,
+                      scratch: &mut Vec<u8>,
+                      on_token: &mut dyn FnMut(&[u8])| {
+        let len = end - start;
+        if len < min || len >= max {
+            return;
         }
-        // any other char ends the current ASCII run
-        if let Some(start) = run_start.take() {
-            let token = &text[start..index];
-            if keep(token) {
-                tokens.push(token.to_lowercase());
-            }
+        if !has_upper {
+            on_token(&bytes[start..end]);
+        } else {
+            scratch.clear();
+            scratch.extend_from_slice(&bytes[start..end]);
+            scratch.make_ascii_lowercase();
+            on_token(scratch.as_slice());
         }
-        if !ch.is_ascii() && ch.is_alphanumeric() {
-            // one token per non-ASCII alphanumeric char (2..=4 bytes)
-            let token = &text[index..index + ch.len_utf8()];
-            if keep(token) {
-                tokens.push(token.to_lowercase());
+    };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            if b.is_ascii_alphanumeric() {
+                if run_start == usize::MAX {
+                    run_start = i;
+                    run_has_upper = false;
+                }
+                if b.is_ascii_uppercase() {
+                    run_has_upper = true;
+                }
+            } else if run_start != usize::MAX {
+                emit_ascii(bytes, run_start, i, run_has_upper, scratch, &mut on_token);
+                run_start = usize::MAX;
             }
+            i += 1;
+        } else {
+            if run_start != usize::MAX {
+                emit_ascii(bytes, run_start, i, run_has_upper, scratch, &mut on_token);
+                run_start = usize::MAX;
+            }
+            let ch = text[i..].chars().next().expect("valid UTF-8");
+            let ch_len = ch.len_utf8();
+            if ch.is_alphanumeric() && ch_len >= min && ch_len < max {
+                let mut lower = ch.to_lowercase();
+                if let (Some(first), None) = (lower.next(), lower.next()) {
+                    if first == ch {
+                        on_token(&bytes[i..i + ch_len]);
+                    } else {
+                        let mut enc = [0u8; 4];
+                        on_token(first.encode_utf8(&mut enc).as_bytes());
+                    }
+                } else {
+                    let lowered = text[i..i + ch_len].to_lowercase();
+                    on_token(lowered.as_bytes());
+                }
+            }
+            i += ch_len;
         }
     }
-    if let Some(start) = run_start {
-        let token = &text[start..];
-        if keep(token) {
-            tokens.push(token.to_lowercase());
-        }
+
+    if run_start != usize::MAX {
+        emit_ascii(
+            bytes,
+            run_start,
+            bytes.len(),
+            run_has_upper,
+            scratch,
+            &mut on_token,
+        );
     }
-    tokens.into_iter()
 }
 
 #[cfg(test)]
@@ -233,5 +297,76 @@ mod tests {
         assert!(tokens("").is_empty());
         assert!(tokens("!@#$%^&*()").is_empty());
         assert!(tokens("   \t\n  ").is_empty());
+    }
+
+    fn o2_tokenize_reference(text: &str, min_len: usize, max_len: usize) -> Vec<String> {
+        let min = min_len.max(MIN_TOKEN_LENGTH);
+        let max = max_len.max(MAX_TOKEN_LENGTH);
+        let keep = |token: &str| token.len() >= min && token.len() < max;
+        let mut out = Vec::new();
+        let mut run_start: Option<usize> = None;
+        for (index, ch) in text.char_indices() {
+            if ch.is_ascii_alphanumeric() {
+                if run_start.is_none() {
+                    run_start = Some(index);
+                }
+                continue;
+            }
+            if let Some(start) = run_start.take() {
+                let token = &text[start..index];
+                if keep(token) {
+                    out.push(token.to_lowercase());
+                }
+            }
+            if !ch.is_ascii() && ch.is_alphanumeric() {
+                let token = &text[index..index + ch.len_utf8()];
+                if keep(token) {
+                    out.push(token.to_lowercase());
+                }
+            }
+        }
+        if let Some(start) = run_start {
+            let token = &text[start..];
+            if keep(token) {
+                out.push(token.to_lowercase());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn o2_tokenize_each_matches_reference_for_all_unicode_chars_and_boundaries() {
+        let mut scratch = Vec::new();
+        let mut buf = [0u8; 4];
+        for cp in 0u32..=0x10FFFF {
+            let Some(ch) = char::from_u32(cp) else {
+                continue;
+            };
+            let s = ch.encode_utf8(&mut buf);
+            let expected = o2_tokenize_reference(s, 2, 64);
+            let mut got = Vec::new();
+            o2_tokenize_each(s, 2, 64, &mut scratch, |t| {
+                got.push(std::str::from_utf8(t).unwrap().to_owned());
+            });
+            assert_eq!(got, expected, "mismatch at U+{cp:04X} ({ch:?})");
+        }
+
+        let cases = [
+            "",
+            "a bb CCC 1234",
+            "Hello, CAFÉ-Latte! 用户Admin登录 🚀🎉 İstanbul ΣΩ ßẞ",
+            &format!("{} {} {}", "A".repeat(63), "B".repeat(64), "c".repeat(65)),
+            "{\"op\":\"DELETE\",\"uri\":\"/v1/tasks/000?a=1&b=É\",\"msg\":\"错误404\"}",
+        ];
+        for (min, max) in [(0, 64), (2, 64), (3, 64), (2, 128)] {
+            for case in cases {
+                let expected = o2_tokenize_reference(case, min, max);
+                let mut got = Vec::new();
+                o2_tokenize_each(case, min, max, &mut scratch, |t| {
+                    got.push(std::str::from_utf8(t).unwrap().to_owned());
+                });
+                assert_eq!(got, expected, "min={min} max={max} case={case:?}");
+            }
+        }
     }
 }
