@@ -2462,7 +2462,13 @@ pub(crate) fn eval_zstd1_utf8_decompressed_pred(
         let s = u32::from_le_bytes(off_slice[r * 4..(r + 1) * 4].try_into().unwrap()) as usize;
         let e =
             u32::from_le_bytes(off_slice[(r + 1) * 4..(r + 2) * 4].try_into().unwrap()) as usize;
-        let cell = std::str::from_utf8(&data[s..e])
+        let slice = data.get(s..e).ok_or_else(|| {
+            VixError::Malformed(format!(
+                "v4 zstd1 utf8 offset out of bounds: {s}..{e} len={}",
+                data.len()
+            ))
+        })?;
+        let cell = std::str::from_utf8(slice)
             .map_err(|err| VixError::Malformed(format!("v4 zstd1 utf8 invalid: {err}")))?;
         if pred(cell) {
             *slot = true;
@@ -2902,4 +2908,25 @@ pub fn append_source_micro_block_all(
     }
     out_data.extend_from_slice(payload);
     Ok(count)
+}
+
+#[cfg(test)]
+mod zstd1_utf8_pred_tests {
+    use super::*;
+
+    #[test]
+    fn eval_zstd1_utf8_decompressed_pred_rejects_malformed_offsets() {
+        // 2 rows, validity=0 (no nulls), reversed offsets [3, 1, 2], payload "abc".
+        let mut buf = Vec::new();
+        buf.push(0u8);
+        for off in [3u32, 1u32, 2u32] {
+            buf.extend_from_slice(&off.to_le_bytes());
+        }
+        buf.extend_from_slice(b"abc");
+        let active = [true, true];
+        let mut out = [false, false];
+        let err = eval_zstd1_utf8_decompressed_pred(&buf, 2, &active, &mut out, |_| true)
+            .expect_err("reversed offsets must return VixError::Malformed, not panic");
+        assert!(matches!(err, VixError::Malformed(_)));
+    }
 }

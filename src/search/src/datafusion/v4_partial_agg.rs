@@ -851,21 +851,23 @@ fn extract_exact_conjunct(
                 if arg_str.is_empty() {
                     return false;
                 }
-                str_preds.push(VixV4StrPredicate::substring(
-                    col_name,
-                    arg_str,
-                    fn_name == "str_match_ignore_case",
-                ));
+                let ci = fn_name == "str_match_ignore_case";
+                if ci && arg_str.to_lowercase() != arg_str.to_ascii_lowercase() {
+                    return false;
+                }
+                str_preds.push(VixV4StrPredicate::substring(col_name, arg_str, ci));
                 return true;
             }
             "re_match" | "re_not_match" => {
-                let Ok(re) = regex::Regex::new(arg_str) else {
+                let Some(re) =
+                    crate::datafusion::udf::regexp_udf::compile_re_match_pattern(arg_str)
+                else {
                     return false;
                 };
                 str_preds.push(VixV4StrPredicate::regex(
                     col_name,
                     arg_str,
-                    Arc::new(re),
+                    re,
                     fn_name == "re_not_match",
                 ));
                 return true;
@@ -906,6 +908,9 @@ fn try_build_v4_partial_agg(
     let (extra_column_bounds, extra_str_predicates, after_filter_cols) = if let Some(filter) =
         filter_opt
     {
+        if filter.fetch().is_some() {
+            return Ok(None);
+        }
         let Some((eb, esp)) = extract_exact_v4_filter(filter.predicate(), &base_scan_cols) else {
             return Ok(None);
         };
@@ -4187,5 +4192,219 @@ mod tests {
                 "mismatch for {sql_multi}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn v4_partial_agg_exact_filter_respects_fetch_non_ascii_ci_and_regex_escapes() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("_timestamp", DataType::Int64, false),
+            Field::new("msg", DataType::Utf8View, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![100i64, 200, 300, 400])),
+                Arc::new(StringViewArray::from(vec![
+                    Some("café"),
+                    Some("CAFÉ"),
+                    Some("literal_n"),
+                    Some("line1\nline2"),
+                ])),
+            ],
+        )
+        .unwrap();
+        let src: Vec<String> = (0..4).map(|i| format!("{{\"i\":{i}}}")).collect();
+        let mut w = VixV4Writer::new(&schema, VixV4WriteOptions::default(), false).unwrap();
+        w.push_batch(batch, src, None).unwrap();
+        let bytes = bytes::Bytes::from(w.finish().unwrap().output.to_bytes().unwrap());
+        let store = Arc::new(InMemory::new());
+        store
+            .put(&ObjPath::from("edge.vix"), bytes.clone().into())
+            .await
+            .unwrap();
+        let ctx = SessionContext::new_with_config(
+            datafusion::prelude::SessionConfig::new().with_target_partitions(2),
+        );
+        ctx.register_udf(crate::datafusion::udf::str_match_udf::STR_MATCH_UDF.clone());
+        ctx.register_udf(
+            crate::datafusion::udf::str_match_udf::STR_MATCH_IGNORE_CASE_UDF.clone(),
+        );
+        ctx.register_udf(crate::datafusion::udf::regexp_udf::REGEX_MATCH_UDF.clone());
+        let url = ObjectStoreUrl::parse("mem://v4edge/").unwrap();
+        ctx.runtime_env()
+            .register_object_store(url.as_ref(), store as Arc<dyn ObjectStore>);
+        let cfg = datafusion::datasource::listing::ListingTableConfig::new(
+            ListingTableUrl::parse("mem://v4edge/").unwrap(),
+        )
+        .with_listing_options(
+            datafusion::datasource::listing::ListingOptions::new(Arc::new(VixCoreFormat::new(
+                None,
+            )))
+            .with_file_extension(".vix"),
+        )
+        .with_schema(schema);
+        ctx.register_table(
+            "t",
+            Arc::new(datafusion::datasource::listing::ListingTable::try_new(cfg).unwrap()),
+        )
+        .unwrap();
+
+        // Positive control: ASCII str_match_ignore_case rewrites to V4PartialAggExec.
+        let sql_ci_ok = "SELECT COUNT(*) AS c FROM t WHERE str_match_ignore_case(msg, 'CAF')";
+        let base_ci_ok = ctx
+            .sql(sql_ci_ok)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let rw_ci_ok = push_v4_partial_agg(Arc::clone(&base_ci_ok)).unwrap();
+        assert!(
+            displayable(rw_ci_ok.as_ref())
+                .indent(true)
+                .to_string()
+                .contains("V4PartialAggExec"),
+            "ASCII str_match_ignore_case should rewrite to V4PartialAggExec"
+        );
+
+        // 1. Non-ASCII uppercase needle in str_match_ignore_case must NOT lower as exact
+        //    (UDF ASCII-lowercases needle only, so 'É' never matches 'é').
+        let sql_ci = "SELECT COUNT(*) AS c FROM t WHERE str_match_ignore_case(msg, 'É')";
+        let base_ci = ctx
+            .sql(sql_ci)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let plan_ci = ctx
+            .sql(sql_ci)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let rw_ci = push_v4_partial_agg(plan_ci).unwrap();
+        assert!(
+            !displayable(rw_ci.as_ref())
+                .indent(true)
+                .to_string()
+                .contains("V4PartialAggExec"),
+            "non-ASCII uppercase str_match_ignore_case must decline exact FilterExec rewrite"
+        );
+        let b_ci = collect(base_ci, ctx.task_ctx()).await.unwrap();
+        let r_ci = collect(rw_ci, ctx.task_ctx()).await.unwrap();
+        assert_eq!(
+            arrow::util::pretty::pretty_format_batches(&b_ci)
+                .unwrap()
+                .to_string(),
+            arrow::util::pretty::pretty_format_batches(&r_ci)
+                .unwrap()
+                .to_string()
+        );
+
+        // 2. re_match(msg, '\n') normalizes non-meta '\n' -> literal 'n' via compile_re_match_pattern.
+        let sql_re = r"SELECT COUNT(*) AS c FROM t WHERE re_match(msg, '\n')";
+        let base_re = ctx
+            .sql(sql_re)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let plan_re = ctx
+            .sql(sql_re)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let rw_re = push_v4_partial_agg(plan_re).unwrap();
+        assert!(
+            displayable(rw_re.as_ref())
+                .indent(true)
+                .to_string()
+                .contains("V4PartialAggExec")
+        );
+        let b_re = collect(base_re, ctx.task_ctx()).await.unwrap();
+        let r_re = collect(rw_re, ctx.task_ctx()).await.unwrap();
+        assert_eq!(
+            arrow::util::pretty::pretty_format_batches(&b_re)
+                .unwrap()
+                .to_string(),
+            arrow::util::pretty::pretty_format_batches(&r_re)
+                .unwrap()
+                .to_string()
+        );
+
+        // 3. FilterExec with fetch = Some(1) must NOT be rewritten (would discard row cap).
+        let base_plain = ctx
+            .sql("SELECT COUNT(*) AS c FROM t WHERE _timestamp >= 100")
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let rw_plain = push_v4_partial_agg(Arc::clone(&base_plain)).unwrap();
+        assert!(
+            displayable(rw_plain.as_ref())
+                .indent(true)
+                .to_string()
+                .contains("V4PartialAggExec"),
+            "plain FilterExec without fetch should rewrite to V4PartialAggExec"
+        );
+        #[allow(deprecated)]
+        fn inject_filter_fetch(
+            plan: Arc<dyn ExecutionPlan>,
+        ) -> Arc<dyn ExecutionPlan> {
+            if let Some(f) = plan.as_ref().downcast_ref::<FilterExec>() {
+                let mut nf = FilterExec::try_new(
+                    Arc::clone(f.predicate()),
+                    Arc::clone(f.input()),
+                )
+                .unwrap();
+                if let Some(proj) = f.projection() {
+                    nf = nf.with_projection(Some(proj.to_vec())).unwrap();
+                }
+                return nf.with_fetch(Some(1)).unwrap();
+            }
+            let children: Vec<_> = plan
+                .children()
+                .into_iter()
+                .map(|c| inject_filter_fetch(Arc::clone(c)))
+                .collect();
+            if children.is_empty() {
+                plan
+            } else {
+                plan.with_new_children(children).unwrap()
+            }
+        }
+        let fetched_plan = inject_filter_fetch(base_plain);
+        let fetched_plan2 = inject_filter_fetch(
+            ctx.sql("SELECT COUNT(*) AS c FROM t WHERE _timestamp >= 100")
+                .await
+                .unwrap()
+                .create_physical_plan()
+                .await
+                .unwrap(),
+        );
+        let rw_fetch = push_v4_partial_agg(fetched_plan2).unwrap();
+        assert!(
+            !displayable(rw_fetch.as_ref())
+                .indent(true)
+                .to_string()
+                .contains("V4PartialAggExec"),
+            "FilterExec with fetch() must not be rewritten by V4PartialAggExec"
+        );
+        let b_f = collect(fetched_plan, ctx.task_ctx()).await.unwrap();
+        let r_f = collect(rw_fetch, ctx.task_ctx()).await.unwrap();
+        assert_eq!(
+            arrow::util::pretty::pretty_format_batches(&b_f)
+                .unwrap()
+                .to_string(),
+            arrow::util::pretty::pretty_format_batches(&r_f)
+                .unwrap()
+                .to_string()
+        );
     }
 }

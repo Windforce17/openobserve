@@ -931,7 +931,27 @@ pub struct Entry {
 struct State {
     bits: Vec<u64>,
     present_bytes: u64,
+    cold_readers: u32,
     evicted: bool,
+    size_validated: bool,
+}
+
+struct ColdEntryGuard<'a> {
+    cache: &'a BlockCache,
+    entry: Arc<Entry>,
+}
+
+impl Drop for ColdEntryGuard<'_> {
+    fn drop(&mut self) {
+        let should_drop = {
+            let mut st = self.entry.state.lock();
+            st.cold_readers = st.cold_readers.saturating_sub(1);
+            st.cold_readers == 0 && !st.size_validated && st.present_bytes == 0 && !st.evicted
+        };
+        if should_drop {
+            self.cache.drop_entry(&self.entry);
+        }
+    }
 }
 
 struct InflightRun {
@@ -1033,7 +1053,9 @@ impl Entry {
             state: Mutex::new(State {
                 bits: vec![0u64; blocks.div_ceil(64) as usize],
                 present_bytes: 0,
+                cold_readers: 0,
                 evicted: false,
+                size_validated: true,
             }),
         }
     }
@@ -1404,6 +1426,25 @@ impl BlockCache {
         self.bucket(key).index.read().entries.get(key).cloned()
     }
 
+    fn get_entry_with_guard(&self, key: &str) -> Option<(Arc<Entry>, Option<ColdEntryGuard<'_>>)> {
+        let bucket = self.bucket(key);
+        let index = bucket.index.read();
+        let entry = Arc::clone(index.entries.get(key)?);
+        let guard = {
+            let mut st = entry.state.lock();
+            if !st.size_validated && !st.evicted {
+                st.cold_readers += 1;
+                Some(ColdEntryGuard {
+                    cache: self,
+                    entry: Arc::clone(&entry),
+                })
+            } else {
+                None
+            }
+        };
+        Some((entry, guard))
+    }
+
     /// The timestamp CAS is a reservation: only its winner takes the write
     /// lock. A throttled hit performs no index lookup or write-lock acquisition.
     /// `now` is injectable for deterministic interval and contention tests.
@@ -1440,17 +1481,68 @@ impl BlockCache {
     /// Insert an empty entry for a cold object, or adopt the one a concurrent
     /// cold reader inserted first. `None` while a deferred unlink of the
     /// key's previous file is pending (see [`Bucket::unlinking`]).
-    fn insert_or_get(&self, key: &str, object_size: u64) -> Option<Arc<Entry>> {
+    fn insert_or_get(
+        &self,
+        key: &str,
+        object_size: u64,
+        size_validated: bool,
+    ) -> Option<(Arc<Entry>, Option<ColdEntryGuard<'_>>)> {
         let bucket = self.bucket(key);
         let mut index = bucket.index.write();
-        if let Some(existing) = index.entries.get(key) {
+        let mut retired_provisional: Option<Arc<Entry>> = None;
+        if let Some(existing) = index.entries.get(key).cloned() {
             if existing.object_size != object_size {
-                log::warn!(
-                    "[BlockCache] object {key} size changed {} -> {object_size}; keeping the cached generation",
-                    existing.object_size
-                );
+                let existing_provisional = !existing.state.lock().size_validated;
+                if size_validated && existing_provisional {
+                    index.order.remove_key(&existing.key);
+                    retired_provisional = index.entries.remove(&*existing.key);
+                } else {
+                    log::warn!(
+                        "[BlockCache] object {key} size changed {} -> {object_size}; keeping the cached generation",
+                        existing.object_size
+                    );
+                    let guard = {
+                        let mut st = existing.state.lock();
+                        if !st.size_validated && !st.evicted {
+                            st.cold_readers += 1;
+                            Some(ColdEntryGuard {
+                                cache: self,
+                                entry: Arc::clone(&existing),
+                            })
+                        } else {
+                            None
+                        }
+                    };
+                    return Some((existing, guard));
+                }
+            } else {
+                let guard = {
+                    let mut st = existing.state.lock();
+                    if size_validated {
+                        st.size_validated = true;
+                    }
+                    if !st.size_validated && !st.evicted {
+                        st.cold_readers += 1;
+                        Some(ColdEntryGuard {
+                            cache: self,
+                            entry: Arc::clone(&existing),
+                        })
+                    } else {
+                        None
+                    }
+                };
+                return Some((existing, guard));
             }
-            return Some(Arc::clone(existing));
+        }
+        if let Some(stale) = retired_provisional {
+            let released = self.retire(&stale);
+            if released > 0 {
+                bucket.cur_size.fetch_sub(released, Ordering::Relaxed);
+                bucket.pend_unlinks(std::slice::from_ref(&stale));
+                drop(index);
+                unlink_later(bucket, vec![stale]);
+                return None;
+            }
         }
         if bucket.unlink_pending(key) {
             return None;
@@ -1462,13 +1554,24 @@ impl BlockCache {
             object_size,
             self.block_size,
         ));
+        let guard = if !size_validated {
+            let mut st = entry.state.lock();
+            st.size_validated = false;
+            st.cold_readers = 1;
+            Some(ColdEntryGuard {
+                cache: self,
+                entry: Arc::clone(&entry),
+            })
+        } else {
+            None
+        };
         index.order.insert(key.to_string(), 0);
         index.entries.insert(key, Arc::clone(&entry));
         let [org, stream_type] = key_labels(&entry.key);
         metrics::QUERY_DISK_BLOCK_CACHE_FILES
             .with_label_values(&[org, stream_type])
             .inc();
-        Some(entry)
+        Some((entry, guard))
     }
 
     /// Serve `requested` of object `key`: present blocks from the cache file,
@@ -1553,10 +1656,8 @@ impl BlockCache {
         let bs = self.block_size;
         let mut fills: Vec<(Range<u64>, Bytes)> = Vec::new();
         let mut remote_bytes = 0u64;
-        let mut check_known_size: Option<u64> = None;
-        let mut created_cold = false;
-        let entry = match self.get_entry(key) {
-            Some(entry) => entry,
+        let (entry, _cold_guard) = match self.get_entry_with_guard(key) {
+            Some(pair) => pair,
             None if known_object_size.is_some_and(|sz| sz > 0) => {
                 let known_size = known_object_size.unwrap();
                 let ranges = clip_ranges(key, requested, known_size)?;
@@ -1569,14 +1670,8 @@ impl BlockCache {
                         remote_bytes: 0,
                     });
                 }
-                match self.insert_or_get(key, known_size) {
-                    Some(entry) => {
-                        if entry.object_size == known_size {
-                            check_known_size = Some(known_size);
-                            created_cold = true;
-                        }
-                        entry
-                    }
+                match self.insert_or_get(key, known_size, false) {
+                    Some(pair) => pair,
                     None => {
                         log::debug!(
                             "[BlockCache] {key} unlink pending, serving remote without caching"
@@ -1601,8 +1696,8 @@ impl BlockCache {
                 }
                 remote_bytes += expected;
                 fills.push((run, fetched.bytes));
-                match self.insert_or_get(key, object_size) {
-                    Some(entry) => entry,
+                match self.insert_or_get(key, object_size, true) {
+                    Some(pair) => pair,
                     None => {
                         // The previous file of this key is still being
                         // unlinked: serve without caching.
@@ -1617,7 +1712,27 @@ impl BlockCache {
             }
         };
         let object_size = entry.object_size;
-        let ranges = clip_ranges(key, requested, object_size)?;
+        let ranges = match clip_ranges(key, requested, object_size) {
+            Ok(ranges) => ranges,
+            Err(err) => {
+                if !entry.state.lock().size_validated {
+                    let run = first.start / bs..first.end.div_ceil(bs);
+                    let fetched = fetch(run.start * bs..run.end * bs).await?;
+                    if fetched.object_size != object_size {
+                        log::warn!(
+                            "[BlockCache] {key} provisional object_size={object_size} disagreed with remote {}; retrying unsized",
+                            fetched.object_size
+                        );
+                        self.drop_entry(&entry);
+                        drop(_cold_guard);
+                        return Box::pin(self.read_through_many(key, requested, owner, fetch))
+                            .await;
+                    }
+                    entry.state.lock().size_validated = true;
+                }
+                return Err(err);
+            }
+        };
         let wanted = merge_ranges(ranges.iter().filter(|r| !r.is_empty()).cloned());
         let wanted_blocks: Vec<Range<u64>> = wanted
             .iter()
@@ -1625,7 +1740,6 @@ impl BlockCache {
             .collect();
         let mut in_hand: Vec<(Range<u64>, Bytes)> = fills.clone();
         let bucket_inflight = Arc::clone(&self.bucket(key).inflight);
-        let entry_id = Arc::as_ptr(&entry) as usize;
         loop {
             let (leaders, waits) = entry.claim_missing_runs(
                 &bucket_inflight,
@@ -1648,9 +1762,7 @@ impl BlockCache {
                     async move {
                         match fut.await {
                             Ok(fetched) => {
-                                if let Some(ks) = check_known_size
-                                    && fetched.object_size != ks
-                                {
+                                if fetched.object_size != object_size {
                                     leader.abort();
                                     return Ok((run, None, true));
                                 }
@@ -1700,18 +1812,7 @@ impl BlockCache {
             let (leader_res, (waited_ready, any_aborted)) =
                 futures::future::join(leader_fut, wait_fut).await;
 
-            let leader_items = match leader_res {
-                Ok(items) => items,
-                Err(e) => {
-                    if created_cold
-                        && entry.state.lock().present_bytes == 0
-                        && !bucket_inflight.lock().keys().any(|&(eid, _)| eid == entry_id)
-                    {
-                        self.drop_entry(&entry);
-                    }
-                    return Err(e);
-                }
-            };
+            let leader_items = leader_res?;
 
             let mut size_mismatch = false;
             for (run, data_opt, mismatch) in leader_items {
@@ -1720,6 +1821,7 @@ impl BlockCache {
                     break;
                 }
                 if let Some((bytes, expected)) = data_opt {
+                    entry.state.lock().size_validated = true;
                     remote_bytes += expected;
                     fills.push((run.clone(), bytes.clone()));
                     in_hand.push((run, bytes));
@@ -1727,21 +1829,20 @@ impl BlockCache {
             }
             if !size_mismatch {
                 for (run, bytes, rem_sz) in waited_ready {
-                    if let Some(ks) = check_known_size
-                        && rem_sz != ks
-                    {
+                    if rem_sz != object_size {
                         size_mismatch = true;
                         break;
                     }
+                    entry.state.lock().size_validated = true;
                     in_hand.push((run, bytes));
                 }
             }
             if size_mismatch {
-                let ks = check_known_size.unwrap_or(object_size);
                 log::warn!(
-                    "[BlockCache] {key} known_object_size={ks} disagreed with remote; retrying unsized"
+                    "[BlockCache] {key} object_size={object_size} disagreed with remote; retrying unsized"
                 );
                 self.drop_entry(&entry);
+                drop(_cold_guard);
                 return Box::pin(self.read_through_many(key, requested, owner, fetch)).await;
             }
             if !any_aborted {
@@ -1874,7 +1975,9 @@ impl BlockCache {
     /// Size of an object this tier already knows, for callers that hold a
     /// relative (`Suffix`/`Offset`) range.
     pub fn object_size(&self, key: &str) -> Option<u64> {
-        self.get_entry(key).map(|entry| entry.object_size)
+        self.get_entry(key)
+            .filter(|entry| entry.state.lock().size_validated)
+            .map(|entry| entry.object_size)
     }
 
     /// Drop the entry for `key` (e.g. the whole file was cached and the blocks
@@ -1901,21 +2004,33 @@ impl BlockCache {
     /// a newer entry inserted after an eviction must survive.
     fn drop_entry(&self, entry: &Arc<Entry>) {
         let bucket = self.bucket(&entry.key);
-        let removed = {
+        let (removed, needs_unlink) = {
             let mut index = bucket.index.write();
             match index.entries.get(&*entry.key) {
                 Some(current) if Arc::ptr_eq(current, entry) => {
+                    let needs_unlink = {
+                        let mut st = entry.state.lock();
+                        let needs = st.size_validated || st.present_bytes > 0;
+                        if !needs {
+                            st.evicted = true;
+                        }
+                        needs
+                    };
                     index.order.remove_key(&entry.key);
-                    bucket.pend_unlinks(std::slice::from_ref(entry));
-                    index.entries.remove(&*entry.key)
+                    if needs_unlink {
+                        bucket.pend_unlinks(std::slice::from_ref(entry));
+                    }
+                    (index.entries.remove(&*entry.key), needs_unlink)
                 }
-                _ => None,
+                _ => (None, false),
             }
         };
         if let Some(entry) = removed {
             let released = self.retire(&entry);
             bucket.cur_size.fetch_sub(released, Ordering::Relaxed);
-            unlink_later(bucket, vec![entry]);
+            if needs_unlink {
+                unlink_later(bucket, vec![entry]);
+            }
         }
     }
 
@@ -2110,7 +2225,9 @@ impl BlockCache {
             state: Mutex::new(State {
                 bits,
                 present_bytes,
+                cold_readers: 0,
                 evicted: false,
+                size_validated: true,
             }),
         });
         let mut index = bucket.index.write();
@@ -2858,7 +2975,7 @@ mod tests {
         for strategy in ["lru", "time_lru"] {
             let dir = tempfile::tempdir().unwrap();
             let cache = cache_with_strategy(dir.path(), 2 * BS, strategy);
-            let entry = cache.insert_or_get(KEY, BS).unwrap();
+            let (entry, _) = cache.insert_or_get(KEY, BS, true).unwrap();
             let barrier = std::sync::Barrier::new(8);
             let now = 100_000_000_000;
             let start = std::time::Instant::now();
@@ -4979,5 +5096,122 @@ mod tests {
             3,
             "block 1 must not be re-fetched when coalescing blocks 0 and 2 around inflight block 1"
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_cold_sized_read_leaves_no_ghost_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let bs: u64 = 4096;
+        let object_size = 4 * bs;
+        let cache = BlockCache::new_with_direct_io(
+            dir.path().to_path_buf(),
+            bs,
+            1 << 20,
+            bs,
+            "lru",
+            1,
+            1 << 20,
+            false,
+        );
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let never = Arc::new(tokio::sync::Notify::new());
+        let c1 = Arc::clone(&cache);
+        let en = Arc::clone(&entered);
+        let nv = Arc::clone(&never);
+        let key = "files/o/logs/s/2026/01/01/00/cancel-ghost.vix";
+        let task = tokio::spawn(async move {
+            let fetch = move |_r: Range<u64>| -> FetchFuture {
+                let en = Arc::clone(&en);
+                let nv = Arc::clone(&nv);
+                Box::pin(async move {
+                    en.notify_one();
+                    nv.notified().await;
+                    unreachable!()
+                })
+            };
+            let _ = c1
+                .read_through_many_sized(key, &[0..1000], Some(object_size), Some(0), None, &fetch)
+                .await;
+        });
+        entered.notified().await;
+        assert!(
+            cache.object_size(key).is_none(),
+            "provisional unvalidated entry must not expose object_size()"
+        );
+        task.abort();
+        let _ = task.await;
+        assert!(
+            cache.get_entry(key).is_none(),
+            "cancelling a cold sized read must drop its provisional entry"
+        );
+        assert_eq!(cache.stats().2, 0, "file count must return to 0 after cancel");
+    }
+
+    #[tokio::test]
+    async fn provisional_stale_size_hint_does_not_poison_concurrent_unsized_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let bs: u64 = 4096;
+        let real_size = 4 * bs;
+        let stale_hint = 2 * bs;
+        let cache = BlockCache::new_with_direct_io(
+            dir.path().to_path_buf(),
+            bs,
+            1 << 20,
+            bs,
+            "lru",
+            1,
+            1 << 20,
+            false,
+        );
+        let remote = Remote::new(real_size as usize);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let key = "files/o/logs/s/2026/01/01/00/stale-hint.vix";
+
+        let c1 = Arc::clone(&cache);
+        let r1 = remote.clone();
+        let en = Arc::clone(&entered);
+        let rel = Arc::clone(&release);
+        let first_call = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let t1 = tokio::spawn(async move {
+            let fetch = move |r: Range<u64>| -> FetchFuture {
+                let inner = r1.fetcher()(r);
+                let en = Arc::clone(&en);
+                let rel = Arc::clone(&rel);
+                let pause = first_call.swap(false, Ordering::AcqRel);
+                Box::pin(async move {
+                    if pause {
+                        en.notify_one();
+                        rel.notified().await;
+                    }
+                    inner.await
+                })
+            };
+            c1.read_through_many_sized(key, &[0..1000], Some(stale_hint), Some(0), None, &fetch)
+                .await
+                .unwrap()
+        });
+        entered.notified().await;
+
+        // Reader B performs an unsized read BEYOND the stale provisional hint while t1 is paused.
+        let fetch2 = remote.fetcher();
+        let res_b = cache
+            .read_through_many(key, &[(2 * bs + 100)..(3 * bs + 100)], None, &fetch2)
+            .await
+            .expect("unsized read past stale provisional hint must probe remote and succeed");
+        assert_eq!(res_b.object_size, real_size);
+        assert_eq!(
+            res_b.bytes[0],
+            remote.data.slice((2 * bs + 100) as usize..(3 * bs + 100) as usize)
+        );
+
+        release.notify_one();
+        let res_a = tokio::time::timeout(std::time::Duration::from_secs(5), t1)
+            .await
+            .expect("t1 retry after stale provisional size mismatch must not hang")
+            .unwrap();
+        assert_eq!(res_a.object_size, real_size);
+        assert_eq!(res_a.bytes[0], remote.data.slice(0..1000));
+        assert_eq!(cache.object_size(key), Some(real_size));
     }
 }

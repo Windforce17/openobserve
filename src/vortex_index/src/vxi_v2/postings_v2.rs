@@ -1743,7 +1743,12 @@ impl<'a> PostingV2Cursor<'a> {
                 next_doc,
             } => {
                 let mut d = (*next_doc).max(target);
+                let mut chunks_scanned = 0usize;
                 while d < self.row_count {
+                    if (chunks_scanned & 0x3f) == 0 {
+                        crate::check_read_cancelled()?;
+                    }
+                    chunks_scanned += 1;
                     let c = (d as usize) / BITSET_CHUNK_ROWS;
                     let Some(&tag) = chunk_tags.get(c) else {
                         break;
@@ -1830,6 +1835,7 @@ impl<'a> PostingV2Cursor<'a> {
                         wanted_span
                     }
                 };
+                let mut spans_decoded = 0usize;
                 loop {
                     if *span_pos < span_buf.len() {
                         if span_buf[*span_pos] < target {
@@ -1842,6 +1848,10 @@ impl<'a> PostingV2Cursor<'a> {
                             return Ok(Some(v));
                         }
                     }
+                    if (spans_decoded & 0x0f) == 0 {
+                        crate::check_read_cancelled()?;
+                    }
+                    spans_decoded += 1;
                     cur_span += 1;
                     if cur_span >= total_spans {
                         return Ok(None);
@@ -1863,7 +1873,12 @@ impl<'a> PostingV2Cursor<'a> {
                 comp_next,
             } => {
                 let mut cand = (*comp_next).max(target);
+                let mut steps = 0usize;
                 while cand < self.row_count {
+                    if (steps & 0xff) == 0 {
+                        crate::check_read_cancelled()?;
+                    }
+                    steps += 1;
                     let wanted_span = skips.partition_point(|s| s.last_doc_id < cand);
                     if *span_idx != Some(wanted_span) {
                         let slice = span_slice(self.data, *blocks_start, skips, wanted_span)?;
@@ -1913,7 +1928,12 @@ pub fn take_posting_v2_limit(
     }
     let mut out = Vec::with_capacity(limit.min((hi - start) as usize).min(65_536));
     let mut target = start;
+    let mut iters = 0usize;
     while out.len() < limit {
+        if (iters & 0xff) == 0 {
+            crate::check_read_cancelled()?;
+        }
+        iters += 1;
         let Some(v) = cursor.advance(target)? else {
             break;
         };
@@ -2006,7 +2026,12 @@ pub fn intersect_many_postings_v2_ranges(
             continue;
         }
 
+        let mut iters = 0usize;
         loop {
+            if (iters & 0xff) == 0 {
+                crate::check_read_cancelled()?;
+            }
+            iters += 1;
             let mut all_equal = true;
             let mut past_range = false;
             for (i, c) in cursors.iter_mut().enumerate() {
