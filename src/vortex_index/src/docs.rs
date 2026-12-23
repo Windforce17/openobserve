@@ -267,6 +267,30 @@ impl PrunedSelectionPlan {
     }
 }
 
+fn selection_to_row_ids(selection: Selection, clip: std::ops::Range<u64>) -> Vec<u64> {
+    let clip_lo = clip.start;
+    let clip_hi = clip.end;
+    match selection {
+        Selection::All => (clip_lo..clip_hi).collect(),
+        Selection::IncludeByIndex(buf) => buf
+            .iter()
+            .copied()
+            .filter(|&id| id >= clip_lo && id < clip_hi)
+            .collect(),
+        Selection::IncludeRoaring(tm) => tm
+            .iter()
+            .filter(|&id| id >= clip_lo && id < clip_hi)
+            .collect(),
+        Selection::ExcludeRoaring(tm) => (clip_lo..clip_hi)
+            .filter(|id| !tm.contains(*id))
+            .collect(),
+        Selection::ExcludeByIndex(buf) => {
+            let set: std::collections::HashSet<u64> = buf.iter().copied().collect();
+            (clip_lo..clip_hi).filter(|id| !set.contains(id)).collect()
+        }
+    }
+}
+
 /// One already-encoded docs chunk streamed by
 /// [`VixDocs::scan_docs_encoded_chunks`] (#51c): a vortex struct array in
 /// the docs blob's stored (compressed) form — opaque to callers, consumed by
@@ -2023,6 +2047,18 @@ impl VixDocs {
         self.scan_docs_opts(projection, rows, ts_range, &[], None, 0, on_batch)
     }
 
+    fn resolve_v4_projection<'a>(&'a self, projection: Option<&'a [String]>) -> Vec<&'a str> {
+        match projection {
+            Some(cols) => cols.iter().map(String::as_str).collect(),
+            None => self
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| f.name().as_str())
+                .collect(),
+        }
+    }
+
     /// Bounded-memory streaming full scan for compaction merges: on v4 inputs,
     /// streams one page per wave inline (`decode_threads = 1`, `io_wave_pages = 1`,
     /// `max_wave_pages = 1`) and decodes string columns directly as `DataType::Utf8`
@@ -2034,19 +2070,7 @@ impl VixDocs {
         on_batch: &mut dyn FnMut(RecordBatch) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         if let Some(v4) = &self.v4 {
-            let all_names: Vec<String> = if projection.is_none() {
-                self.schema()
-                    .fields()
-                    .iter()
-                    .map(|f| f.name().clone())
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let proj_refs: Vec<&str> = match projection {
-                Some(cols) => cols.iter().map(String::as_str).collect(),
-                None => all_names.iter().map(String::as_str).collect(),
-            };
+            let proj_refs = self.resolve_v4_projection(projection);
             if let Some(cols) = projection {
                 for name in cols {
                     if self.field_by_name(name).is_none() {
@@ -2131,37 +2155,10 @@ impl VixDocs {
         on_batch: &mut dyn FnMut(RecordBatch) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         if let Some(v4) = &self.v4 {
-            let all_names: Vec<String> = if projection.is_none() {
-                self.schema()
-                    .fields()
-                    .iter()
-                    .map(|f| f.name().clone())
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let proj_refs: Vec<&str> = match projection {
-                Some(cols) => cols.iter().map(String::as_str).collect(),
-                None => all_names.iter().map(String::as_str).collect(),
-            };
+            let proj_refs = self.resolve_v4_projection(projection);
             let sel_vec: Option<Vec<u64>> = match rows {
-                None => None,
-                Some(Selection::All) => None,
-                Some(Selection::IncludeByIndex(buf)) => Some(buf.to_vec()),
-                Some(Selection::IncludeRoaring(tm)) => Some(tm.iter().collect()),
-                Some(Selection::ExcludeRoaring(tm)) => {
-                    let mut v = Vec::new();
-                    for id in 0..self.row_count {
-                        if !tm.contains(id) {
-                            v.push(id);
-                        }
-                    }
-                    Some(v)
-                }
-                Some(Selection::ExcludeByIndex(buf)) => {
-                    let set: std::collections::HashSet<u64> = buf.iter().copied().collect();
-                    Some((0..self.row_count).filter(|id| !set.contains(id)).collect())
-                }
+                None | Some(Selection::All) => None,
+                Some(sel) => Some(selection_to_row_ids(sel, 0..self.row_count)),
             };
             let opts = crate::v4::VixV4ScanOptions {
                 decode_threads,
@@ -2366,19 +2363,7 @@ impl VixDocs {
         on_batch: &mut dyn FnMut(RecordBatch) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         if let Some(v4) = &self.v4 {
-            let all_names: Vec<String> = if projection.is_none() {
-                self.schema()
-                    .fields()
-                    .iter()
-                    .map(|f| f.name().clone())
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let proj_refs: Vec<&str> = match projection {
-                Some(cols) => cols.iter().map(String::as_str).collect(),
-                None => all_names.iter().map(String::as_str).collect(),
-            };
+            let proj_refs = self.resolve_v4_projection(projection);
             if let Some(cols) = projection {
                 for name in cols {
                     if self.field_by_name(name).is_none() {
@@ -3094,19 +3079,8 @@ impl VixDocs {
                                     .as_ref()
                                     .map(|cols| cols.iter().map(String::as_str).collect());
                                 if let Some(v4) = v4_ref {
-                                    let all_names: Vec<String> = if names.is_none() {
-                                        self.schema()
-                                            .fields()
-                                            .iter()
-                                            .map(|f| f.name().clone())
-                                            .collect()
-                                    } else {
-                                        Vec::new()
-                                    };
-                                    let proj_refs: Vec<&str> = match names.as_deref() {
-                                        Some(cols) => cols.to_vec(),
-                                        None => all_names.iter().map(String::as_str).collect(),
-                                    };
+                                    let proj_refs =
+                                        self.resolve_v4_projection(scan_projection.as_deref());
                                     // Start small (1 page without str_predicates, 4 pages with
                                     // str_predicates) so `ORDER BY _timestamp DESC LIMIT N`
                                     // keeps instant 1-page TTFR, then ramp exponentially so deep
@@ -3196,28 +3170,8 @@ impl VixDocs {
                                             let clip_lo = range.as_ref().map_or(0, |r| r.start);
                                             let clip_hi =
                                                 range.as_ref().map_or(self.row_count, |r| r.end);
-                                            let sel_vec: Vec<u64> = match selection {
-                                                Selection::All => (clip_lo..clip_hi).collect(),
-                                                Selection::IncludeByIndex(buf) => buf
-                                                    .iter()
-                                                    .copied()
-                                                    .filter(|&id| id >= clip_lo && id < clip_hi)
-                                                    .collect(),
-                                                Selection::IncludeRoaring(tm) => tm
-                                                    .iter()
-                                                    .filter(|&id| id >= clip_lo && id < clip_hi)
-                                                    .collect(),
-                                                Selection::ExcludeRoaring(tm) => (clip_lo..clip_hi)
-                                                    .filter(|id| !tm.contains(*id))
-                                                    .collect(),
-                                                Selection::ExcludeByIndex(buf) => {
-                                                    let set: std::collections::HashSet<u64> =
-                                                        buf.iter().copied().collect();
-                                                    (clip_lo..clip_hi)
-                                                        .filter(|id| !set.contains(id))
-                                                        .collect()
-                                                }
-                                            };
+                                            let sel_vec =
+                                                selection_to_row_ids(selection, clip_lo..clip_hi);
                                             if sel_vec.is_empty() {
                                                 Ok(())
                                             } else {

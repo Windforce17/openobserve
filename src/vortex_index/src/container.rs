@@ -1293,18 +1293,19 @@ pub(crate) fn parse_docs_ranged_with_tail(
 ) -> Result<ParsedRangedDocs> {
     let probe = TailProbe::plan(source, eager_tail_bytes)?;
     let tail = block_fetch(source.as_ref(), probe.range())?;
-    let FooterTail {
-        source,
-        total,
-        tail_start,
-        tail,
-        pending,
-    } = probe.complete(tail)?;
-    let meta = parse_puffin_footer_from_bytes(&tail)
+    let footer_tail = probe.complete(tail)?;
+    let meta = parse_puffin_footer_from_bytes(&footer_tail.tail)
         .map_err(|e| VixError::Malformed(format!("puffin footer: {e:#}")))?;
     if meta.properties.get(PROP_VERSION).map(String::as_str)
         == Some(crate::v4::VIX_DATA_FORMAT_V4)
     {
+        let FooterTail {
+            total,
+            tail_start,
+            tail,
+            pending,
+            ..
+        } = footer_tail;
         drop(pending);
         return Ok(ParsedRangedDocs::V4 {
             puffin: meta,
@@ -1313,24 +1314,9 @@ pub(crate) fn parse_docs_ranged_with_tail(
             tail_bytes: tail,
         });
     }
-    let mut container = container_from_meta(meta, total, |range, _| {
-        if range.start >= tail_start {
-            let start = (range.start - tail_start) as usize;
-            let end = (range.end - tail_start) as usize;
-            BlobHandle::Mem(Bytes::copy_from_slice(&tail[start..end]))
-        } else if range.end > tail_start {
-            let source: Arc<dyn VixRangeSource> = Arc::new(TailRangeSource {
-                source: Arc::clone(source),
-                start: tail_start,
-                bytes: Bytes::copy_from_slice(&tail[..(range.end - tail_start) as usize]),
-            });
-            BlobHandle::Ranged(RangedBlob::new(source, range))
-        } else {
-            BlobHandle::Ranged(RangedBlob::new(Arc::clone(source), range))
-        }
-    })?;
-    container.pending_memory = Some(pending);
-    Ok(ParsedRangedDocs::V3(container))
+    Ok(ParsedRangedDocs::V3(
+        footer_tail.into_container_with_meta(meta)?,
+    ))
 }
 
 /// Parse a DATA object and its INDEX sidecar with their two independent tail
@@ -1481,6 +1467,17 @@ struct FooterTail<'a> {
 
 impl FooterTail<'_> {
     fn into_container(self) -> Result<VixContainer> {
+        // The parser only looks at end-anchored offsets, so the fetched suffix
+        // parses exactly like the whole file would.
+        let meta = parse_puffin_footer_from_bytes(&self.tail)
+            .map_err(|e| VixError::Malformed(format!("puffin footer: {e:#}")))?;
+        self.into_container_with_meta(meta)
+    }
+
+    fn into_container_with_meta(
+        self,
+        meta: PuffinMeta,
+    ) -> Result<VixContainer> {
         let Self {
             source,
             total,
@@ -1488,10 +1485,6 @@ impl FooterTail<'_> {
             tail,
             pending,
         } = self;
-        // The parser only looks at end-anchored offsets, so the fetched suffix
-        // parses exactly like the whole file would.
-        let meta = parse_puffin_footer_from_bytes(&tail)
-            .map_err(|e| VixError::Malformed(format!("puffin footer: {e:#}")))?;
         // Every retained piece owns exactly its bytes. Slicing the tail
         // instead would pin the whole eager window (footer JSON included)
         // behind any one surviving blob — `demote` keeps the `Mem` blobs —
@@ -1573,6 +1566,7 @@ pub(crate) enum BlobPart {
     Mem(Vec<u8>),
     /// A payload held as shared bytes (a blob read back from a stored object
     /// and copied verbatim — the sidecar repack); no extra copy on assembly.
+    #[cfg(test)]
     Shared(Bytes),
     /// An in-memory payload the producer already zstd-compressed; written
     /// verbatim with `compression_codec = zstd` declared in its metadata
@@ -1648,6 +1642,7 @@ pub(crate) fn build_container_parts(
                 BlobPart::Mem(data) => writer
                     .add_blob(&data, blob_type, tag.to_string())
                     .map_err(|e| VixError::Writer(format!("puffin blob write: {e:#}")))?,
+                #[cfg(test)]
                 BlobPart::Shared(data) => writer
                     .add_blob(&data, blob_type, tag.to_string())
                     .map_err(|e| VixError::Writer(format!("puffin blob write: {e:#}")))?,

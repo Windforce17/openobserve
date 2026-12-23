@@ -412,6 +412,7 @@ async fn add_jobs_for_hours(
 ///
 /// Returns the number of hours enqueued (pending/running dedup included —
 /// this counts hours the query still flags as holding debt).
+#[cfg(test)]
 pub async fn generate_merge_debt_job_by_stream(
     org_id: &str,
     stream_type: StreamType,

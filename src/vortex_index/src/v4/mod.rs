@@ -54,8 +54,10 @@ pub fn v4_coalesce_gap_bytes() -> u64 {
     V4_COALESCE_GAP_BYTES.load(Ordering::Relaxed)
 }
 
+#[cfg(test)]
+pub use agg::NoopF64Sink;
 pub use agg::{
-    NoopF64Sink, V4AggColState, V4AggExprSpec, V4AggOutcome, V4AggQuery, V4AggTable, V4F64Sink,
+    V4AggColState, V4AggExprSpec, V4AggOutcome, V4AggQuery, V4AggTable, V4F64Sink,
     V4GroupKeyKind, V4GroupKeySpec, V4KeyVal, V4ScalarKind,
 };
 pub use codec::{DictPageView, PageCodec, StringPageMatch};
@@ -68,8 +70,10 @@ pub use reader::{
     VixDocsV4, VixDocsV4Shared, VixV4PageFilter, VixV4PageFilterDecision, VixV4ScanOptions,
     VixV4StrMatch, VixV4StrPredicate,
 };
+#[cfg(test)]
+pub use writer::merge_v4_passthrough;
 pub use writer::{
-    VixV4WriteOptions, VixV4Writer, merge_v4_passthrough, merge_v4_passthrough_with_meta_version,
+    VixV4WriteOptions, VixV4Writer, merge_v4_passthrough_with_meta_version,
 };
 
 /// Format version string stamped into the Puffin `version` property of v4 data objects.

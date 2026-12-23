@@ -98,12 +98,6 @@ fn effective_data_format_version() -> usize {
     get_config().common.vix_data_format_version
 }
 
-/// Whether newly built core `.vix` files use Format Version 4.
-#[inline]
-pub fn is_v4_data_format_enabled() -> bool {
-    effective_data_format_version() == 4
-}
-
 #[inline]
 fn effective_index_format_version() -> usize {
     #[cfg(test)]
@@ -839,6 +833,7 @@ pub struct VixRebuildPermit {
 ///
 /// The caller acquires this before starting the rebuild controller.
 /// Cancellation is checked on every gate wake/tick.
+#[cfg(test)]
 pub fn acquire_vix_rebuild_permit_with_cancellation(
     cancellation: &VixMergeCancellation,
 ) -> Result<VixRebuildPermit, anyhow::Error> {
@@ -5010,8 +5005,7 @@ impl InputCursor {
     /// The staged rows as one array per column (concatenating across chunk
     /// boundaries — bounded by the window caps), advancing the cursor past
     /// them.
-    fn take_staged(&mut self, plan: &MergePlan) -> Result<StagedInput, anyhow::Error> {
-        let _ = plan;
+    fn take_staged(&mut self) -> Result<StagedInput, anyhow::Error> {
         let mut remaining = self.staged;
         let front = self.pending.front().ok_or_else(|| {
             anyhow::anyhow!(
@@ -5250,7 +5244,7 @@ fn stream_merge_windows(
                     && cursor.staged > 0
                 {
                     local_input[input] = staged.len();
-                    staged.push(cursor.take_staged(plan)?);
+                    staged.push(cursor.take_staged()?);
                 }
             }
 

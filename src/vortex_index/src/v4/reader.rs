@@ -58,13 +58,13 @@ use super::{
         match_utf8_page_simd_masked,
     },
     meta::{
-        ColDType, MetaV4, PageMeta, SourceBlockMeta, StatScalar, StripeMeta,
+        ColDType, MetaV4, PageMeta, SourceBlockMeta, StatScalar, compare_stat_vs_bound,
         decode_sparse_page_table_v2, decode_stripe_source_dir_v2,
     },
 };
 use crate::{
     container::{PROP_ROW_ORDER, PROP_ROW_REGIONS, PROP_VERSION, RowOrder},
-    docs::{BoundValue, ColumnBound, NumScalar, cmp_i128_vs_f64, cmp_num_vs_bound},
+    docs::{BoundValue, ColumnBound, NumScalar, cmp_num_vs_bound},
     error::{Result, VixError},
     source::{
         VixRangeSource, block_fetch, block_fetch_many_sparse, check_read_cancelled,
@@ -1178,16 +1178,26 @@ impl VixDocsV4 {
         Ok(Some(ranges))
     }
 
-    pub fn stripe_count(&self) -> usize {
-        self.shared.meta.stripes.len()
-    }
-
-    pub fn stripes(&self) -> &[StripeMeta] {
-        &self.shared.meta.stripes
-    }
-
     pub fn page_count(&self) -> usize {
         self.shared.meta.zones.len()
+    }
+
+    fn get_or_init_dict_dec<'a>(
+        &self,
+        dict_decs: &'a mut HashMap<u16, Decompressor<'static>>,
+        stripe_id: u16,
+    ) -> Result<&'a mut Decompressor<'static>> {
+        match dict_decs.entry(stripe_id) {
+            std::collections::hash_map::Entry::Occupied(e) => Ok(e.into_mut()),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let d = self
+                    .get_source_dict(stripe_id as usize)?
+                    .ok_or_else(|| VixError::Malformed("v4 missing stripe source dict".into()))?;
+                let dec = Decompressor::with_dictionary(d)
+                    .map_err(|err| VixError::Malformed(format!("v4 dict dec: {err}")))?;
+                Ok(e.insert(dec))
+            }
+        }
     }
 
     pub(crate) fn raw_cols_bytes(&self) -> Result<Bytes> {
@@ -1636,22 +1646,12 @@ impl VixDocsV4 {
         if threads <= 1 || work_items.len() < 4 {
             let mut plain_dec = Decompressor::new()
                 .map_err(|e| VixError::Malformed(format!("v4 zstd dec: {e}")))?;
-            let mut dict_decs: HashMap<u16, Decompressor<'_>> = HashMap::new();
+            let mut dict_decs: HashMap<u16, Decompressor<'static>> = HashMap::new();
             let mut scratch = Vec::with_capacity(256 * 1024);
             for (sb, bytes, reqs) in work_items {
                 let in_rows: Vec<usize> = reqs.iter().map(|(_, r)| *r).collect();
                 let dec = if sb.codec == SOURCE_CODEC_ZSTD1_DICT {
-                    if !dict_decs.contains_key(&sb.stripe_id) {
-                        let d = self.get_source_dict(sb.stripe_id as usize)?.ok_or_else(|| {
-                            VixError::Malformed("v4 missing stripe source dict".into())
-                        })?;
-                        dict_decs.insert(
-                            sb.stripe_id,
-                            Decompressor::with_dictionary(d)
-                                .map_err(|e| VixError::Malformed(format!("v4 dict dec: {e}")))?,
-                        );
-                    }
-                    dict_decs.get_mut(&sb.stripe_id).unwrap()
+                    self.get_or_init_dict_dec(&mut dict_decs, sb.stripe_id)?
                 } else {
                     &mut plain_dec
                 };
@@ -1676,28 +1676,13 @@ impl VixDocsV4 {
                     handles.push(s.spawn(move || -> Result<Vec<(usize, String)>> {
                         let mut plain_dec = Decompressor::new()
                             .map_err(|e| VixError::Malformed(format!("v4 zstd dec: {e}")))?;
-                        let mut dict_decs: HashMap<u16, Decompressor<'_>> = HashMap::new();
+                        let mut dict_decs: HashMap<u16, Decompressor<'static>> = HashMap::new();
                         let mut scratch = Vec::with_capacity(256 * 1024);
                         let mut local = Vec::new();
                         for (sb, bytes, reqs) in slice {
                             let in_rows: Vec<usize> = reqs.iter().map(|(_, r)| *r).collect();
                             let dec = if sb.codec == SOURCE_CODEC_ZSTD1_DICT {
-                                if !dict_decs.contains_key(&sb.stripe_id) {
-                                    let d = self
-                                        .get_source_dict(sb.stripe_id as usize)?
-                                        .ok_or_else(|| {
-                                            VixError::Malformed(
-                                                "v4 missing stripe source dict".into(),
-                                            )
-                                        })?;
-                                    dict_decs.insert(
-                                        sb.stripe_id,
-                                        Decompressor::with_dictionary(d).map_err(|e| {
-                                            VixError::Malformed(format!("v4 dict dec: {e}"))
-                                        })?,
-                                    );
-                                }
-                                dict_decs.get_mut(&sb.stripe_id).unwrap()
+                                self.get_or_init_dict_dec(&mut dict_decs, sb.stripe_id)?
                             } else {
                                 &mut plain_dec
                             };
@@ -1737,6 +1722,7 @@ impl VixDocsV4 {
     /// directly on `cols_v4` WITHOUT building Arrow arrays!
     ///
     /// Supports page-range restriction (for Stripe-level parallelism) and early `limit` stop!
+    #[cfg(test)]
     pub fn eval_str_predicate_rows(
         &self,
         pred: &VixV4StrPredicate,
@@ -1963,6 +1949,7 @@ impl VixDocsV4 {
 
     /// Direct dictionary-domain `GROUP BY col` count across a page range (zero string expansion
     /// for `DictUtf8` pages; automatic fallback to decoded strings for high-card `Zstd1Utf8` pages).
+    #[cfg(test)]
     pub fn group_count_utf8(
         &self,
         column: &str,
@@ -2268,7 +2255,6 @@ impl VixDocsV4 {
         let mut proj_fields = Vec::with_capacity(projection.len());
         let mut proj_col_indices: Vec<Option<usize>> = Vec::with_capacity(projection.len());
         let mut wants_source = false;
-        let mut wants_original = false;
         let mut preload_cols: Vec<usize> = Vec::with_capacity(
             projection.len() + column_bounds.len() + str_predicates.len() + 1,
         );
@@ -2283,7 +2269,6 @@ impl VixDocsV4 {
                 proj_fields.push(Field::new(SOURCE_COL_NAME, utf8_dt.clone(), false));
                 proj_col_indices.push(None);
             } else if name == ORIGINAL_DATA_COL_NAME {
-                wants_original = true;
                 proj_fields.push(Field::new(ORIGINAL_DATA_COL_NAME, utf8_dt.clone(), true));
                 proj_col_indices.push(None);
             } else if let Some((idx, entry)) = self.shared.meta.find_column(name) {
@@ -2409,11 +2394,11 @@ impl VixDocsV4 {
         }
 
         // 3. Load page tables for bound columns (for 8,192-row page-level pruning!).
-        let mut bound_tables: Vec<(&ColumnBound, Option<Arc<Vec<PageMeta>>>)> =
+        let mut bound_tables: Vec<(&ColumnBound, Option<(usize, ColDType, Arc<Vec<PageMeta>>)>)> =
             Vec::with_capacity(column_bounds.len());
         for b in column_bounds {
             let pt = match self.shared.meta.find_column(&b.column) {
-                Some((idx, _)) => Some(self.get_page_table(idx)?),
+                Some((idx, entry)) => Some((idx, entry.dtype, self.get_page_table(idx)?)),
                 None if self.shared.meta.columns_complete
                     && !super::is_reserved_non_col(&b.column) =>
                 {
@@ -2456,7 +2441,7 @@ impl VixDocsV4 {
                 continue;
             }
             for (b, pt_opt) in &bound_tables {
-                if let Some(pt) = pt_opt {
+                if let Some((_, _, pt)) = pt_opt {
                     let pm = &pt[p];
                     if StatScalar::can_prune(
                         u64::from(pm.non_null_count),
@@ -2508,12 +2493,11 @@ impl VixDocsV4 {
             None
         };
         let bound_filter_cols: Vec<(usize, &ColumnBound, ColDType, Arc<Vec<PageMeta>>)> =
-            column_bounds
+            bound_tables
                 .iter()
-                .filter_map(|b| {
-                    let (idx, entry) = self.shared.meta.find_column(&b.column)?;
-                    let pt = self.get_page_table(idx).ok()?;
-                    Some((idx, b, entry.dtype, pt))
+                .filter_map(|(b, info)| {
+                    let (idx, dtype, pt) = info.as_ref()?;
+                    Some((*idx, *b, *dtype, Arc::clone(pt)))
                 })
                 .collect();
 
@@ -3565,7 +3549,6 @@ impl VixDocsV4 {
                 pending_prefetch = Some((nkeys, h));
             }
 
-            let _ = wants_original;
             // Bound `_source` compressed IO buffers even when a 32-page predicate-first wave has
             // broad selectivity (50-100% surviving rows): sparse waves (`<= 1,024 / 2,048` rows)
             // stay in 1 single sub-wave for 1-RTT point reads, while broad/unfiltered `_source`
@@ -4356,13 +4339,13 @@ impl VixDocsV4 {
         })
     }
 
-    fn decode_wave_source_page<'a>(
-        &'a self,
+    fn decode_wave_source_page(
+        &self,
         wsb: &WaveSourceBytes,
         wi: usize,
         utf8_as_view: bool,
         plain_dec: &mut Decompressor<'_>,
-        dict_decs: &mut HashMap<u16, Decompressor<'a>>,
+        dict_decs: &mut HashMap<u16, Decompressor<'static>>,
         scratch: &mut Vec<u8>,
     ) -> Result<ArrayRef> {
         match wsb {
@@ -4393,21 +4376,7 @@ impl VixDocsV4 {
                     let in_rows: Vec<usize> = reqs[pos..end].iter().map(|&(_, r)| r).collect();
                     let (sb, bytes) = &blocks[slot];
                     let decoded = if sb.codec == SOURCE_CODEC_ZSTD1_DICT {
-                        let dec = match dict_decs.entry(sb.stripe_id) {
-                            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                            std::collections::hash_map::Entry::Vacant(e) => {
-                                let d = self
-                                    .get_source_dict(sb.stripe_id as usize)?
-                                    .ok_or_else(|| {
-                                        VixError::Malformed("v4 missing stripe source dict".into())
-                                    })?;
-                                e.insert(
-                                    Decompressor::with_dictionary(d).map_err(|err| {
-                                        VixError::Malformed(format!("v4 dict dec: {err}"))
-                                    })?,
-                                )
-                            }
-                        };
+                        let dec = self.get_or_init_dict_dec(dict_decs, sb.stripe_id)?;
                         decode_source_micro_block_rows(
                             bytes, sb.raw_len, sb.codec, &in_rows, dec, scratch,
                         )?
@@ -4452,21 +4421,7 @@ impl VixDocsV4 {
                 for r_idx in r_span.clone() {
                     let sb = range_blocks[r_idx];
                     if sb.codec == SOURCE_CODEC_ZSTD1_DICT {
-                        let dec = match dict_decs.entry(sb.stripe_id) {
-                            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                            std::collections::hash_map::Entry::Vacant(e) => {
-                                let d = self
-                                    .get_source_dict(sb.stripe_id as usize)?
-                                    .ok_or_else(|| {
-                                        VixError::Malformed("v4 missing stripe source dict".into())
-                                    })?;
-                                e.insert(
-                                    Decompressor::with_dictionary(d).map_err(|err| {
-                                        VixError::Malformed(format!("v4 dict dec: {err}"))
-                                    })?,
-                                )
-                            }
-                        };
+                        let dec = self.get_or_init_dict_dec(dict_decs, sb.stripe_id)?;
                         append_source_micro_block_all(
                             &fetched[r_idx],
                             sb.raw_len,
@@ -4558,26 +4513,11 @@ impl VixDocsV4 {
         opts: &VixV4ScanOptions,
         on_batch: &mut dyn FnMut(RecordBatch) -> Result<()>,
     ) -> Result<()> {
-        self.scan_row_range_filtered(projection, range, None, &[], opts, on_batch)
-    }
-
-    /// Zero-allocation contiguous row-range scan with optional `timestamp_filter` and
-    /// `column_bounds` row-level filtering + late `_source` materialization.
-    #[allow(clippy::too_many_arguments)]
-    pub fn scan_row_range_filtered(
-        &self,
-        projection: &[&str],
-        range: Range<u64>,
-        timestamp_filter: Option<(i64, i64)>,
-        column_bounds: &[ColumnBound],
-        opts: &VixV4ScanOptions,
-        on_batch: &mut dyn FnMut(RecordBatch) -> Result<()>,
-    ) -> Result<()> {
         self.scan_row_range_filtered_with_str_preds(
             projection,
             range,
-            timestamp_filter,
-            column_bounds,
+            None,
+            &[],
             &[],
             opts,
             on_batch,
@@ -5475,7 +5415,7 @@ pub(super) fn page_fully_satisfies_bound(pm: &PageMeta, row_count: usize, bound:
         let Some(pmin) = pm.min.as_ref() else {
             return false;
         };
-        let Some(ord) = compare_stat_for_inclusion(pmin, bmin) else {
+        let Some(ord) = compare_stat_vs_bound(pmin, bmin) else {
             return false;
         };
         if ord.is_lt() || (!inclusive && ord.is_eq()) {
@@ -5486,7 +5426,7 @@ pub(super) fn page_fully_satisfies_bound(pm: &PageMeta, row_count: usize, bound:
         let Some(pmax) = pm.max.as_ref() else {
             return false;
         };
-        let Some(ord) = compare_stat_for_inclusion(pmax, bmax) else {
+        let Some(ord) = compare_stat_vs_bound(pmax, bmax) else {
             return false;
         };
         if ord.is_gt() || (!inclusive && ord.is_eq()) {
@@ -5494,24 +5434,6 @@ pub(super) fn page_fully_satisfies_bound(pm: &PageMeta, row_count: usize, bound:
         }
     }
     true
-}
-
-fn compare_stat_for_inclusion(stat: &StatScalar, bound: &BoundValue) -> Option<std::cmp::Ordering> {
-    match (stat, bound) {
-        (StatScalar::Str(s), BoundValue::Str(b)) => Some(s.as_str().cmp(b.as_str())),
-        (StatScalar::U64(s), BoundValue::U64(b)) => Some(s.cmp(b)),
-        (StatScalar::U64(s), BoundValue::I64(b)) => {
-            if *b < 0 {
-                Some(std::cmp::Ordering::Greater)
-            } else {
-                Some(s.cmp(&(*b as u64)))
-            }
-        }
-        (StatScalar::U64(s), BoundValue::F64(b)) => cmp_i128_vs_f64(i128::from(*s), *b),
-        _ => stat
-            .as_num_scalar()
-            .and_then(|num| cmp_num_vs_bound(num, bound)),
-    }
 }
 
 #[inline]
@@ -5713,10 +5635,10 @@ pub(super) fn apply_column_bound_mask(
                     }
                     let v = StatScalar::U64(a.value(i));
                     let ok_min = bound.min.as_ref().is_none_or(|(bv, inc)| {
-                        ord_satisfies_bound(compare_stat_for_inclusion(&v, bv), true, *inc)
+                        ord_satisfies_bound(compare_stat_vs_bound(&v, bv), true, *inc)
                     });
                     let ok_max = bound.max.as_ref().is_none_or(|(bv, inc)| {
-                        ord_satisfies_bound(compare_stat_for_inclusion(&v, bv), false, *inc)
+                        ord_satisfies_bound(compare_stat_vs_bound(&v, bv), false, *inc)
                     });
                     if !ok_min || !ok_max {
                         *keep = false;
@@ -5736,10 +5658,10 @@ pub(super) fn apply_column_bound_mask(
                 }
                 let v = StatScalar::U64(u64::from(a.value(i)));
                 let ok_min = bound.min.as_ref().is_none_or(|(bv, inc)| {
-                    ord_satisfies_bound(compare_stat_for_inclusion(&v, bv), true, *inc)
+                    ord_satisfies_bound(compare_stat_vs_bound(&v, bv), true, *inc)
                 });
                 let ok_max = bound.max.as_ref().is_none_or(|(bv, inc)| {
-                    ord_satisfies_bound(compare_stat_for_inclusion(&v, bv), false, *inc)
+                    ord_satisfies_bound(compare_stat_vs_bound(&v, bv), false, *inc)
                 });
                 if !ok_min || !ok_max {
                     *keep = false;

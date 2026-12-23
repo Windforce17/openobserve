@@ -1403,55 +1403,9 @@ async fn process_claim(claim: &[SegmentMeta], node: &str) -> Result<BatchStats, 
     let mut small_results = futures::stream::iter(small.into_iter().map(build_one_plan))
         .buffer_unordered(build_concurrency());
     let mut builds_done = false;
-    while !builds_done || !upload_tasks.is_empty() {
-        tokio::select! {
-            maybe_build = small_results.next(), if !builds_done => {
-                match maybe_build {
-                    Some(res) => {
-                        let completed = res?;
-                        claim_reservation.shrink(completed.decoded_bytes);
-                        timings.schema_sort_sum_ms = timings
-                            .schema_sort_sum_ms
-                            .saturating_add(completed.schema_sort_ms);
-                        observe_build_phase("schema_sort", completed.schema_sort_ms);
-                        for built in completed.built_files {
-                            let timing = built.build_timing;
-                            timings.file_build_sum_ms =
-                                timings.file_build_sum_ms.saturating_add(timing.file_build_ms);
-                            observe_build_phase("file_build", timing.file_build_ms);
-                            if timing.core_writer {
-                                timings.writer_push_sum_ms = timings
-                                    .writer_push_sum_ms
-                                    .saturating_add(timing.writer_push_ms);
-                                timings.writer_finish_sum_ms = timings
-                                    .writer_finish_sum_ms
-                                    .saturating_add(timing.writer_finish_ms);
-                                timings.index_finish_sum_ms = timings
-                                    .index_finish_sum_ms
-                                    .saturating_add(timing.index_finish_ms);
-                                observe_build_phase("writer_push", timing.writer_push_ms);
-                                observe_build_phase("writer_finish", timing.writer_finish_ms);
-                                observe_build_phase("index_finish", timing.index_finish_ms);
-                            }
-                            rows += built.file.meta.records;
-                            files.push(built.file.clone());
-                            first_upload_started.get_or_insert_with(Instant::now);
-                            upload_tasks.push(upload_built_file_bounded(built));
-                        }
-                    }
-                    None => {
-                        builds_done = true;
-                    }
-                }
-            }
-            Some(upload_res) = upload_tasks.next(), if !upload_tasks.is_empty() => {
-                record_upload(upload_res, &mut timings, &mut last_upload_finished)?;
-            }
-        }
-    }
-    drop(small_results);
-    for plan in large {
-        let completed = build_one_plan(plan).await?;
+    let mut record_completed = |completed: CompletedPlan,
+                                timings: &mut BatchTimings,
+                                upload_tasks: &mut futures::stream::FuturesUnordered<_>| {
         claim_reservation.shrink(completed.decoded_bytes);
         timings.schema_sort_sum_ms = timings
             .schema_sort_sum_ms
@@ -1481,6 +1435,27 @@ async fn process_claim(claim: &[SegmentMeta], node: &str) -> Result<BatchStats, 
             first_upload_started.get_or_insert_with(Instant::now);
             upload_tasks.push(upload_built_file_bounded(built));
         }
+    };
+    while !builds_done || !upload_tasks.is_empty() {
+        tokio::select! {
+            maybe_build = small_results.next(), if !builds_done => {
+                match maybe_build {
+                    Some(res) => {
+                        record_completed(res?, &mut timings, &mut upload_tasks);
+                    }
+                    None => {
+                        builds_done = true;
+                    }
+                }
+            }
+            Some(upload_res) = upload_tasks.next(), if !upload_tasks.is_empty() => {
+                record_upload(upload_res, &mut timings, &mut last_upload_finished)?;
+            }
+        }
+    }
+    drop(small_results);
+    for plan in large {
+        record_completed(build_one_plan(plan).await?, &mut timings, &mut upload_tasks);
     }
     while let Some(upload_res) = upload_tasks.next().await {
         record_upload(upload_res, &mut timings, &mut last_upload_finished)?;
@@ -5803,8 +5778,8 @@ mod tests {
 
     /// Verify that streaming narrow-batch index-sort produces exact descending
     /// row order, widened types, null-filled missing columns, degenerate ts
-    /// drops, narrow chunking without 50x union-padding shattering, and
-    /// non-provenance `d0_` Direct-L0 keys.
+    /// drops, and a single deterministic `l0_h2_` `.vix` output without
+    /// union-padding shattering.
     #[tokio::test]
     async fn test_streaming_core_builder_wide_schema_interleaved_and_direct_key() {
         let _guard = setup().await;
@@ -5872,9 +5847,21 @@ mod tests {
         .unwrap();
         assert_eq!(built.files.len(), 1);
         let f = &built.files[0];
+        assert!(
+            f.file.key.contains("/l0_h2_") && f.file.key.ends_with(".vix"),
+            "unexpected L0 key: {}",
+            f.file.key
+        );
         assert_eq!(f.file.meta.records, (12 * 40 - 2) as i64);
         assert_eq!(f.file.meta.min_ts, hour + 1); // g=1, r=0
         assert_eq!(f.file.meta.max_ts, hour + 39 * 100 + 11); // g=11, r=39
+        assert!(f.file.meta.original_size > 0);
+        assert!(f.file.meta.compressed_size > 0);
+        let payload_len = f
+            .spooled
+            .as_ref()
+            .map_or(f.buf.len() as i64, |o| o.len() as i64);
+        assert_eq!(payload_len, f.file.meta.compressed_size);
     }
 
     #[test]

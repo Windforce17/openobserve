@@ -516,10 +516,14 @@ fn read_ranges_pread_direct(file: &File, ranges: &[Range<u64>]) -> io::Result<Ve
 }
 
 #[cfg(target_os = "linux")]
-fn try_read_ranges_io_uring_direct(
+fn submit_uring_read_batch<T>(
     file: &File,
-    ranges: &[Range<u64>],
-) -> Option<io::Result<Vec<Bytes>>> {
+    items: &mut [T],
+    mut is_empty: impl FnMut(&T) -> bool,
+    mut buf_and_offset: impl FnMut(&mut T) -> (*mut u8, usize, u64),
+    mut min_complete: impl FnMut(&T) -> usize,
+    mut fallback_pread: impl FnMut(&File, &mut T, usize) -> io::Result<()>,
+) -> Option<io::Result<()>> {
     use std::{cell::RefCell, os::fd::AsRawFd};
 
     use io_uring::{IoUring, opcode, types};
@@ -528,10 +532,12 @@ fn try_read_ranges_io_uring_direct(
     const BATCH_LIMIT: usize = 128;
 
     thread_local! {
-        static THREAD_DIRECT_RING: RefCell<Option<Option<IoUring>>> = const { RefCell::new(None) };
+        // Lazily initialized once per worker thread; `Some(None)` caches permanent
+        // unavailability (e.g. seccomp EPERM) so we never retry `io_uring_setup`.
+        static THREAD_RING: RefCell<Option<Option<IoUring>>> = const { RefCell::new(None) };
     }
 
-    THREAD_DIRECT_RING.with(|cell| {
+    THREAD_RING.with(|cell| {
         let mut guard = cell.borrow_mut();
         if guard.is_none() {
             *guard = Some(IoUring::new(RING_ENTRIES).ok());
@@ -539,44 +545,33 @@ fn try_read_ranges_io_uring_direct(
         let ring = guard.as_mut()?.as_mut()?;
 
         let raw_fd = file.as_raw_fd();
-        let mut plans = match plan_direct_reads(ranges) {
-            Ok(p) => p,
-            Err(e) => return Some(Err(e)),
-        };
-
         let mut offset_idx = 0usize;
-        while offset_idx < plans.len() {
-            let batch_end = (offset_idx + BATCH_LIMIT).min(plans.len());
+        while offset_idx < items.len() {
+            let batch_end = (offset_idx + BATCH_LIMIT).min(items.len());
             let mut submitted_count = 0usize;
             let mut next_idx = offset_idx;
             let mut inline_err: Option<io::Error> = None;
 
-            for (i, plan) in plans.iter_mut().enumerate().take(batch_end).skip(offset_idx) {
-                if plan.req_end == 0 {
+            for (i, item) in items.iter_mut().enumerate().take(batch_end).skip(offset_idx) {
+                if is_empty(item) {
                     next_idx = i + 1;
                     continue;
                 }
-                let Ok(read_len) = u32::try_from(plan.buf.len()) else {
-                    if let Err(e) = fill_direct_exact_pread(
-                        file,
-                        plan.buf.as_mut_slice(),
-                        plan.aligned_start,
-                        0,
-                        plan.req_end,
-                    ) {
+                let (ptr, len, offset) = buf_and_offset(item);
+                let Ok(read_len) = u32::try_from(len) else {
+                    if let Err(e) = fallback_pread(file, item, 0) {
                         inline_err = Some(e);
                         break;
                     }
                     next_idx = i + 1;
                     continue;
                 };
-                let entry =
-                    opcode::Read::new(types::Fd(raw_fd), plan.buf.as_mut_ptr(), read_len)
-                        .offset(plan.aligned_start)
-                        .build()
-                        .user_data(i as u64);
-                // SAFETY: `plan.buf` owns a pinned heap allocation whose address does not move
-                // while `plans` is live and all CQEs for this batch are reaped below.
+                let entry = opcode::Read::new(types::Fd(raw_fd), ptr, read_len)
+                    .offset(offset)
+                    .build()
+                    .user_data(i as u64);
+                // SAFETY: each item owns a stable heap buffer that is neither moved nor
+                // reallocated until all CQEs for this batch have been reaped below.
                 unsafe {
                     if ring.submission().push(&entry).is_err() {
                         break;
@@ -618,15 +613,12 @@ fn try_read_ranges_io_uring_direct(
                                 if err_code == libc::EINTR || err_code == libc::EAGAIN {
                                     short_or_retry.push((idx, 0));
                                 } else if first_err.is_none() {
-                                    // Always reap all remaining CQEs before dropping `plans`!
+                                    // Always reap all remaining CQEs before dropping buffers!
                                     first_err = Some(io::Error::from_raw_os_error(err_code));
                                 }
                             } else {
                                 let got = res as usize;
-                                // For `O_DIRECT` reads spanning an unaligned EOF, the kernel
-                                // legitimately returns `file_size - aligned_start < aligned_len`.
-                                // Any return >= `req_end` fully covers the caller's range!
-                                if got < plans[idx].req_end {
+                                if got < min_complete(&items[idx]) {
                                     short_or_retry.push((idx, got));
                                 }
                             }
@@ -651,14 +643,7 @@ fn try_read_ranges_io_uring_direct(
                     return Some(Err(err));
                 }
                 for (idx, done) in short_or_retry {
-                    let p = &mut plans[idx];
-                    if let Err(e) = fill_direct_exact_pread(
-                        file,
-                        p.buf.as_mut_slice(),
-                        p.aligned_start,
-                        done,
-                        p.req_end,
-                    ) {
+                    if let Err(e) = fallback_pread(file, &mut items[idx], done) {
                         return Some(Err(e));
                     }
                 }
@@ -670,13 +655,35 @@ fn try_read_ranges_io_uring_direct(
             }
             offset_idx = next_idx;
         }
+        Some(Ok(()))
+    })
+}
 
-        let out = plans
+#[cfg(target_os = "linux")]
+fn try_read_ranges_io_uring_direct(
+    file: &File,
+    ranges: &[Range<u64>],
+) -> Option<io::Result<Vec<Bytes>>> {
+    let mut plans = match plan_direct_reads(ranges) {
+        Ok(p) => p,
+        Err(e) => return Some(Err(e)),
+    };
+    match submit_uring_read_batch(
+        file,
+        &mut plans,
+        |p| p.req_end == 0,
+        |p| (p.buf.as_mut_ptr(), p.buf.len(), p.aligned_start),
+        |p| p.req_end,
+        |f, p, done| {
+            fill_direct_exact_pread(f, p.buf.as_mut_slice(), p.aligned_start, done, p.req_end)
+        },
+    )? {
+        Ok(()) => Some(Ok(plans
             .into_iter()
             .map(|p| p.buf.into_bytes_slice(p.req_offset, p.req_end))
-            .collect();
-        Some(Ok(out))
-    })
+            .collect())),
+        Err(e) => Some(Err(e)),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -717,157 +724,25 @@ fn fill_direct_exact_pread(
 
 #[cfg(target_os = "linux")]
 fn try_read_ranges_io_uring(file: &File, ranges: &[Range<u64>]) -> Option<io::Result<Vec<Bytes>>> {
-    use std::{cell::RefCell, os::fd::AsRawFd};
-
-    use io_uring::{IoUring, opcode, types};
-
-    const RING_ENTRIES: u32 = 256;
-    const BATCH_LIMIT: usize = 128;
-
-    thread_local! {
-        // Lazily initialized once per worker thread; `Some(None)` caches permanent
-        // unavailability (e.g. seccomp EPERM) so we never retry `io_uring_setup`.
-        static THREAD_RING: RefCell<Option<Option<IoUring>>> = const { RefCell::new(None) };
+    let mut items: Vec<(Vec<u8>, u64)> = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        let len = match usize::try_from(r.end - r.start) {
+            Ok(n) => n,
+            Err(_) => return Some(Err(io::Error::other("range exceeds address space"))),
+        };
+        items.push((vec![0u8; len], r.start));
     }
-
-    THREAD_RING.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        if guard.is_none() {
-            *guard = Some(IoUring::new(RING_ENTRIES).ok());
-        }
-        let ring = guard.as_mut()?.as_mut()?;
-
-        let raw_fd = file.as_raw_fd();
-        let mut out: Vec<Vec<u8>> = Vec::with_capacity(ranges.len());
-        for r in ranges {
-            let len = match usize::try_from(r.end - r.start) {
-                Ok(n) => n,
-                Err(_) => return Some(Err(io::Error::other("range exceeds address space"))),
-            };
-            // Buffers remain pinned at stable heap addresses while submitted to the ring.
-            out.push(vec![0u8; len]);
-        }
-
-        let mut offset_idx = 0usize;
-        while offset_idx < ranges.len() {
-            let batch_end = (offset_idx + BATCH_LIMIT).min(ranges.len());
-            let mut submitted_count = 0usize;
-            let mut next_idx = offset_idx;
-            let mut inline_err: Option<io::Error> = None;
-
-            for i in offset_idx..batch_end {
-                let r = &ranges[i];
-                let buf = &mut out[i];
-                if buf.is_empty() {
-                    next_idx = i + 1;
-                    continue;
-                }
-                let Ok(read_len) = u32::try_from(buf.len()) else {
-                    // Single range > 4 GiB: fallback to pread for this range.
-                    if let Err(e) = fill_exact_pread(file, buf, r.start) {
-                        inline_err = Some(e);
-                        break;
-                    }
-                    next_idx = i + 1;
-                    continue;
-                };
-                let entry = opcode::Read::new(types::Fd(raw_fd), buf.as_mut_ptr(), read_len)
-                    .offset(r.start)
-                    .build()
-                    .user_data(i as u64);
-                // SAFETY: `buf` lives in `out` with fixed capacity and is neither moved nor
-                // reallocated until after all CQEs for this batch are reaped below.
-                unsafe {
-                    if ring.submission().push(&entry).is_err() {
-                        break;
-                    }
-                }
-                submitted_count += 1;
-                next_idx = i + 1;
-            }
-
-            if submitted_count > 0 {
-                let mut submit_err: Option<io::Error> = None;
-                loop {
-                    match ring.submit_and_wait(submitted_count) {
-                        Ok(_) => break,
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(e) => {
-                            submit_err = Some(e);
-                            break;
-                        }
-                    }
-                }
-                if let Some(err) = submit_err {
-                    // Best-effort drain any already-completed CQEs and drop this
-                    // thread-local ring so no stale CQEs can leak into future calls.
-                    let _ = ring.completion().count();
-                    *guard = Some(None);
-                    return Some(Err(err));
-                }
-                let mut reaped = 0usize;
-                let mut short_or_retry: Vec<(usize, usize)> = Vec::new();
-                let mut first_err: Option<io::Error> = None;
-                {
-                    let mut cq = ring.completion();
-                    while reaped < submitted_count {
-                        if let Some(cqe) = cq.next() {
-                            reaped += 1;
-                            let idx = cqe.user_data() as usize;
-                            let res = cqe.result();
-                            if res < 0 {
-                                let err_code = -res;
-                                if err_code == libc::EINTR || err_code == libc::EAGAIN {
-                                    short_or_retry.push((idx, 0));
-                                } else if first_err.is_none() {
-                                    // Do NOT return early: keep reaping all in-flight
-                                    // CQEs so the kernel finishes writing to `out`
-                                    // before `out` is dropped!
-                                    first_err = Some(io::Error::from_raw_os_error(err_code));
-                                }
-                            } else {
-                                let got = res as usize;
-                                if got < out[idx].len() {
-                                    short_or_retry.push((idx, got));
-                                }
-                            }
-                        } else {
-                            drop(cq);
-                            loop {
-                                match ring.submit_and_wait(submitted_count - reaped) {
-                                    Ok(_) => break,
-                                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                                    Err(e) => {
-                                        let _ = ring.completion().count();
-                                        *guard = Some(None);
-                                        return Some(Err(e));
-                                    }
-                                }
-                            }
-                            cq = ring.completion();
-                        }
-                    }
-                }
-                if let Some(err) = first_err {
-                    return Some(Err(err));
-                }
-                for (idx, done) in short_or_retry {
-                    let start = ranges[idx].start + done as u64;
-                    if let Err(e) = fill_exact_pread(file, &mut out[idx][done..], start) {
-                        return Some(Err(e));
-                    }
-                }
-            } else if next_idx == offset_idx && inline_err.is_none() {
-                // SQ ring unexpectedly full with zero pushed; fall back to pread safely.
-                return None;
-            }
-            if let Some(err) = inline_err {
-                return Some(Err(err));
-            }
-            offset_idx = next_idx;
-        }
-        Some(Ok(out.into_iter().map(Bytes::from).collect()))
-    })
+    match submit_uring_read_batch(
+        file,
+        &mut items,
+        |(buf, _)| buf.is_empty(),
+        |(buf, off)| (buf.as_mut_ptr(), buf.len(), *off),
+        |(buf, _)| buf.len(),
+        |f, (buf, off), done| fill_exact_pread(f, &mut buf[done..], *off + done as u64),
+    )? {
+        Ok(()) => Some(Ok(items.into_iter().map(|(buf, _)| Bytes::from(buf)).collect())),
+        Err(e) => Some(Err(e)),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -890,6 +765,35 @@ fn fill_exact_pread(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Res
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn resident_page_count(path: &Path, len: usize) -> usize {
+    use std::os::fd::AsRawFd;
+    if len == 0 {
+        return 0;
+    }
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize };
+    let n_pages = len.div_ceil(page_size);
+    let file = File::open(path).unwrap();
+    let map = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    assert_ne!(map, libc::MAP_FAILED, "mmap failed");
+    let mut vec = vec![0u8; n_pages];
+    let rc = unsafe { libc::mincore(map, len, vec.as_mut_ptr()) };
+    unsafe {
+        libc::munmap(map, len);
+    }
+    assert_eq!(rc, 0, "mincore failed");
+    vec.iter().filter(|&&b| (b & 1) != 0).count()
 }
 
 #[cfg(test)]
@@ -971,35 +875,6 @@ mod tests {
         let err = read_ranges_batched(&cached, &[0..16, 9_990..10_010]);
         assert!(err.is_err());
         invalidate_fd(f.path());
-    }
-
-    #[cfg(target_os = "linux")]
-    fn resident_page_count(path: &Path, len: usize) -> usize {
-        use std::os::fd::AsRawFd;
-        if len == 0 {
-            return 0;
-        }
-        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize };
-        let n_pages = len.div_ceil(page_size);
-        let file = File::open(path).unwrap();
-        let map = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ,
-                libc::MAP_SHARED,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        assert_ne!(map, libc::MAP_FAILED, "mmap failed");
-        let mut vec = vec![0u8; n_pages];
-        let rc = unsafe { libc::mincore(map, len, vec.as_mut_ptr()) };
-        unsafe {
-            libc::munmap(map, len);
-        }
-        assert_eq!(rc, 0, "mincore failed");
-        vec.iter().filter(|&&b| (b & 1) != 0).count()
     }
 
     #[cfg(target_os = "linux")]

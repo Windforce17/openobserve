@@ -373,22 +373,19 @@ impl<'r> RemappedTermStream<'r> {
             if self.reader.term_count() == 0 {
                 return Ok(false);
             }
-            let (block_count, first_ordinal) = if let Some(v2) = self.reader.vxi_v2() {
+            let first_ordinal = if let Some(v2) = self.reader.vxi_v2() {
                 let idx = v2.dict_index();
                 if self.block_id >= idx.blocks.len() {
                     return Ok(false);
                 }
-                (idx.blocks.len(), u64::from(idx.blocks[self.block_id].first_ordinal))
+                u64::from(idx.blocks[self.block_id].first_ordinal)
             } else {
                 let dict_index = self.reader.dict_index()?;
                 if self.block_id >= dict_index.block_count() {
                     return Ok(false);
                 }
-                (dict_index.block_count(), dict_index.meta(self.block_id).1)
+                dict_index.meta(self.block_id).1
             };
-            if self.block_id >= block_count {
-                return Ok(false);
-            }
             if !self.next_raw_key()? {
                 self.block_id += 1;
                 self.block_started = false;

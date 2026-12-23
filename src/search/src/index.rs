@@ -273,39 +273,18 @@ impl IndexCondition {
         tokenize: &dyn Fn(&str) -> Vec<String>,
         fulltext_servable: bool,
     ) -> anyhow::Result<(VixQuery, Vec<ConjunctVerdict>)> {
-        self.to_vix_query_detailed_with_guard(
-            trace_id,
-            field_cap,
-            tokenize,
-            fulltext_servable,
-            &|_| true,
-        )
-    }
-
-    /// [`Self::to_vix_query_detailed`] with a per-conjunct safety guard
-    /// (`conjunct_safe(idx)`). Unsafe conjuncts emit [`ConjunctVerdict::Skipped`]
-    /// (triggering DataFusion filter-back) while safe siblings in the top-level
-    /// AND continue narrowing the file.
-    pub fn to_vix_query_detailed_with_guard(
-        &self,
-        trace_id: &str,
-        field_cap: &dyn Fn(&str) -> FieldCap,
-        tokenize: &dyn Fn(&str) -> Vec<String>,
-        fulltext_servable: bool,
-        conjunct_safe: &dyn Fn(usize) -> bool,
-    ) -> anyhow::Result<(VixQuery, Vec<ConjunctVerdict>)> {
         self.to_vix_query_detailed_with_arm_guard(
             trace_id,
             field_cap,
             tokenize,
             fulltext_servable,
-            conjunct_safe,
+            &|_| true,
             false,
-            &|_, _| true,
+            &|_, _| Ok(true),
         )
     }
 
-    /// Like [`Self::to_vix_query_detailed_with_guard`], plus per-arm evaluation
+    /// Like [`Self::to_vix_query_detailed`], plus a per-conjunct safety guard and per-arm evaluation
     /// for positive top-level `Condition::Or` conjuncts:
     /// - `FieldCap::Absent` arms that can never be TRUE when NULL are dropped
     ///   when `drop_absent_or_arms` is true (caller proved `columns_complete`),
@@ -325,25 +304,30 @@ impl IndexCondition {
         fulltext_servable: bool,
         conjunct_safe: &dyn Fn(usize) -> bool,
         drop_absent_or_arms: bool,
-        arm_safe: &dyn Fn(&Condition, FieldCap) -> bool,
+        arm_safe: &dyn Fn(&Condition, FieldCap) -> anyhow::Result<bool>,
     ) -> anyhow::Result<(VixQuery, Vec<ConjunctVerdict>)> {
         let mut exact = Vec::with_capacity(self.conditions.len());
         let mut queries: Vec<VixQuery> = Vec::with_capacity(self.conditions.len());
+        let try_positive_or = |condition: &Condition| -> anyhow::Result<Option<(VixQuery, ConjunctVerdict)>> {
+            if matches!(condition, Condition::Or(_)) {
+                convert_positive_or_per_arm(
+                    condition,
+                    field_cap,
+                    tokenize,
+                    drop_absent_or_arms,
+                    arm_safe,
+                )
+            } else {
+                Ok(None)
+            }
+        };
         for (idx, condition) in self.conditions.iter().enumerate() {
             if !conjunct_safe(idx) {
                 // A positive `Condition::Or` may have failed whole-conjunct
                 // checks solely because of an absent arm or scalar-looking
                 // literal that per-arm conversion handles safely (with
                 // `arm_safe` verifying every surviving arm).
-                if matches!(condition, Condition::Or(_))
-                    && let Some((query, verdict)) = convert_positive_or_per_arm(
-                        condition,
-                        field_cap,
-                        tokenize,
-                        drop_absent_or_arms,
-                        arm_safe,
-                    )
-                {
+                if let Some((query, verdict)) = try_positive_or(condition)? {
                     queries.push(query);
                     exact.push(verdict);
                     continue;
@@ -416,15 +400,7 @@ impl IndexCondition {
                 // Positive multi-field OR containing a token-indexed arm
                 // (e.g. `id = 'x' OR str_match(body, 'x')`): fall through to
                 // per-arm conversion instead of skipping the whole OR.
-                if matches!(condition, Condition::Or(_))
-                    && let Some((query, verdict)) = convert_positive_or_per_arm(
-                        condition,
-                        field_cap,
-                        tokenize,
-                        drop_absent_or_arms,
-                        arm_safe,
-                    )
-                {
+                if let Some((query, verdict)) = try_positive_or(condition)? {
                     queries.push(query);
                     exact.push(verdict);
                     continue;
@@ -448,15 +424,7 @@ impl IndexCondition {
                     exact.push(ConjunctVerdict::Exact);
                     continue;
                 }
-                if matches!(condition, Condition::Or(_))
-                    && let Some((query, verdict)) = convert_positive_or_per_arm(
-                        condition,
-                        field_cap,
-                        tokenize,
-                        drop_absent_or_arms,
-                        arm_safe,
-                    )
-                {
+                if let Some((query, verdict)) = try_positive_or(condition)? {
                     queries.push(query);
                     exact.push(verdict);
                     continue;
@@ -1584,35 +1552,14 @@ impl Condition {
                     .trim_end_matches('*') // prefix or contains
                     .to_string();
                 let pattern = format!("%{value}%");
-                let default_term: Arc<dyn PhysicalExpr> = if cfg.common.utf8_view_enabled {
-                    Arc::new(Literal::new(ScalarValue::Utf8View(Some(pattern.clone()))))
-                } else {
-                    Arc::new(Literal::new(ScalarValue::Utf8(Some(pattern.clone()))))
-                };
+                let default_term = default_string_literal(&pattern, cfg.common.utf8_view_enabled);
                 let mut expr_list: Vec<Arc<dyn PhysicalExpr>> =
                     Vec::with_capacity(fst_fields.len());
                 for field in fst_fields.iter() {
                     // Always match the column's actual physical DataType so residual evaluation
                     // over legacy Utf8 or native Utf8View batches never fails with
                     // `Invalid string/binary operation: Utf8 ILIKE Utf8View`.
-                    let term: Arc<dyn PhysicalExpr> = if let Some((_idx, schema_field)) =
-                        schema.column_with_name(field)
-                    {
-                        match schema_field.data_type() {
-                            DataType::Utf8View => {
-                                Arc::new(Literal::new(ScalarValue::Utf8View(Some(pattern.clone()))))
-                            }
-                            DataType::LargeUtf8 => {
-                                Arc::new(Literal::new(ScalarValue::LargeUtf8(Some(pattern.clone()))))
-                            }
-                            DataType::Utf8 => {
-                                Arc::new(Literal::new(ScalarValue::Utf8(Some(pattern.clone()))))
-                            }
-                            _ => default_term.clone(),
-                        }
-                    } else {
-                        default_term.clone()
-                    };
+                    let term = string_literal_for_field(schema, field, &pattern, &default_term);
                     expr_list.push(create_like_expr_with_not_null(field, term, schema));
                 }
                 if expr_list.is_empty() {
@@ -1624,33 +1571,12 @@ impl Condition {
             }
             Condition::FuzzyMatchAll(value, distance) => {
                 let fuzzy_expr = Arc::new(fuzzy_match_udf::FUZZY_MATCH_UDF.clone());
-                let default_term: Arc<dyn PhysicalExpr> = if cfg.common.utf8_view_enabled {
-                    Arc::new(Literal::new(ScalarValue::Utf8View(Some(value.to_string()))))
-                } else {
-                    Arc::new(Literal::new(ScalarValue::Utf8(Some(value.to_string()))))
-                };
+                let default_term = default_string_literal(value, cfg.common.utf8_view_enabled);
                 let distance = Arc::new(Literal::new(ScalarValue::Int64(Some(*distance as i64))));
                 let mut expr_list: Vec<Arc<dyn PhysicalExpr>> =
                     Vec::with_capacity(fst_fields.len());
                 for field in fst_fields.iter() {
-                    let term: Arc<dyn PhysicalExpr> = if let Some((_idx, schema_field)) =
-                        schema.column_with_name(field)
-                    {
-                        match schema_field.data_type() {
-                            DataType::Utf8View => {
-                                Arc::new(Literal::new(ScalarValue::Utf8View(Some(value.to_string()))))
-                            }
-                            DataType::LargeUtf8 => {
-                                Arc::new(Literal::new(ScalarValue::LargeUtf8(Some(value.to_string()))))
-                            }
-                            DataType::Utf8 => {
-                                Arc::new(Literal::new(ScalarValue::Utf8(Some(value.to_string()))))
-                            }
-                            _ => default_term.clone(),
-                        }
-                    } else {
-                        default_term.clone()
-                    };
+                    let term = string_literal_for_field(schema, field, value, &default_term);
                     let new_expr = Arc::new(ScalarFunctionExpr::try_new(
                         fuzzy_expr.clone(),
                         vec![
@@ -2109,8 +2035,8 @@ fn convert_single_or_arm(
     field_cap: &dyn Fn(&str) -> FieldCap,
     tokenize: &dyn Fn(&str) -> Vec<String>,
     drop_absent_or_arms: bool,
-    arm_safe: &dyn Fn(&Condition, FieldCap) -> bool,
-) -> OrArmVix {
+    arm_safe: &dyn Fn(&Condition, FieldCap) -> anyhow::Result<bool>,
+) -> anyhow::Result<OrArmVix> {
     let inner = match arm {
         Condition::NormalizedOr(inner) => inner.as_ref(),
         other => other,
@@ -2122,29 +2048,29 @@ fn convert_single_or_arm(
         Condition::In(f, values, false) if !values.is_empty() => f,
         Condition::NumericCmp(f, values, false, _) if !values.is_empty() => f,
         Condition::StrMatch(f, ..) | Condition::Prefix(f, _) | Condition::Like(f, _) => f,
-        _ => return OrArmVix::Unservable,
+        _ => return Ok(OrArmVix::Unservable),
     };
     if is_internal_or_field(field) {
-        return OrArmVix::Unservable;
+        return Ok(OrArmVix::Unservable);
     }
 
     let cap = field_cap(field);
-    match cap {
+    Ok(match cap {
         FieldCap::Absent => {
             if !drop_absent_or_arms {
-                return OrArmVix::Unservable;
+                return Ok(OrArmVix::Unservable);
             }
             let mut single = HashSet::with_capacity(1);
             single.insert(field.clone());
-            if inner.never_true_when_null(&single) && arm_safe(arm, FieldCap::Absent) {
+            if inner.never_true_when_null(&single) && arm_safe(arm, FieldCap::Absent)? {
                 OrArmVix::AlwaysFalse
             } else {
                 OrArmVix::Unservable
             }
         }
         FieldCap::Tokens => {
-            if !arm_safe(arm, FieldCap::Tokens) {
-                return OrArmVix::Unservable;
+            if !arm_safe(arm, FieldCap::Tokens)? {
+                return Ok(OrArmVix::Unservable);
             }
             match inner.fts_superset_query(field, tokenize) {
                 Some(q) => OrArmVix::Matched(q, ConjunctVerdict::Superset),
@@ -2152,13 +2078,13 @@ fn convert_single_or_arm(
             }
         }
         FieldCap::Term => {
-            if !arm_safe(arm, FieldCap::Term) {
-                return OrArmVix::Unservable;
+            if !arm_safe(arm, FieldCap::Term)? {
+                return Ok(OrArmVix::Unservable);
             }
             match inner {
                 Condition::Equal(f, value) => {
                     let Some((tokens, is_superset)) = string_or_scalar_probe_tokens(value) else {
-                        return OrArmVix::Unservable;
+                        return Ok(OrArmVix::Unservable);
                     };
                     let q = if tokens.len() == 1 {
                         VixQuery::Exact {
@@ -2189,7 +2115,7 @@ fn convert_single_or_arm(
                     for value in values {
                         let Some((tokens, is_superset)) = string_or_scalar_probe_tokens(value)
                         else {
-                            return OrArmVix::Unservable;
+                            return Ok(OrArmVix::Unservable);
                         };
                         any_superset |= is_superset;
                         for token in tokens {
@@ -2227,7 +2153,7 @@ fn convert_single_or_arm(
             }
         }
         FieldCap::Partial | FieldCap::Unservable => OrArmVix::Unservable,
-    }
+    })
 }
 
 /// Convert a top-level positive `Condition::Or` arm-by-arm.
@@ -2238,16 +2164,16 @@ fn convert_positive_or_per_arm(
     field_cap: &dyn Fn(&str) -> FieldCap,
     tokenize: &dyn Fn(&str) -> Vec<String>,
     drop_absent_or_arms: bool,
-    arm_safe: &dyn Fn(&Condition, FieldCap) -> bool,
-) -> Option<(VixQuery, ConjunctVerdict)> {
+    arm_safe: &dyn Fn(&Condition, FieldCap) -> anyhow::Result<bool>,
+) -> anyhow::Result<Option<(VixQuery, ConjunctVerdict)>> {
     let Condition::Or(_) = condition else {
-        return None;
+        return Ok(None);
     };
     let mut flat_arms = Vec::new();
     if !flatten_positive_or_arms(condition, MAX_PER_ARM_OR_ARMS, &mut flat_arms)
         || flat_arms.len() < 2
     {
-        return None;
+        return Ok(None);
     }
 
     let mut surviving = Vec::with_capacity(flat_arms.len());
@@ -2259,7 +2185,7 @@ fn convert_positive_or_per_arm(
             tokenize,
             drop_absent_or_arms,
             arm_safe,
-        ) {
+        )? {
             OrArmVix::AlwaysFalse => {}
             OrArmVix::Matched(q, v) => {
                 surviving.push(q);
@@ -2273,13 +2199,38 @@ fn convert_positive_or_per_arm(
                     _ => ConjunctVerdict::Exact,
                 };
             }
-            OrArmVix::Unservable => return None,
+            OrArmVix::Unservable => return Ok(None),
         }
     }
-    match surviving.len() {
+    Ok(match surviving.len() {
         0 => Some((VixQuery::Nothing, ConjunctVerdict::Exact)),
         1 => Some((surviving.pop().unwrap(), verdict)),
         _ => Some((VixQuery::Or(surviving), verdict)),
+    })
+}
+
+fn default_string_literal(value: &str, utf8_view_enabled: bool) -> Arc<dyn PhysicalExpr> {
+    if utf8_view_enabled {
+        Arc::new(Literal::new(ScalarValue::Utf8View(Some(value.to_string()))))
+    } else {
+        Arc::new(Literal::new(ScalarValue::Utf8(Some(value.to_string()))))
+    }
+}
+
+fn string_literal_for_field(
+    schema: &arrow_schema::Schema,
+    field: &str,
+    value: &str,
+    default_term: &Arc<dyn PhysicalExpr>,
+) -> Arc<dyn PhysicalExpr> {
+    let Some((_, schema_field)) = schema.column_with_name(field) else {
+        return default_term.clone();
+    };
+    match schema_field.data_type() {
+        DataType::Utf8View => Arc::new(Literal::new(ScalarValue::Utf8View(Some(value.to_string())))),
+        DataType::LargeUtf8 => Arc::new(Literal::new(ScalarValue::LargeUtf8(Some(value.to_string())))),
+        DataType::Utf8 => Arc::new(Literal::new(ScalarValue::Utf8(Some(value.to_string())))),
+        _ => default_term.clone(),
     }
 }
 

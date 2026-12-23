@@ -1212,6 +1212,28 @@ fn fetch_wave_column(
         .collect())
 }
 
+fn decode_ts_page(
+    raw: &[u8],
+    tpm: &PageMeta,
+    row_count: usize,
+    dec: &mut Decompressor<'_>,
+    scratch: &mut Vec<u8>,
+) -> Result<Int64Array> {
+    let arr = decode_column_page(
+        raw,
+        tpm.raw_len,
+        PageCodec::from_u8(tpm.codec)?,
+        ColDType::Int64,
+        row_count,
+        dec,
+        scratch,
+    )?;
+    arr.as_any()
+        .downcast_ref::<Int64Array>()
+        .cloned()
+        .ok_or_else(|| VixError::Malformed("v4 _timestamp is not Int64".into()))
+}
+
 impl VixDocsV4 {
     fn prepare_docs_expr(
         &self,
@@ -1356,19 +1378,7 @@ impl VixDocsV4 {
                     } else {
                         Bytes::new()
                     };
-                    let ts_arr_ref = decode_column_page(
-                        &ts_raw,
-                        tpm.raw_len,
-                        PageCodec::from_u8(tpm.codec)?,
-                        ColDType::Int64,
-                        rc,
-                        &mut dec,
-                        &mut scratch,
-                    )?;
-                    let ts_arr = ts_arr_ref
-                        .as_any()
-                        .downcast_ref::<Int64Array>()
-                        .ok_or_else(|| VixError::Malformed("v4 _timestamp is not Int64".into()))?;
+                    let ts_arr = decode_ts_page(&ts_raw, tpm, rc, &mut dec, &mut scratch)?;
                     let base = self.shared.page_row_starts[p];
                     for r in matched_local {
                         let ts = ts_arr.value(r as usize);
@@ -1398,26 +1408,17 @@ impl VixDocsV4 {
                 let (p_first, off_first) = self.locate_page(reg.start);
                 let (p_last, off_last_incl) = self.locate_page(reg.end - 1);
                 let mut slices = Vec::with_capacity(p_last - p_first + 1);
-                if !ascend {
-                    for p in p_first..=p_last {
-                        let r_lo = if p == p_first { off_first } else { 0 };
-                        let r_hi = if p == p_last {
-                            off_last_incl + 1
-                        } else {
-                            self.shared.meta.zones[p].row_count
-                        };
-                        slices.push((p, r_lo, r_hi));
-                    }
-                } else {
-                    for p in (p_first..=p_last).rev() {
-                        let r_lo = if p == p_first { off_first } else { 0 };
-                        let r_hi = if p == p_last {
-                            off_last_incl + 1
-                        } else {
-                            self.shared.meta.zones[p].row_count
-                        };
-                        slices.push((p, r_lo, r_hi));
-                    }
+                for p in p_first..=p_last {
+                    let r_lo = if p == p_first { off_first } else { 0 };
+                    let r_hi = if p == p_last {
+                        off_last_incl + 1
+                    } else {
+                        self.shared.meta.zones[p].row_count
+                    };
+                    slices.push((p, r_lo, r_hi));
+                }
+                if ascend {
+                    slices.reverse();
                 }
                 let mut reg_hits = Vec::new();
                 eval_page_slices(&slices, ascend, &mut reg_hits, Some(limit))?;
@@ -1543,19 +1544,7 @@ impl VixDocsV4 {
                     let rc = self.shared.meta.zones[p].row_count as usize;
                     let tpm = &ts_pt[p];
                     let ts_raw = raw_opt.as_deref().unwrap_or(&[]);
-                    let ts_arr_ref = decode_column_page(
-                        ts_raw,
-                        tpm.raw_len,
-                        PageCodec::from_u8(tpm.codec)?,
-                        ColDType::Int64,
-                        rc,
-                        &mut dec,
-                        &mut scratch,
-                    )?;
-                    let ts_arr = ts_arr_ref
-                        .as_any()
-                        .downcast_ref::<Int64Array>()
-                        .ok_or_else(|| VixError::Malformed("v4 _timestamp is not Int64".into()))?;
+                    let ts_arr = decode_ts_page(ts_raw, tpm, rc, &mut dec, &mut scratch)?;
                     for (i, &hit) in mask.iter().enumerate() {
                         if hit {
                             let ts = ts_arr.value(i);
@@ -1702,19 +1691,7 @@ impl VixDocsV4 {
                     let rc = self.shared.meta.zones[p].row_count as usize;
                     let tpm = &ts_pt[p];
                     let ts_raw = raw_opt.as_deref().unwrap_or(&[]);
-                    let ts_arr_ref = decode_column_page(
-                        ts_raw,
-                        tpm.raw_len,
-                        PageCodec::from_u8(tpm.codec)?,
-                        ColDType::Int64,
-                        rc,
-                        &mut dec,
-                        &mut scratch,
-                    )?;
-                    let ts_arr = ts_arr_ref
-                        .as_any()
-                        .downcast_ref::<Int64Array>()
-                        .ok_or_else(|| VixError::Malformed("v4 _timestamp is not Int64".into()))?;
+                    let ts_arr = decode_ts_page(ts_raw, tpm, rc, &mut dec, &mut scratch)?;
                     for (i, &hit) in mask.iter().enumerate() {
                         if !hit {
                             continue;
@@ -1873,19 +1850,7 @@ impl VixDocsV4 {
                         let tpm = &page_tables[ts_idx].as_ref().unwrap()[p];
                         let raw_opt = straddle_ts_bytes.as_mut().unwrap().next().unwrap();
                         let ts_raw = raw_opt.as_deref().unwrap_or(&[]);
-                        let ts_arr_ref = decode_column_page(
-                            ts_raw,
-                            tpm.raw_len,
-                            PageCodec::from_u8(tpm.codec)?,
-                            ColDType::Int64,
-                            rc,
-                            &mut dec,
-                            &mut scratch,
-                        )?;
-                        let ts_arr = ts_arr_ref
-                            .as_any()
-                            .downcast_ref::<Int64Array>()
-                            .ok_or_else(|| VixError::Malformed("v4 _timestamp is not Int64".into()))?;
+                        let ts_arr = decode_ts_page(ts_raw, tpm, rc, &mut dec, &mut scratch)?;
                         for (i, &hit) in mask.iter().enumerate() {
                             if hit {
                                 let ts = ts_arr.value(i);

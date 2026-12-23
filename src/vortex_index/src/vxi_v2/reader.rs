@@ -16,39 +16,54 @@ use std::{
 
 use arrow::buffer::{BooleanBuffer, Buffer, MutableBuffer};
 use bytes::Bytes;
+#[cfg(test)]
 use memchr::memmem;
 use parking_lot::RwLock;
+#[cfg(test)]
 use puffin::{
     FOOTER_PAYLOAD_SIZE_SIZE, FOOTER_SIZE, MAGIC, MAGIC_SIZE,
     reader::parse_puffin_footer_from_bytes,
 };
 use zstd::bulk::Decompressor;
 
+#[cfg(test)]
 use super::{
-    BITSET_CHUNK_ROWS, BLOB_TAG_DICT_BLOCKS_V2, BLOB_TAG_DICT_V3, BLOB_TAG_PLIST_V2,
+    BLOB_TAG_DICT_BLOCKS_V2, BLOB_TAG_DICT_V3, BLOB_TAG_PLIST_V2,
     BLOB_TAG_TERMS_DIR_V2, BLOB_TAG_TERMS_V2, BLOB_TYPE_DICT_BLOCKS_V2, BLOB_TYPE_DICT_V3,
     BLOB_TYPE_PLIST_V2, BLOB_TYPE_TERMS_DIR_V2, BLOB_TYPE_TERMS_V2, LAYOUT_GEN_VXI_V2,
     VXI_V2_EAGER_TAIL_BYTES,
+    dict_v2::scan_dict_block,
+    postings_v2::{PostingV2Cursor, intersect_two_postings_v2},
+};
+use super::{
+    BITSET_CHUNK_ROWS,
     dict_v2::{
-        DictV2Index, decompress_dict_block, lookup_in_dict_block, scan_dict_block,
+        DictV2Index, decompress_dict_block, lookup_in_dict_block,
         scan_dict_block_while,
     },
     postings_v2::{
-        PostingV2Cursor, PostingV2Header, count_posting_v2_filtered, decode_posting_v2_all,
+        BitsetChunkTag, PostingV2Header, count_posting_v2_filtered, decode_posting_v2_all,
         decode_posting_v2_complement, decode_skip_span, intersect_posting_v2_into_bitset,
         intersect_posting_v2_or_into_bitset, intersect_posting_v2_with_sorted,
-        intersect_two_postings_v2, parse_posting_v2_header, posting_v2_complement_len,
+        parse_posting_v2_header, posting_v2_complement_len,
         posting_v2_header_len, skip_span_ranges_for_targets, subtract_posting_v2_from_bitset,
         subtract_posting_v2_from_sorted, union_posting_v2_into_bitset,
     },
     terms_v2::{DecodedSlotBlock, PostingSlot, TermsV2Dir, decode_doc_count_block},
 };
+#[cfg(test)]
 use crate::{
-    bloom::{BloomSectionEntry, FileBloom, parse_file_blooms},
+    bloom::BloomSectionEntry,
     container::{
-        BLOB_TAG_BLOOM, BLOB_TYPE_BLOOM, BlobHandle, FieldEntry, PROP_BLOOM_SECTIONS, PROP_FIELDS,
+        BLOB_TAG_BLOOM, BLOB_TYPE_BLOOM, FieldEntry, PROP_BLOOM_SECTIONS, PROP_FIELDS,
         PROP_LAYOUT_GEN, PROP_ROW_COUNT, PROP_TERM_COUNT,
     },
+};
+#[cfg(test)]
+use crate::source::compact_bytes;
+use crate::{
+    bloom::{FileBloom, parse_file_blooms},
+    container::BlobHandle,
     error::{Result, VixError},
     sbbf::{
         BLOCK_BYTES as SBBF_BLOCK_BYTES, block_index as sbbf_block_index,
@@ -56,7 +71,7 @@ use crate::{
     },
     source::{
         VixRangeSource, acquire_decode_permit, block_fetch, block_fetch_many_sparse,
-        check_read_cancelled, compact_bytes,
+        check_read_cancelled,
     },
 };
 
@@ -66,6 +81,7 @@ const DOC_COUNT_CACHE_CAP: usize = 256;
 const SLOT_CACHE_CAP: usize = 128;
 
 /// Result of `VxiV2Reader::eval_contains_with_bail`.
+#[cfg(test)]
 #[derive(Debug)]
 pub enum ContainsEvalOutcome {
     /// No dictionary term matched (exact 0 hits, zero postings read).
@@ -286,6 +302,7 @@ impl BlobRegion {
         }
     }
 
+    #[cfg(test)]
     fn from_standalone_mem(data: &Bytes, range: Range<u64>) -> Result<Self> {
         if range.start >= range.end {
             return Ok(Self::Empty);
@@ -300,6 +317,7 @@ impl BlobRegion {
         Ok(Self::Mem(data.slice(s..e)))
     }
 
+    #[cfg(test)]
     fn from_standalone_ranged(
         source: Arc<dyn VixRangeSource>,
         range: Range<u64>,
@@ -502,6 +520,7 @@ impl BlobRegion {
 /// Reader for `.vxi` Format Version 2 (`layout_gen = 3`).
 enum FieldLookup {
     Shared(crate::sidecar_meta::FieldTable),
+    #[cfg(test)]
     Owned(HashMap<String, u16>),
 }
 
@@ -513,6 +532,7 @@ impl FieldLookup {
                 .enumerate()
                 .find(|(_, entry)| entry.name == field)
                 .and_then(|(idx, _)| u16::try_from(idx).ok()),
+            #[cfg(test)]
             Self::Owned(map) => map.get(field).copied(),
         }
     }
@@ -521,6 +541,7 @@ impl FieldLookup {
         match self {
             // Owned by `VixReader` and charged once in `VixReader::initialize_memory`.
             Self::Shared(_) => 0,
+            #[cfg(test)]
             Self::Owned(map) => {
                 crate::reader::hash_table_bytes::<(String, u16)>(map.capacity())
                     + map.keys().map(String::capacity).sum::<usize>()
@@ -644,11 +665,13 @@ impl VxiV2Reader {
     }
 
     /// Open from an in-memory `.vxi` v2 buffer.
+    #[cfg(test)]
     pub fn open_mem(data: Bytes) -> Result<Self> {
         Self::open_standalone(None, Some(data.clone()), data.len() as u64, 0, data)
     }
 
     /// 1-RTT fat-tail ranged open of a standalone `.vxi` v2 sidecar.
+    #[cfg(test)]
     pub fn open_ranged(source: Arc<dyn VixRangeSource>) -> Result<Self> {
         let total = source.len();
         if total < MAGIC_SIZE * 2 + FOOTER_SIZE {
@@ -690,6 +713,7 @@ impl VxiV2Reader {
         Self::open_standalone(Some(source), None, total, tail_start, tail)
     }
 
+    #[cfg(test)]
     fn open_standalone(
         ranged_source: Option<Arc<dyn VixRangeSource>>,
         mem_data: Option<Bytes>,
@@ -989,6 +1013,7 @@ impl VxiV2Reader {
         released
     }
 
+    #[cfg(test)]
     fn composite_key(fid: u16, token: &[u8]) -> Vec<u8> {
         let mut key = Vec::with_capacity(2 + token.len());
         key.extend_from_slice(&fid.to_be_bytes());
@@ -1157,6 +1182,7 @@ impl VxiV2Reader {
     }
 
     /// Exact point lookup of one `(field, token)` -> `Option<ordinal>`.
+    #[cfg(test)]
     pub fn lookup_exact(&self, field: &str, token: &[u8]) -> Result<Option<u64>> {
         let Some(fid) = self.field_id(field) else {
             return Ok(None);
@@ -1166,6 +1192,7 @@ impl VxiV2Reader {
     }
 
     /// Batched exact lookup for multiple `(field, token)` keys in ONE single `fetch_many` RTT.
+    #[cfg(test)]
     pub fn lookup_exact_batch(&self, terms: &[(&str, &[u8])]) -> Result<Vec<Option<u64>>> {
         let mut results = vec![None; terms.len()];
         let mut plan: Vec<(usize, Vec<u8>, usize)> = Vec::new();
@@ -1333,11 +1360,6 @@ impl VxiV2Reader {
             cur = win_end;
         }
         Ok(())
-    }
-
-    /// Stream every key in the dictionary in global ordinal order (used by unscoped `scan_all_tokens`).
-    pub fn scan_all_keys(&self, on_key: impl FnMut(&[u8], u64) -> bool) -> Result<()> {
-        self.scan_key_range(&[], None, on_key)
     }
 
     /// Global ordinal of the first key `>= target` (or `term_count` if all keys `< target`).
@@ -1591,6 +1613,7 @@ impl VxiV2Reader {
         Ok(out)
     }
 
+    #[cfg(test)]
     fn load_slot_blocks(&self, block_ids: &[usize]) -> Result<Vec<Arc<DecodedSlotBlock>>> {
         let mut out: Vec<Option<Arc<DecodedSlotBlock>>> = vec![None; block_ids.len()];
         let mut missing: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -1773,6 +1796,7 @@ impl VxiV2Reader {
     }
 
     /// Return the encoded byte length of `ordinal`'s postings (for test assertions).
+    #[cfg(test)]
     pub fn debug_postings_len_for_ordinal(&self, ordinal: u64) -> Result<usize> {
         let bsize = u64::from(self.terms_dir.block_ordinals);
         let blk = (ordinal / bsize) as usize;
@@ -2137,7 +2161,7 @@ impl VxiV2Reader {
         };
 
         // Rank leaves by estimated upper-bound doc_count (ignoring dense-all leaves).
-        let mut ranked: Vec<(usize, u64, bool)> = Vec::with_capacity(leaves.len());
+        let mut ranked: Vec<(usize, u64)> = Vec::with_capacity(leaves.len());
         for (li, leaf) in leaves.iter().enumerate() {
             let mut sum_dc = 0u64;
             let mut is_dense = false;
@@ -2156,7 +2180,7 @@ impl VxiV2Reader {
                 if sum_dc == 0 {
                     return Ok(Some(BooleanBuffer::new_unset(self.row_count as usize)));
                 }
-                ranked.push((li, sum_dc, false));
+                ranked.push((li, sum_dc));
             }
         }
         if ranked.is_empty() {
@@ -2186,7 +2210,7 @@ impl VxiV2Reader {
         let mut eager_ranges: Vec<Range<u64>> = Vec::new();
         let mut seen_eager = std::collections::HashSet::new();
         let mut eager_subsequent_bytes = 0u64;
-        for (rank_pos, &(li, _, _)) in ranked.iter().enumerate() {
+        for (rank_pos, &(li, _)) in ranked.iter().enumerate() {
             let leaf = leaves[li];
             if rank_pos == 0 {
                 for &ord in leaf {
@@ -2458,16 +2482,13 @@ impl VxiV2Reader {
         {
             let absent_mem = self.reserve_memory((absent_len as usize).saturating_mul(4))?;
             let _decode = acquire_decode_permit()?;
-            match decode_posting_v2_complement(bytes, self.row_count, sparse_cap)? {
-                Some(absent) => CandidateSet::Complement {
-                    absent,
-                    _mem: absent_mem,
-                },
-                None => {
-                    drop(_decode);
-                    drop(absent_mem);
-                    build_dense_from_leaf(driver, &preloaded_ext, &empty_ext)?
-                }
+            let absent = decode_posting_v2_complement(bytes, self.row_count, sparse_cap)?
+                .ok_or_else(|| {
+                    VixError::Malformed("plist_v2 complement header/payload mismatch".into())
+                })?;
+            CandidateSet::Complement {
+                absent,
+                _mem: absent_mem,
             }
         } else if driver_dc <= sparse_cap as u64 {
             let (ids, mem) = decode_sparse_leaf(driver, driver_dc, &preloaded_ext, &empty_ext)?;
@@ -2484,7 +2505,7 @@ impl VxiV2Reader {
         // leaf against a `Dense` candidate set.
         let mut next_bits_buf: Option<(Vec<u64>, Option<crate::reader::PendingMemory>)> = None;
 
-        for (step, &(li, leaf_sum_dc, _)) in ranked[1..].iter().enumerate() {
+        for (step, &(li, leaf_sum_dc)) in ranked[1..].iter().enumerate() {
             check_read_cancelled()?;
             if cand.is_empty(n_rows) {
                 break;
@@ -2740,7 +2761,12 @@ impl VxiV2Reader {
                                             self.row_count,
                                             sparse_cap,
                                         )?
-                                        .unwrap_or_default();
+                                        .ok_or_else(|| {
+                                            VixError::Malformed(
+                                                "plist_v2 complement header/payload mismatch"
+                                                    .into(),
+                                            )
+                                        })?;
                                         union_sorted_u32(&absent, &other_absent)
                                     };
                                     drop(other_mem);
@@ -3285,7 +3311,9 @@ impl VxiV2Reader {
                 let mut touched_chunks: Vec<usize> = Vec::new();
                 for &id in candidates {
                     let c = (id as usize) / BITSET_CHUNK_ROWS;
-                    if chunk_tags.get(c) == Some(&2) && touched_chunks.last().copied() != Some(c) {
+                    if chunk_tags.get(c) == Some(&BitsetChunkTag::Raw)
+                        && touched_chunks.last().copied() != Some(c)
+                    {
                         touched_chunks.push(c);
                     }
                 }
@@ -3310,10 +3338,14 @@ impl VxiV2Reader {
                 let mut out = Vec::with_capacity(candidates.len().min(4096));
                 for &id in candidates {
                     let c = (id as usize) / BITSET_CHUNK_ROWS;
-                    let matched = match chunk_tags.get(c).copied().unwrap_or(0) {
-                        0 => false,
-                        1 => true,
-                        2 => {
+                    let matched = match chunk_tags
+                        .get(c)
+                        .copied()
+                        .unwrap_or(BitsetChunkTag::Empty)
+                    {
+                        BitsetChunkTag::Empty => false,
+                        BitsetChunkTag::All => true,
+                        BitsetChunkTag::Raw => {
                             let local = (id as usize) % BITSET_CHUNK_ROWS;
                             let byte = *chunk_map
                                 .get(&c)
@@ -3322,11 +3354,6 @@ impl VxiV2Reader {
                                     VixError::Malformed("plist_v2 ranged bitset byte OOB".into())
                                 })?;
                             ((byte >> (local & 7)) & 1) != 0
-                        }
-                        other => {
-                            return Err(VixError::Malformed(format!(
-                                "invalid bitset chunk tag {other}"
-                            )));
                         }
                     };
                     if matched == keep_matching {
@@ -3680,6 +3707,7 @@ impl VxiV2Reader {
     }
 
     /// Evaluate a conjunction of exact `(field, token)` terms with optional `limit` early-stop.
+    #[cfg(test)]
     pub fn intersect_exact_terms(
         &self,
         terms: &[(&str, &[u8])],
@@ -3826,6 +3854,7 @@ impl VxiV2Reader {
 
     /// Bounded-parallel `dict_blocks_v2` SIMD `memmem` substring walk + 0-plist `doc_count`
     /// cost-based bail-out.
+    #[cfg(test)]
     pub fn eval_contains_with_bail(
         &self,
         field: &str,

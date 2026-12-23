@@ -1662,11 +1662,6 @@ ORDER BY date DESC, bloom_ver LIMIT $3;
         let mut items = Vec::with_capacity(rows.len());
         for r in rows {
             let full_key = format!("files/{}/{}/{}", r.stream, r.date, r.file);
-            if r.index_file && r.index_generation != 0 {
-                return Err(Error::InvalidFileMeta(format!(
-                    "invalid staged sidecar: {full_key}"
-                )));
-            }
             items.push(FileListDeleted {
                 id: r.id,
                 account: r.account,
@@ -2755,9 +2750,7 @@ INSERT INTO {table} (account, org, stream, date, file, deleted, min_ts, max_ts, 
         let mut by_date_id: BTreeMap<String, Vec<(i64, i64, i64)>> = BTreeMap::new();
         let mut by_date_key: BTreeMap<String, Vec<(String, String, i64, i64)>> = BTreeMap::new();
         let mut unparsed_id: Vec<&FileKey> = Vec::new();
-        let mut expected_deleted = 0usize;
         for file in files.iter().filter(|v| v.deleted) {
-            expected_deleted += 1;
             if file.id > 0 {
                 match parse_file_key_columns(&file.key) {
                     Ok((_, date_key, _)) => {
@@ -2788,7 +2781,6 @@ INSERT INTO {table} (account, org, stream, date, file, deleted, min_ts, max_ts, 
         }
         unparsed_id.sort_unstable_by_key(|f| f.id);
 
-        let mut actual_deleted = 0usize;
         for (date_key, rows) in &by_date_id {
             for chunk in rows.chunks(UNNEST_BATCH_SIZE) {
                 let ids: Vec<i64> = chunk.iter().map(|r| r.0).collect();
@@ -2821,7 +2813,6 @@ INSERT INTO {table} (account, org, stream, date, file, deleted, min_ts, max_ts, 
                         chunk.len()
                     )));
                 }
-                actual_deleted += deleted;
             }
         }
         for (date_key, rows) in &by_date_key {
@@ -2859,7 +2850,6 @@ INSERT INTO {table} (account, org, stream, date, file, deleted, min_ts, max_ts, 
                         chunk.len()
                     )));
                 }
-                actual_deleted += deleted;
             }
         }
         for file in unparsed_id {
@@ -2883,13 +2873,6 @@ INSERT INTO {table} (account, org, stream, date, file, deleted, min_ts, max_ts, 
                     file.key, file.meta.index_generation, file.meta.index_size
                 )));
             }
-            actual_deleted += deleted;
-        }
-        if actual_deleted != expected_deleted {
-            tx.rollback().await?;
-            return Err(Error::FileGenerationConflict(format!(
-                "delete lost metadata race: expected {expected_deleted} rows but matched {actual_deleted}"
-            )));
         }
 
         if let Err(e) = tx.commit().await {

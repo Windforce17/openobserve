@@ -304,8 +304,10 @@ pub trait V4F64Sink {
 }
 
 /// Zero-overhead sink for queries without `CollectF64`.
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub struct NoopF64Sink;
+#[cfg(test)]
 impl V4F64Sink for NoopF64Sink {
     #[inline]
     fn push_value(&mut self, _agg_idx: usize, _group_id: usize, _value: f64) {}
@@ -727,13 +729,6 @@ fn check_agg_dtype_compat(dtype: ColDType, spec: &V4AggExprSpec) -> bool {
     }
 }
 
-fn is_reserved_absent_unsafe(name: &str) -> bool {
-    matches!(
-        name,
-        TIMESTAMP_COL_NAME | crate::SOURCE_COL_NAME | crate::ORIGINAL_DATA_COL_NAME | "_o2_id"
-    )
-}
-
 /// Fetch ranges in byte-bounded chunks (`<= cap`) using the configured `v4_coalesce_gap_bytes()`.
 fn fetch_ranges_bounded(
     storage: &super::reader::V4Storage,
@@ -770,6 +765,7 @@ fn fetch_ranges_bounded(
 
 impl VixDocsV4 {
     /// Execute native page-level partial aggregation directly into `table` + `f64_sink`.
+    #[cfg(test)]
     pub fn partial_aggregate_into(
         &self,
         query: &V4AggQuery<'_>,
@@ -828,9 +824,8 @@ impl VixDocsV4 {
         };
 
         let mut key_local_slots: Vec<Option<usize>> = Vec::with_capacity(query.keys.len());
-        let mut key_col_indices: Vec<Option<usize>> = Vec::with_capacity(query.keys.len());
         for k in query.keys {
-            if is_reserved_absent_unsafe(&k.column) && k.column != TIMESTAMP_COL_NAME {
+            if super::is_reserved_non_col(&k.column) && k.column != TIMESTAMP_COL_NAME {
                 return Ok(V4AggOutcome::Fallback);
             }
             match meta.find_column(&k.column) {
@@ -839,11 +834,9 @@ impl VixDocsV4 {
                         return Ok(V4AggOutcome::Fallback);
                     }
                     let slot = add_needed(idx);
-                    key_col_indices.push(Some(idx));
                     key_local_slots.push(Some(slot));
                 }
-                None if meta.columns_complete && !is_reserved_absent_unsafe(&k.column) => {
-                    key_col_indices.push(None);
+                None if meta.columns_complete && !super::is_reserved_non_col(&k.column) => {
                     key_local_slots.push(None);
                 }
                 None => return Ok(V4AggOutcome::Fallback),
@@ -851,15 +844,13 @@ impl VixDocsV4 {
         }
 
         let mut agg_local_slots: Vec<Option<usize>> = Vec::with_capacity(query.aggs.len());
-        let mut agg_col_indices: Vec<Option<usize>> = Vec::with_capacity(query.aggs.len());
         for a in query.aggs {
             match a.input_column() {
                 None => {
-                    agg_col_indices.push(None);
                     agg_local_slots.push(None);
                 }
                 Some(col_name) => {
-                    if is_reserved_absent_unsafe(col_name) && col_name != TIMESTAMP_COL_NAME {
+                    if super::is_reserved_non_col(col_name) && col_name != TIMESTAMP_COL_NAME {
                         return Ok(V4AggOutcome::Fallback);
                     }
                     match meta.find_column(col_name) {
@@ -868,11 +859,9 @@ impl VixDocsV4 {
                                 return Ok(V4AggOutcome::Fallback);
                             }
                             let slot = add_needed(idx);
-                            agg_col_indices.push(Some(idx));
                             agg_local_slots.push(Some(slot));
                         }
-                        None if meta.columns_complete && !is_reserved_absent_unsafe(col_name) => {
-                            agg_col_indices.push(None);
+                        None if meta.columns_complete && !super::is_reserved_non_col(col_name) => {
                             agg_local_slots.push(None);
                         }
                         None => return Ok(V4AggOutcome::Fallback),
@@ -889,7 +878,7 @@ impl VixDocsV4 {
                     let slot = add_needed(idx);
                     bound_col_indices.push((idx, slot, b));
                 }
-                None if meta.columns_complete && !is_reserved_absent_unsafe(&b.column) => {
+                None if meta.columns_complete && !super::is_reserved_non_col(&b.column) => {
                     return Ok(V4AggOutcome::Completed);
                 }
                 None => return Ok(V4AggOutcome::Fallback),
@@ -909,7 +898,7 @@ impl VixDocsV4 {
                     let slot = add_needed(idx);
                     str_pred_indices.push((idx, slot, sp));
                 }
-                None if meta.columns_complete && !is_reserved_absent_unsafe(&sp.column) => {
+                None if meta.columns_complete && !super::is_reserved_non_col(&sp.column) => {
                     return Ok(V4AggOutcome::Completed);
                 }
                 None => return Ok(V4AggOutcome::Fallback),
@@ -1419,7 +1408,6 @@ impl VixDocsV4 {
             }
         }
 
-        let _ = (&key_col_indices, &agg_col_indices);
         Ok(V4AggOutcome::Completed)
     }
 }

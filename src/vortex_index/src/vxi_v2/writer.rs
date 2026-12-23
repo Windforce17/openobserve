@@ -1,31 +1,38 @@
 // Copyright 2026 OpenObserve Inc.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Streaming writer, parallel k-way sink, and v1->v2 converter for `.vxi` Format Version 2
+//! Streaming writer and parallel k-way sink for `.vxi` Format Version 2
 //! (`layout_gen = 3`, `dict_layout = "blocks_v2"`).
 
+#[cfg(test)]
 use std::collections::BTreeMap;
 
+#[cfg(test)]
 use bytes::Bytes;
 
+#[cfg(test)]
 use super::{
     BLOB_TAG_DICT_BLOCKS_V2, BLOB_TAG_DICT_V3, BLOB_TAG_PLIST_V2, BLOB_TAG_TERMS_DIR_V2,
     BLOB_TAG_TERMS_V2, BLOB_TYPE_DICT_BLOCKS_V2, BLOB_TYPE_DICT_V3, BLOB_TYPE_PLIST_V2,
     BLOB_TYPE_TERMS_DIR_V2, BLOB_TYPE_TERMS_V2, DICT_LAYOUT_BLOCKS_V2, LAYOUT_GEN_VXI_V2,
-    dict_v2::{DictV2Builder, DictV2Part, stitch_dict_v2_parts},
-    terms_v2::{TermsV2Builder, TermsV2Part, TermsV2PartBuilder, stitch_terms_v2_parts},
+    terms_v2::TermsV2Builder,
 };
+use super::{
+    dict_v2::{DictV2Builder, DictV2Part, stitch_dict_v2_parts},
+    terms_v2::{TermsV2Part, TermsV2PartBuilder, stitch_terms_v2_parts},
+};
+#[cfg(test)]
 use crate::{
-    VixReader,
-    bloom::BloomHashAcc,
     container::{
         BLOB_TAG_BLOOM, BLOB_TYPE_BLOOM, BlobPart, FieldEntry, KEY_LAYOUT_FID_V2,
         PROP_BLOOM_SECTIONS, PROP_DICT_LAYOUT, PROP_FIELDS, PROP_KEY_LAYOUT, PROP_LAYOUT_GEN,
         PROP_ROW_COUNT, PROP_TERM_COUNT, PROP_VERSION, VIX_FORMAT_VERSION, build_container_parts,
-        parse_container,
     },
-    error::{Result, VixError},
     sidecar_meta::SidecarMetaMode,
+};
+use crate::{
+    bloom::BloomHashAcc,
+    error::{Result, VixError},
 };
 
 /// Tuning options for `.vxi` v2 writer.
@@ -160,6 +167,7 @@ pub fn stitch_vxi_v2_sink_parts(
 }
 
 /// Output & per-blob breakdown of a finished standalone `.vxi` v2 sidecar.
+#[cfg(test)]
 #[derive(Debug)]
 pub struct VxiV2Finished {
     pub sidecar_bytes: Vec<u8>,
@@ -173,6 +181,7 @@ pub struct VxiV2Finished {
 }
 
 /// Standalone streaming `.vxi` v2 sidecar writer accepting sorted `(composite_key, ascending_doc_ids)`.
+#[cfg(test)]
 pub struct VxiV2Writer {
     row_count: u32,
     dict: DictV2Builder,
@@ -182,6 +191,7 @@ pub struct VxiV2Writer {
     bloom_bytes: Option<Bytes>,
 }
 
+#[cfg(test)]
 impl VxiV2Writer {
     pub fn new(row_count: u32, opts: VxiV2WriteOptions) -> Result<Self> {
         Ok(Self {
@@ -306,51 +316,4 @@ impl VxiV2Writer {
             dict_index_bytes,
         })
     }
-}
-
-/// Convert any existing `.vxi` v1 (`layout_gen = 1/2`) sidecar into an exact, bit-for-bit
-/// equivalent `.vxi` v2 (`layout_gen = 3`) sidecar by streaming every `(term, doc_ids)` from
-/// `v1_reader` and preserving its properties, field table, `data_footer_v1`, and `bloom` blob.
-pub fn convert_vxi_v1_to_v2(
-    v1_reader: &VixReader,
-    v1_sidecar_bytes: Bytes,
-) -> Result<VxiV2Finished> {
-    let container = parse_container(&v1_sidecar_bytes)?;
-    let mut properties = container.properties.clone();
-    if !properties.contains_key(PROP_FIELDS)
-        && let Some(meta) = container
-            .meta
-            .as_ref()
-            .map(crate::sidecar_meta::SidecarMeta::read)
-            .transpose()?
-            .flatten()
-    {
-        meta.restore_json_tables(&mut properties)?;
-    }
-
-    let row_count = u32::try_from(v1_reader.row_count())
-        .map_err(|_| VixError::Writer("row_count exceeds u32".into()))?;
-    let mut writer = VxiV2Writer::new(row_count, VxiV2WriteOptions::default())?;
-    for (k, v) in &properties {
-        if k != PROP_LAYOUT_GEN
-            && k != PROP_DICT_LAYOUT
-            && k != "dict_field_pages_v1"
-            && k != "plist_min_docs"
-        {
-            writer.set_property(k.clone(), v.clone());
-        }
-    }
-    if let Some(bloom_handle) = container.bloom {
-        let bloom_bytes = bloom_handle.bytes()?;
-        writer.set_bloom_blob(bloom_bytes, properties.get(PROP_BLOOM_SECTIONS).cloned());
-    }
-
-    v1_reader
-        .for_each_term(&mut |key, _doc_count, doc_ids| {
-            writer.push_term(key, doc_ids)?;
-            Ok(())
-        })
-        .map_err(|e| VixError::Writer(format!("convert v1->v2 walk: {e:#}")))?;
-
-    writer.finish()
 }

@@ -128,6 +128,7 @@ impl DownloadBudget {
     }
 
     /// Bytes currently admitted (observability / tests).
+    #[cfg(test)]
     pub(crate) fn in_flight(&self) -> u64 {
         *self.in_flight.lock()
     }

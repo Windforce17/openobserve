@@ -34,8 +34,10 @@
 //!   what removes the remaining per-open cost of those tables. Such a sidecar is unreadable for a
 //!   binary older than this module's format version 2.
 
+#[cfg(test)]
+use std::collections::BTreeMap;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     sync::Arc,
 };
 
@@ -521,6 +523,7 @@ impl SidecarMeta {
     /// that rewrites a sidecar from its properties. A property that is
     /// present is kept. The embedded data footer is not touched: such a
     /// producer embeds the data object's own footer again.
+    #[cfg(test)]
     pub(crate) fn restore_json_tables(
         &self,
         properties: &mut BTreeMap<String, String>,

@@ -3531,7 +3531,6 @@ impl VixWriter {
                     None
                 };
                 let outcome = index_one_value_field(
-                    field_id as u16,
                     flags,
                     column,
                     first_doc,
@@ -3677,7 +3676,6 @@ impl VixWriter {
             for item in &mut work {
                 let column = batch.column(item.col_idx).as_ref();
                 let outcome = index_one_value_field(
-                    item.field_id,
                     item.flags,
                     column,
                     first_doc,
@@ -5537,7 +5535,6 @@ struct FieldIndexOutcome {
 
 #[allow(clippy::too_many_arguments)]
 fn index_one_value_field(
-    _field_id: u16,
     flags: u8,
     column: &dyn Array,
     first_doc: u64,

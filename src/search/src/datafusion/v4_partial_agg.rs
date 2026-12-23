@@ -101,6 +101,7 @@ type SharedOpenMap = Arc<
 
 /// Physical optimizer pass for follower plans (invoked after `ProjectionPushdown` and
 /// `aggregate_optimize_rewrite`).
+#[cfg(test)]
 pub fn push_v4_partial_agg(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     push_v4_partial_agg_with_options(plan, None, true)
 }
@@ -117,7 +118,7 @@ pub fn push_v4_partial_agg_with_target_partitions(
 
 /// Configurable entry point (used by tests and A/B benchmarks to compare unsliced vs sliced
 /// `V4PartialAggExec` execution on identical plans).
-pub fn push_v4_partial_agg_with_options(
+fn push_v4_partial_agg_with_options(
     plan: Arc<dyn ExecutionPlan>,
     target_partitions: Option<usize>,
     enable_v4_slicing: bool,
@@ -596,8 +597,6 @@ fn split_v4_file_groups(
             sliced.extensions.insert(VixV4ScanSlice {
                 page_range,
                 logical_slice: Some((s, k)),
-                str_predicates: Vec::new(),
-                preopened: None,
             });
             new_groups.push(FileGroup::new(vec![sliced]));
         }
@@ -655,13 +654,8 @@ fn collect_preload_col_names<'a>(
 
 /// Clear intra-file page slicing before handing a file to the whole-file DataFusion fallback.
 fn clear_v4_slice_range(mut file: PartitionedFile) -> PartitionedFile {
-    if let Some(prev) = file.extensions.get::<VixV4ScanSlice>().cloned() {
-        file.extensions.insert(VixV4ScanSlice {
-            page_range: None,
-            logical_slice: None,
-            str_predicates: prev.str_predicates,
-            preopened: prev.preopened,
-        });
+    if file.extensions.get::<VixV4ScanSlice>().is_some() {
+        file.extensions.insert(VixV4ScanSlice::default());
     }
     file
 }
@@ -1707,15 +1701,11 @@ impl ExecutionPlan for V4PartialAggExec {
                                     source,
                                 } => {
                                     let v4_slice_opt = file.extensions.get::<VixV4ScanSlice>();
-                                    let preopened =
-                                        v4_slice_opt.and_then(|s| s.preopened.clone());
                                     let is_sliced = v4_slice_opt.is_some_and(|s| {
                                         s.logical_slice.is_some_and(|(_, n)| n > 1)
                                     });
                                     let size = file.object_meta.size;
-                                    let opened = if let Some(v4) = preopened {
-                                        Some(Ok(VixDocs::from_v4(v4)))
-                                    } else if let Some(shared) =
+                                    let opened = if let Some(shared) =
                                         get_cached_v4_docs(&cache_key, size)
                                     {
                                         Some(Ok(VixDocs::from_v4(Arc::new(
@@ -1922,10 +1912,6 @@ impl ExecutionPlan for V4PartialAggExec {
                             if page_range.is_empty() {
                                 continue;
                             }
-                            let mut eff_str_preds = source_str_predicates.clone();
-                            if let Some(s) = v4_slice {
-                                eff_str_preds.extend(s.str_predicates.iter().cloned());
-                            }
 
                             let query = V4AggQuery {
                                 keys: &lowered_clone.keys,
@@ -1933,7 +1919,7 @@ impl ExecutionPlan for V4PartialAggExec {
                                 page_range,
                                 timestamp_filter,
                                 column_bounds: &column_bounds,
-                                str_predicates: &eff_str_preds,
+                                str_predicates: &source_str_predicates,
                                 selection: sel_vec.as_deref(),
                             };
                             let mut hook_err: Option<DataFusionError> = None;

@@ -26,7 +26,6 @@
 
 use std::{
     collections::HashSet,
-    ops::Range,
     sync::{Arc, OnceLock},
 };
 use parking_lot::RwLock;
@@ -209,7 +208,10 @@ impl StatScalar {
     }
 }
 
-fn compare_stat_vs_bound(stat: &StatScalar, bound: &BoundValue) -> Option<std::cmp::Ordering> {
+pub(super) fn compare_stat_vs_bound(
+    stat: &StatScalar,
+    bound: &BoundValue,
+) -> Option<std::cmp::Ordering> {
     match (stat, bound) {
         (StatScalar::Str(s), BoundValue::Str(b)) => Some(s.as_str().cmp(b.as_str())),
         (StatScalar::U64(s), BoundValue::U64(b)) => Some(s.cmp(b)),
@@ -669,17 +671,8 @@ impl MetaV4 {
         Arc::new(Schema::new(fields))
     }
 
-    pub fn page_row_range(&self, page_idx: usize) -> Range<u64> {
-        let start = page_idx as u64 * self.page_rows as u64;
-        let count = self
-            .zones
-            .get(page_idx)
-            .map_or(0, |z| u64::from(z.row_count));
-        start..start + count
-    }
-
     /// Encode in legacy `META_VERSION_V1` format (100% compatible with older readers).
-    pub fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Result<Vec<u8>> {
         let source_blocks_vec = self.source_blocks.to_vec();
         let orig_blocks_vec = if self.has_original {
             self.original_blocks.to_vec()
@@ -696,10 +689,15 @@ impl MetaV4 {
                 if let Some(d) = decoded.get() {
                     d.as_ref().clone()
                 } else {
-                    zstd::bulk::decompress(comp, *raw_len).unwrap_or_default()
+                    zstd::bulk::decompress(comp, *raw_len)
+                        .map_err(|e| VixError::Malformed(format!("v4 v1 page_tables zstd: {e}")))?
                 }
             }
-            PageTablesStore::V2External { .. } => Vec::new(),
+            PageTablesStore::V2External { .. } => {
+                return Err(VixError::Writer(
+                    "cannot encode META_VERSION_V2 external page tables as v1".into(),
+                ));
+            }
         };
 
         let mut out = Vec::with_capacity(
@@ -788,7 +786,7 @@ impl MetaV4 {
             out.extend_from_slice(&(raw_pt_bytes.len() as u32).to_le_bytes());
             out.extend_from_slice(&raw_pt_bytes);
         }
-        out
+        Ok(out)
     }
 
     /// Encode the compact `META_VERSION_V2` header+directory blob (zstd-1 compressed).
@@ -905,10 +903,6 @@ impl MetaV4 {
         out.extend_from_slice(&comp_len.to_le_bytes());
         out.extend_from_slice(&payload);
         Ok(out)
-    }
-
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
-        Self::decode_bytes(Bytes::copy_from_slice(bytes))
     }
 
     /// Zero-copy decode from owned `Bytes`:

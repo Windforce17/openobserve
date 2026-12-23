@@ -3097,7 +3097,7 @@ fn evaluate_vix_index_with_flags(
         &|idx| safe_conjuncts.get(idx).copied().unwrap_or(true),
         drop_absent_or_arms,
         &|arm, cap| {
-            crate::index::pruning::arm_candidates_safe(arm, cap, reader, &docs).unwrap_or(false)
+            crate::index::pruning::arm_candidates_safe(arm, cap, reader, &docs)
         },
     ) {
         Ok(built) => built,

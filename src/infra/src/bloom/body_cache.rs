@@ -41,15 +41,15 @@ pub static BLOOM_BODY_CACHE: LazyLock<BloomBodyCache> = LazyLock::new(|| {
 
 /// Cache key identifying an immutable byte range inside a `.bf` object.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct BloomBodyKey {
-    pub account: String,
-    pub path: String,
-    pub start: u64,
-    pub end: u64,
+struct BloomBodyKey {
+    account: String,
+    path: String,
+    start: u64,
+    end: u64,
 }
 
 impl BloomBodyKey {
-    pub fn new(account: &str, path: &str, start: u64, end: u64) -> Self {
+    fn new(account: &str, path: &str, start: u64, end: u64) -> Self {
         Self {
             account: account.to_string(),
             path: path.to_string(),
@@ -140,6 +140,7 @@ impl BloomBodyCache {
     }
 
     /// Look up cached bytes for `(account, path, start, end)` (a hit refreshes recency).
+    #[cfg(test)]
     pub fn get(&self, account: &str, path: &str, start: u64, end: u64) -> Option<Bytes> {
         if self.max_bytes == 0 {
             return None;
@@ -218,7 +219,7 @@ impl BloomBodyCache {
         }
         let key = BloomBodyKey::new(account, path, start, end);
         let accounted = key.entry_overhead().saturating_add(bytes.len());
-        if accounted > self.max_entry_bytes || accounted > self.max_bytes {
+        if accounted > self.max_entry_bytes {
             return;
         }
         // Detach from any larger backing buffer (e.g. a 64 KiB block-cache fill)
@@ -239,14 +240,17 @@ impl BloomBodyCache {
         self.publish(&inner);
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.inner.lock().lru.len()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
+    #[cfg(test)]
     pub fn bytes(&self) -> usize {
         self.inner.lock().total
     }

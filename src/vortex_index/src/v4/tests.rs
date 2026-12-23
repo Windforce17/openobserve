@@ -190,7 +190,7 @@ fn v4_roundtrip_all_codecs_ranged_1rtt_simd_and_dict_agg() {
     let docs = VixDocsV4::open_ranged(Arc::clone(&src) as Arc<dyn VixRangeSource>).unwrap();
     assert_eq!(src.fetches(), 1, "v4 open_ranged must finish in 1 RTT!");
     assert_eq!(docs.row_count(), n as u64);
-    assert_eq!(docs.stripe_count(), 2);
+    assert_eq!(docs.meta().stripes.len(), 2);
     assert_eq!(docs.page_count(), 3);
 
     // 2. Verify exact row-by-row roundtrip across all columns + `_source`!
@@ -253,11 +253,10 @@ fn v4_roundtrip_all_codecs_ranged_1rtt_simd_and_dict_agg() {
 
     // 3. Verify random scattered point reads via 64-row `source_v4` micro-blocks!
     let pt_ids: Vec<u64> = vec![0, 63, 64, 500, 8191, 8192, 16384, 19999];
-    let bytes_before_pt = src.bytes();
     let pt_rows = docs
         .read_source_rows(&pt_ids, &VixV4ScanOptions::default())
         .unwrap();
-    assert!(src.bytes() >= bytes_before_pt);
+    assert_eq!(pt_rows.len(), pt_ids.len());
     for (&id, got) in pt_ids.iter().zip(&pt_rows) {
         assert_eq!(got, &sources[id as usize]);
     }
@@ -952,11 +951,12 @@ fn v4_item10_bound_late_source_io_savings_no_double_fetch_and_zero_alloc_row_ran
 
     let mut filt_ts = Vec::new();
     v4_mem
-        .scan_row_range_filtered(
+        .scan_row_range_filtered_with_str_preds(
             &[TIMESTAMP_COL_NAME, "status", SOURCE_COL_NAME],
             5_000..26_000,
             Some((ts[24_000], ts[6_000])),
             &bounds,
+            &[],
             &VixV4ScanOptions::default(),
             &mut |b| {
                 let t = b.column(0).as_any().downcast_ref::<Int64Array>().unwrap();

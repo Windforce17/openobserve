@@ -32,19 +32,24 @@ pub mod writer;
 mod tests;
 
 pub use dict_v2::{DictV2BlockMeta, DictV2Index};
+#[cfg(test)]
+pub use postings_v2::intersect_two_postings_v2;
 pub use postings_v2::{
-    BITSET_CHUNK_ROWS, POSTING_CODEC_BITPACK_SKIP, POSTING_CODEC_CHUNKED_BITSET,
+    BITSET_CHUNK_ROWS, BitsetChunkTag, POSTING_CODEC_BITPACK_SKIP, POSTING_CODEC_CHUNKED_BITSET,
     POSTING_CODEC_COMPLEMENT_BITPACK_SKIP, POSTING_CODEC_DENSE_ALL, PostingV2Cursor,
     PostingV2Header, SkipEntry, decode_posting_v2_all, encode_posting_v2,
-    for_each_in_range_posting_v2, intersect_posting_v2_with_sorted, intersect_two_postings_v2,
+    for_each_in_range_posting_v2, intersect_posting_v2_with_sorted,
     parse_posting_v2_header, posting_v2_header_len, rank_at_posting_v2,
     subtract_posting_v2_from_bitset, subtract_posting_v2_from_sorted,
 };
-pub use reader::{ContainsEvalOutcome, V2PlistHandle, VxiV2MergeTable, VxiV2Reader};
+#[cfg(test)]
+pub use reader::ContainsEvalOutcome;
+pub use reader::{V2PlistHandle, VxiV2MergeTable, VxiV2Reader};
 pub use terms_v2::{PostingSlot, TermsV2Dir};
+#[cfg(test)]
+pub use writer::{VxiV2Finished, VxiV2Writer};
 pub use writer::{
-    VxiV2BlobSet, VxiV2Finished, VxiV2SinkParts, VxiV2TermSink, VxiV2WriteOptions, VxiV2Writer,
-    convert_vxi_v1_to_v2, stitch_vxi_v2_sink_parts,
+    VxiV2BlobSet, VxiV2SinkParts, VxiV2TermSink, VxiV2WriteOptions, stitch_vxi_v2_sink_parts,
 };
 
 /// Sidecar `layout_gen` stamped in Puffin properties for `.vxi` v2.

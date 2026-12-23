@@ -117,15 +117,6 @@ const NO_BOOT_ID: &str = "none";
 /// count over bytes on object storage, like the object_store coalescer.
 const COALESCE_GAP_BYTES: u64 = 1024 * 1024;
 
-fn effective_coalesce_gap_bytes() -> u64 {
-    static GAP: OnceLock<u64> = OnceLock::new();
-    *GAP.get_or_init(|| {
-        std::env::var("ZO_DISK_CACHE_BLOCK_COALESCE_GAP_BYTES")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(COALESCE_GAP_BYTES)
-    })
-}
 /// Concurrent fills per request (raised 10 -> 64 to saturate 15 Gbps S3 / EBS).
 const FILL_CONCURRENCY: usize = 64;
 /// Blocking-pool threads draining the fill queue (raised 4 -> 8 to match 16k-IOPS gp3 / NVMe).
@@ -543,7 +534,7 @@ fn coalesce_block_runs(
     block_size: u64,
     max_gap_bytes: Option<u64>,
 ) -> Vec<Range<u64>> {
-    let gap_bytes = max_gap_bytes.unwrap_or_else(effective_coalesce_gap_bytes);
+    let gap_bytes = max_gap_bytes.unwrap_or(COALESCE_GAP_BYTES);
     let gap_blocks = gap_bytes.div_ceil(block_size);
     let mut merged: Vec<Range<u64>> = Vec::with_capacity(runs.len());
     for run in runs {
@@ -4287,11 +4278,11 @@ mod tests {
     async fn read_through_many_sized_distant_cold_ranges_and_error_leaves_no_ghost() {
         let dir = tempfile::tempdir().unwrap();
         let cache = cache_with_fill_budget(dir.path(), 1 << 30, 1 << 20);
-        let far_block = effective_coalesce_gap_bytes().div_ceil(BS) + 2;
+        let far_block = COALESCE_GAP_BYTES.div_ceil(BS) + 2;
         let total = (far_block + 2) * BS;
         let remote = Remote::new(total as usize);
         let fetch = remote.fetcher();
-        // Gap strictly larger than `effective_coalesce_gap_bytes()` -> 2 parallel
+        // Gap strictly larger than `COALESCE_GAP_BYTES` -> 2 parallel
         // GETs in one cold wave, with zero duplicate fetch of the second run.
         let ranges = [10..42, far_block * BS + 16..far_block * BS + 48];
         let reads = cache
@@ -4471,8 +4462,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn block_cache_direct_io_roundtrip_and_zero_page_cache_residency() {
-        use std::os::fd::AsRawFd;
-
         let dir = std::env::var_os("CARGO_TARGET_DIR")
             .map(PathBuf::from)
             .filter(|p| p.is_dir())
@@ -4546,28 +4535,11 @@ mod tests {
         crate::cache::file_data::uring_io::invalidate_fd(&path);
 
         if is_direct {
-            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize };
-            let len = object_size as usize;
-            let n_pages = len.div_ceil(page_size);
-            let f = std::fs::File::open(&path).unwrap();
-            let map = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    len,
-                    libc::PROT_READ,
-                    libc::MAP_SHARED,
-                    f.as_raw_fd(),
-                    0,
-                )
-            };
-            assert_ne!(map, libc::MAP_FAILED);
-            let mut residency = vec![0u8; n_pages];
-            let rc = unsafe { libc::mincore(map, len, residency.as_mut_ptr()) };
-            unsafe {
-                libc::munmap(map, len);
-            }
-            assert_eq!(rc, 0);
-            let resident_pages = residency.iter().filter(|&&b| (b & 1) != 0).count();
+            let resident_pages =
+                crate::cache::file_data::uring_io::resident_page_count(
+                    &path,
+                    object_size as usize,
+                );
             assert_eq!(
                 resident_pages, 0,
                 "BlockCache O_DIRECT write + read must leave 0 OS page-cache pages resident (got {resident_pages})"

@@ -1157,7 +1157,8 @@ impl PlistCursor {
                             )?
                         };
                         let mut span_buf = Vec::with_capacity(crate::vxi_v2::PLIST_V2_SKIP_DOCS);
-                        if !*complement {
+                        let mut decode_window_spans =
+                            |on_hit: &mut dyn FnMut(u32) -> anyhow::Result<bool>| -> anyhow::Result<()> {
                             for span in first_span..=last_span {
                                 check_read_cancelled()?;
                                 let s_lo = if span == 0 {
@@ -1179,42 +1180,24 @@ impl PlistCursor {
                                 )?;
                                 let p0 = span_buf.partition_point(|&d| d < start);
                                 for &d in &span_buf[p0..] {
-                                    if d >= hi {
+                                    if d >= hi || !on_hit(d)? {
                                         return Ok(());
                                     }
-                                    on_doc(d)?;
                                 }
                             }
                             Ok(())
+                        };
+                        if !*complement {
+                            decode_window_spans(&mut |d| {
+                                on_doc(d)?;
+                                Ok(true)
+                            })
                         } else {
                             let mut absent = Vec::new();
-                            for span in first_span..=last_span {
-                                check_read_cancelled()?;
-                                let s_lo = if span == 0 {
-                                    *blocks_start - rel_lo
-                                } else {
-                                    (*blocks_start + skips[span - 1].byte_offset as usize) - rel_lo
-                                };
-                                let s_hi = if span < skips.len() {
-                                    (*blocks_start + skips[span].byte_offset as usize) - rel_lo
-                                } else {
-                                    rel_hi - rel_lo
-                                };
-                                crate::vxi_v2::postings_v2::decode_skip_span(
-                                    &window[s_lo..s_hi],
-                                    span,
-                                    *list_count,
-                                    skips,
-                                    &mut span_buf,
-                                )?;
-                                let p0 = span_buf.partition_point(|&d| d < start);
-                                for &d in &span_buf[p0..] {
-                                    if d >= hi {
-                                        break;
-                                    }
-                                    absent.push(d);
-                                }
-                            }
+                            decode_window_spans(&mut |d| {
+                                absent.push(d);
+                                Ok(true)
+                            })?;
                             let mut ai = 0usize;
                             for d in start..hi {
                                 if ai < absent.len() && absent[ai] == d {
@@ -1243,7 +1226,7 @@ impl PlistCursor {
                             .skip(c0)
                             .take(c1.saturating_sub(c0) + 1)
                         {
-                            if tag == 2 {
+                            if tag == crate::vxi_v2::BitsetChunkTag::Raw {
                                 let chunk_rows = crate::vxi_v2::BITSET_CHUNK_ROWS
                                     .min(total.saturating_sub(c * crate::vxi_v2::BITSET_CHUNK_ROWS));
                                 let nbytes = chunk_rows.div_ceil(8) as u64;
@@ -1268,13 +1251,13 @@ impl PlistCursor {
                                 .min(hi);
                             let lo = start.max(chunk_lo);
                             match chunk_tags[c] {
-                                0 => {}
-                                1 => {
+                                crate::vxi_v2::BitsetChunkTag::Empty => {}
+                                crate::vxi_v2::BitsetChunkTag::All => {
                                     for d in lo..chunk_hi {
                                         on_doc(d)?;
                                     }
                                 }
-                                2 => {
+                                crate::vxi_v2::BitsetChunkTag::Raw => {
                                     let bits = &cmap[&c];
                                     let local_lo = (lo - chunk_lo) as usize;
                                     let local_hi = (chunk_hi - chunk_lo) as usize;
@@ -1297,7 +1280,6 @@ impl PlistCursor {
                                         bi += 1;
                                     }
                                 }
-                                _ => {}
                             }
                         }
                         Ok(())
@@ -1314,6 +1296,7 @@ impl PlistCursor {
     /// `ts_desc` files) or from `end` backward (`ascend == true`, oldest first) and stops
     /// as soon as `limit` doc IDs are collected — avoiding full-file postings decoding on
     /// dense terms!
+    #[cfg(test)]
     pub fn take_first_n_in_range(
         &self,
         start: u32,
@@ -8845,7 +8828,7 @@ impl VixReader {
         }
         if let Some(v2) = &self.vxi_v2 {
             let mut failure = None;
-            v2.scan_all_keys(|key, ordinal| {
+            v2.scan_key_range(&[], None, |key, ordinal| {
                 if let Some((token, field_id)) = split_key(key)
                     && field_id != KEY_FIELD_ID
                     && !is_numeric_value_token(token)
@@ -9727,6 +9710,7 @@ impl VixReader {
     /// `None` when the term does not exist. Pass
     /// [`KEY_FIELD_ID`](crate::query::KEY_FIELD_ID) to address key terms.
     /// Lets tests assert dense elision (length 0) directly.
+    #[cfg(test)]
     pub(crate) fn debug_postings_len(&self, token: &[u8], field_id: u16) -> Result<Option<usize>> {
         let Some(ordinal) = self.lookup_exact(&self.composite(token, field_id))? else {
             return Ok(None);

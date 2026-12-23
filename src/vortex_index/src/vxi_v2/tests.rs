@@ -32,7 +32,6 @@ impl CountingSource {
     fn fetches(&self) -> usize {
         self.fetches.load(Ordering::Relaxed)
     }
-    #[allow(dead_code)]
     fn bytes(&self) -> usize {
         self.bytes.load(Ordering::Relaxed)
     }

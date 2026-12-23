@@ -157,22 +157,8 @@ impl DictPageView {
         rows
     }
 
-    /// Direct dict-domain count for equality `value == target` (zero string expansion).
-    pub fn count_eq(&self, target: &str) -> u64 {
-        let mut target_code = None;
-        for i in 0..self.dict_len() {
-            if self.dict_value(i) == target {
-                target_code = Some(i as u32);
-                break;
-            }
-        }
-        let Some(code) = target_code else {
-            return 0;
-        };
-        self.codes.iter().filter(|&&c| c == code).count() as u64
-    }
-
     /// Direct dict-domain `GROUP BY` counts over all non-null rows (or filtered local rows).
+    #[cfg(test)]
     pub fn group_counts(&self, local_rows: Option<&[u32]>) -> Vec<(String, u64)> {
         let n_dict = self.dict_len();
         let mut counts = vec![0u64; n_dict];
@@ -560,6 +546,7 @@ fn compress_zstd(data: &[u8], zstd_level: i32, scratch: &mut PageEncodeScratch) 
     Ok(out)
 }
 
+#[cfg(test)]
 pub fn encode_column_page(
     array: &ArrayRef,
     dtype: ColDType,
@@ -592,13 +579,13 @@ pub(super) fn encode_column_page_with_scratch(
 
     match dtype {
         ColDType::Int64 | ColDType::Int32 => {
-            encode_i64_page(array, dtype, zstd_level, non_null_u16, scratch)
+            encode_i64_page(array, zstd_level, non_null_u16, scratch)
         }
         ColDType::UInt64 | ColDType::UInt32 => {
-            encode_u64_page(array, dtype, zstd_level, non_null_u16, scratch)
+            encode_u64_page(array, zstd_level, non_null_u16, scratch)
         }
         ColDType::Float64 | ColDType::Float32 => {
-            encode_f64_page(array, dtype, zstd_level, non_null_u16, scratch)
+            encode_f64_page(array, zstd_level, non_null_u16, scratch)
         }
         ColDType::Boolean => encode_bool_page(array, non_null_u16),
         ColDType::Utf8 => encode_utf8_page(array, zstd_level, non_null_u16, scratch),
@@ -677,7 +664,6 @@ fn extract_i64_values(array: &ArrayRef) -> Result<Vec<i64>> {
 
 fn encode_i64_page(
     array: &ArrayRef,
-    dtype: ColDType,
     zstd_level: i32,
     non_null_u16: u16,
     scratch: &mut PageEncodeScratch,
@@ -776,7 +762,6 @@ fn encode_i64_page(
     }
 
     // 4. Plain or Zstd-1 fallback for arbitrary 64-bit spread
-    let _ = dtype;
     let mut raw_buf = Vec::with_capacity(1 + n.div_ceil(8) + n * 8);
     encode_validity(array.as_ref(), &mut raw_buf);
     for v in &vals {
@@ -795,7 +780,6 @@ fn encode_i64_page(
 
 fn encode_u64_page(
     array: &ArrayRef,
-    _dtype: ColDType,
     zstd_level: i32,
     non_null_u16: u16,
     scratch: &mut PageEncodeScratch,
@@ -889,7 +873,6 @@ fn encode_u64_page(
 
 fn encode_f64_page(
     array: &ArrayRef,
-    _dtype: ColDType,
     zstd_level: i32,
     non_null_u16: u16,
     scratch: &mut PageEncodeScratch,
@@ -2246,37 +2229,6 @@ fn decode_binary_page(
 }
 
 // ─── Whole-Page SIMD Substring Pre-Filter (Zero Arrow Construction!) ────────
-
-/// Evaluate `str_match` / `LIKE '%needle%'` (case-sensitive or ASCII case-insensitive)
-/// directly on an encoded UTF-8 column page BEFORE constructing any Arrow array!
-///
-/// - For `DictUtf8`: tests each distinct dictionary value once (~5–500 entries).
-/// - For `Zstd1Utf8`: decompresses into `scratch` and runs ONE SIMD `memchr::memmem`
-///   scan across the entire contiguous byte slab. When absent (99% of pages for rare
-///   needles), skips the entire 8,192-row page in microseconds! When present, binary-
-///   searches the `u32` offset table to locate only the exact matching rows.
-pub fn match_utf8_page_simd(
-    bytes: &[u8],
-    raw_len: u32,
-    codec: PageCodec,
-    row_count: usize,
-    needle: &[u8],
-    case_insensitive: bool,
-    decompressor: &mut Decompressor<'_>,
-    scratch: &mut Vec<u8>,
-) -> Result<StringPageMatch> {
-    match_utf8_page_simd_masked(
-        bytes,
-        raw_len,
-        codec,
-        row_count,
-        needle,
-        case_insensitive,
-        None,
-        decompressor,
-        scratch,
-    )
-}
 
 #[allow(clippy::too_many_arguments)]
 pub fn match_utf8_page_simd_masked(

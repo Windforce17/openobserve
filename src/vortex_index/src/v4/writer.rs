@@ -15,13 +15,13 @@ use std::{
 };
 
 use arrow::{
-    array::{Array, Int64Array, StringArray, StringViewArray, new_null_array},
+    array::{Array, Int64Array, StringArray},
     compute::concat,
-    datatypes::{DataType, SchemaRef},
+    datatypes::SchemaRef,
     record_batch::RecordBatch,
 };
 use parking_lot::{Condvar, Mutex};
-use puffin::{MAGIC, MAGIC_SIZE, writer::PuffinBytesWriter};
+use puffin::writer::PuffinBytesWriter;
 use zstd::bulk::Compressor;
 
 use super::{
@@ -50,7 +50,6 @@ use crate::{
         VixOutput, ZoneEntry,
     },
     error::{Result, VixError},
-    source::VixRangeSource,
     writer::{ORIGINAL_DATA_COL_NAME, SOURCE_COL_NAME, TIMESTAMP_COL_NAME},
 };
 
@@ -1171,7 +1170,7 @@ impl VixV4Writer {
                     columns: col_dir,
                     page_tables: PageTablesStore::V1Raw(bytes::Bytes::from(page_tables_blob)),
                 };
-                let meta_bytes = meta.encode();
+                let meta_bytes = meta.encode()?;
                 (meta_bytes, meta.zones, meta.stripes.len(), None, None, None)
             };
 
@@ -1527,6 +1526,7 @@ fn add_sink_blob<W: Write>(
 /// Requires all inputs to share `page_rows`, `source_block_rows`, and compatible
 /// column types for shared column names (if a column widened type, caller should
 /// decode-reencode that column).
+#[cfg(test)]
 pub fn merge_v4_passthrough(
     inputs: &[super::reader::VixDocsV4],
     spool_dir: Option<PathBuf>,
@@ -1936,7 +1936,7 @@ pub fn merge_v4_passthrough_with_meta_version(
                 columns: col_dir,
                 page_tables: PageTablesStore::V1Raw(bytes::Bytes::from(page_tables_blob)),
             };
-            let meta_bytes = meta.encode();
+            let meta_bytes = meta.encode()?;
             (meta_bytes, meta.zones, meta.stripes.len(), None, None, None)
         };
 
@@ -2005,11 +2005,4 @@ pub fn merge_v4_passthrough_with_meta_version(
         meta_bytes: meta_len,
         stripe_count,
     })
-}
-
-/// Helper to make `VixV4Writer` usable directly with `VixRangeSource` inputs or
-/// simple tests without leaking `MAGIC` imports.
-#[allow(dead_code)]
-fn _keep_imports(_: Arc<dyn VixRangeSource>) {
-    let _ = (MAGIC, MAGIC_SIZE, DataType::Null, new_null_array, StringArray::from(Vec::<&str>::new()), StringViewArray::from(Vec::<&str>::new()));
 }

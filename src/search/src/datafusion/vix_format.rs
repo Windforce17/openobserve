@@ -128,8 +128,6 @@ pub struct VixV4ScanSlice {
     /// Deferred `(slice_idx, num_slices)` partitioning resolved against `v4.page_count()`
     /// when `page_range` is `None` (e.g. cold files not yet in `V4_DOCS_CACHE` at plan time).
     pub logical_slice: Option<(usize, usize)>,
-    pub str_predicates: Vec<vortex_index::VixV4StrPredicate>,
-    pub preopened: Option<Arc<vortex_index::VixDocsV4>>,
 }
 
 impl VixV4ScanSlice {
@@ -376,6 +374,24 @@ struct V4DocsHandleCacheInner {
     clock: u64,
 }
 
+impl V4DocsHandleCacheInner {
+    fn evict_to(&mut self, max_bytes: usize, keep: Option<&(String, u64)>) {
+        while self.total_bytes > max_bytes {
+            let Some((evict_k, evict_stamp)) = self.order.pop_front() else {
+                break;
+            };
+            if keep.is_some_and(|k| *k == evict_k) {
+                continue;
+            }
+            if self.entries.get(&evict_k).is_some_and(|e| e.2 == evict_stamp)
+                && let Some((_, eb, _)) = self.entries.remove(&evict_k)
+            {
+                self.total_bytes = self.total_bytes.saturating_sub(eb);
+            }
+        }
+    }
+}
+
 impl V4DocsHandleCache {
     fn new(max_bytes: usize) -> Self {
         Self {
@@ -413,19 +429,7 @@ impl V4DocsHandleCache {
             };
             if delta_bytes > 0 {
                 g.total_bytes = g.total_bytes.saturating_add(delta_bytes);
-                while g.total_bytes > self.max_bytes {
-                    let Some((evict_k, evict_stamp)) = g.order.pop_front() else {
-                        break;
-                    };
-                    if evict_k == lookup {
-                        continue;
-                    }
-                    if g.entries.get(&evict_k).is_some_and(|e| e.2 == evict_stamp)
-                        && let Some((_, eb, _)) = g.entries.remove(&evict_k)
-                    {
-                        g.total_bytes = g.total_bytes.saturating_sub(eb);
-                    }
-                }
+                g.evict_to(self.max_bytes, Some(&lookup));
             }
             g.order.push_back((lookup, next_stamp));
             // Compact stale queue entries occasionally so VecDeque never grows unboundedly.
@@ -479,19 +483,7 @@ impl V4DocsHandleCache {
                 } else {
                     g.total_bytes = g.total_bytes.saturating_sub(old_bytes - bytes);
                 }
-                while g.total_bytes > self.max_bytes {
-                    let Some((evict_k, evict_stamp)) = g.order.pop_front() else {
-                        break;
-                    };
-                    if evict_k == k {
-                        continue;
-                    }
-                    if g.entries.get(&evict_k).is_some_and(|e| e.2 == evict_stamp)
-                        && let Some((_, eb, _)) = g.entries.remove(&evict_k)
-                    {
-                        g.total_bytes = g.total_bytes.saturating_sub(eb);
-                    }
-                }
+                g.evict_to(self.max_bytes, Some(&k));
             }
             g.order.push_back((k, next_stamp));
             return;
@@ -499,16 +491,7 @@ impl V4DocsHandleCache {
         if let Some((_, old_bytes, _)) = g.entries.remove(&k) {
             g.total_bytes = g.total_bytes.saturating_sub(old_bytes);
         }
-        while g.total_bytes.saturating_add(bytes) > self.max_bytes {
-            let Some((evict_k, evict_stamp)) = g.order.pop_front() else {
-                break;
-            };
-            if g.entries.get(&evict_k).is_some_and(|e| e.2 == evict_stamp) {
-                if let Some((_, eb, _)) = g.entries.remove(&evict_k) {
-                    g.total_bytes = g.total_bytes.saturating_sub(eb);
-                }
-            }
-        }
+        g.evict_to(self.max_bytes.saturating_sub(bytes), None);
         g.clock = g.clock.wrapping_add(1);
         let stamp = g.clock;
         g.total_bytes = g.total_bytes.saturating_add(bytes);
@@ -1914,31 +1897,27 @@ impl VixCoreOpener {
                     io_operation.run(|| vortex_index::with_read_operation(
                         operation.clone(),
                         || {
-                    let open_result = match v4_slice.as_ref().and_then(|s| s.preopened.clone()) {
-                        Some(preopened) => Ok(VixDocs::from_v4(preopened)),
-                        None => match input {
-                            DocsInput::Ranged(source) => {
-                                if let Some(shared) = V4_DOCS_CACHE.get(&v4_cache_key, v4_file_size)
+                    let open_result = match input {
+                        DocsInput::Ranged(source) => {
+                            if let Some(shared) = V4_DOCS_CACHE.get(&v4_cache_key, v4_file_size) {
+                                Ok(VixDocs::from_v4(Arc::new(
+                                    vortex_index::VixDocsV4::from_shared(shared, source),
+                                )))
+                            } else {
+                                let opened = VixDocs::open_ranged(source);
+                                if let Ok(ref docs) = opened
+                                    && let Some(v4) = docs.as_v4()
                                 {
-                                    Ok(VixDocs::from_v4(Arc::new(
-                                        vortex_index::VixDocsV4::from_shared(shared, source),
-                                    )))
-                                } else {
-                                    let opened = VixDocs::open_ranged(source);
-                                    if let Ok(ref docs) = opened
-                                        && let Some(v4) = docs.as_v4()
-                                    {
-                                        V4_DOCS_CACHE.put(
-                                            v4_cache_key.clone(),
-                                            v4_file_size,
-                                            v4.shared(),
-                                        );
-                                    }
-                                    opened
+                                    V4_DOCS_CACHE.put(
+                                        v4_cache_key.clone(),
+                                        v4_file_size,
+                                        v4.shared(),
+                                    );
                                 }
+                                opened
                             }
-                            other => other.open(),
-                        },
+                        }
+                        other => other.open(),
                     };
                     open_result.and_then(|docs| {
                         // file-level skip: the predicate provably matches
@@ -1954,11 +1933,7 @@ impl VixCoreOpener {
                             return Ok(());
                         }
                         // Do not duplicate the existing dictionary-aware equality pass.
-                        let mut effective_str_preds: Vec<vortex_index::VixV4StrPredicate> =
-                            source_str_predicates.clone();
-                        if let Some(slice) = v4_slice.as_ref() {
-                            effective_str_preds.extend(slice.str_predicates.iter().cloned());
-                        }
+                        let effective_str_preds = &source_str_predicates;
                         if let Some(v4) = docs.as_v4().cloned()
                             && (!emit_ts_desc || v4.row_order().is_ts_desc())
                         {
@@ -2497,6 +2472,7 @@ fn scan_core_docs_with_decode_threads(
 /// sort above the scan). `on_region_open` is the per-opened-region memory
 /// hook. Used only under a declared-sort table; a file without a proven
 /// region decomposition errs (never a silent unordered stream).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn scan_core_docs_merged<R: Send + Sync + 'static>(
     docs: VixDocs,
@@ -6496,7 +6472,10 @@ mod m4_pruning_tests {
     async fn v4_datafusion_e2e_count_star_cast_missing_col_late_source_and_concat_ordered() {
         use arrow::array::Float64Array;
         use datafusion::execution::memory_pool::GreedyMemoryPool;
-        use vortex_index::{VixDocsV4, VixV4WriteOptions, VixV4Writer, merge_v4_passthrough};
+        use vortex_index::{
+            META_VERSION_V2, VixDocsV4, VixV4WriteOptions, VixV4Writer,
+            merge_v4_passthrough_with_meta_version,
+        };
 
         let phys_schema = Arc::new(Schema::new(vec![
             Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
@@ -6538,9 +6517,10 @@ mod m4_pruning_tests {
             &[200, 502, 404, 500],
             &["info", "error", "warn", "error"],
         );
-        let merged = merge_v4_passthrough(
+        let merged = merge_v4_passthrough_with_meta_version(
             &[VixDocsV4::open(f1.clone()).unwrap(), VixDocsV4::open(f2).unwrap()],
             None,
+            META_VERSION_V2,
         )
         .unwrap();
         let merged_bytes = bytes::Bytes::from(merged.output.to_bytes().unwrap());
@@ -6890,33 +6870,9 @@ fn inject_vix_scan_pruning_with_all(
     /// must contain the returned substring, while DataFusion's `FilterExec` re-applies the
     /// exact pattern above the scan.
     fn extract_like_longest_literal(pattern: &str) -> Option<String> {
-        let mut best = String::new();
-        let mut cur = String::new();
-        let mut chars = pattern.chars();
-        while let Some(ch) = chars.next() {
-            match ch {
-                '\\' => {
-                    // Match `pruning::like_prefix`: Arrow LikeExpr escapes only '%', '_', '\\';
-                    // fail open on unknown/trailing escapes to guarantee zero false negatives.
-                    match chars.next()? {
-                        escaped @ ('%' | '_' | '\\') => cur.push(escaped),
-                        _ => return None,
-                    }
-                }
-                '%' | '_' => {
-                    if cur.len() > best.len() {
-                        best.clear();
-                        best.push_str(&cur);
-                    }
-                    cur.clear();
-                }
-                other => cur.push(other),
-            }
-        }
-        if cur.len() > best.len() {
-            best = cur;
-        }
-        (!best.is_empty()).then_some(best)
+        crate::index::pruning::like_literal_segments(pattern)?
+            .into_iter()
+            .max_by_key(String::len)
     }
 
     /// The columns a predicate is null-rejecting on — NULL in the column
