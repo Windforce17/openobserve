@@ -171,8 +171,17 @@ fn encode_payload_v1(
 ) -> Result<(), anyhow::Error> {
     let mut payload = Vec::new();
     for (idx, frame) in frames.iter().enumerate() {
-        write_data_frame(&mut payload, frame, None)
-            .with_context(|| frame_context(seg, idx, frame))?;
+        write_data_frame(
+            &mut payload,
+            frame.org.as_str(),
+            frame.stream_type,
+            frame.stream.as_str(),
+            frame.min_ts,
+            frame.max_ts,
+            &frame.batch,
+            None,
+        )
+        .with_context(|| frame_context(seg, idx, frame))?;
     }
     payload.push(FRAME_TYPE_END);
 
@@ -182,11 +191,14 @@ fn encode_payload_v1(
     Ok(())
 }
 
+const V2_COALESCE_MAX_ROWS: usize = 8_192;
+
 /// One stream's frames while a version-2 object is assembled.
 struct RegionBuilder<'a> {
     org: &'a str,
     stream_type: StreamType,
     stream: &'a str,
+    pending: Vec<(usize, &'a SegmentFrame)>,
     min_ts: i64,
     max_ts: i64,
     rows: u64,
@@ -210,6 +222,7 @@ fn encode_payload_v2(
                 org: key.0,
                 stream_type: key.1,
                 stream: key.2,
+                pending: Vec::new(),
                 min_ts: i64::MAX,
                 max_ts: i64::MIN,
                 rows: 0,
@@ -218,20 +231,83 @@ fn encode_payload_v2(
             });
             regions.len() - 1
         });
-        let region = &mut regions[region_idx];
-        write_data_frame(&mut region.bytes, frame, Some(CompressionType::ZSTD))
-            .with_context(|| frame_context(seg, idx, frame))?;
-        region.min_ts = region.min_ts.min(frame.min_ts);
-        region.max_ts = region.max_ts.max(frame.max_ts);
-        region.rows += frame.batch.num_rows() as u64;
-        region.frames = region.frames.checked_add(1).ok_or_else(|| {
-            anyhow!(
-                "segment {seg}: stream {}/{}/{} exceeds u32 frames",
-                frame.org,
-                frame.stream_type,
-                frame.stream
-            )
-        })?;
+        regions[region_idx].pending.push((idx, frame));
+    }
+
+    for region in &mut regions {
+        let pending = &region.pending;
+        let mut i = 0;
+        while i < pending.len() {
+            let (first_idx, first) = pending[i];
+            let schema = first.batch.schema();
+            let can_coalesce = !schema.fields().is_empty();
+            let mut run_end = i + 1;
+            let mut run_rows = first.batch.num_rows();
+            let mut run_min_ts = first.min_ts;
+            let mut run_max_ts = first.max_ts;
+
+            if can_coalesce {
+                while run_end < pending.len() {
+                    let (_, next) = pending[run_end];
+                    let next_rows = next.batch.num_rows();
+                    if run_rows.saturating_add(next_rows) > V2_COALESCE_MAX_ROWS {
+                        break;
+                    }
+                    let next_schema = next.batch.schema();
+                    if !Arc::ptr_eq(&schema, &next_schema)
+                        && schema.as_ref() != next_schema.as_ref()
+                    {
+                        break;
+                    }
+                    run_rows += next_rows;
+                    run_min_ts = run_min_ts.min(next.min_ts);
+                    run_max_ts = run_max_ts.max(next.max_ts);
+                    run_end += 1;
+                }
+            }
+
+            if run_end == i + 1 {
+                write_data_frame(
+                    &mut region.bytes,
+                    first.org.as_str(),
+                    first.stream_type,
+                    first.stream.as_str(),
+                    first.min_ts,
+                    first.max_ts,
+                    &first.batch,
+                    Some(CompressionType::ZSTD),
+                )
+                .with_context(|| frame_context(seg, first_idx, first))?;
+            } else {
+                let batches = pending[i..run_end].iter().map(|(_, f)| &f.batch);
+                let merged = arrow::compute::concat_batches(&schema, batches)
+                    .with_context(|| frame_context(seg, first_idx, first))?;
+                write_data_frame(
+                    &mut region.bytes,
+                    first.org.as_str(),
+                    first.stream_type,
+                    first.stream.as_str(),
+                    run_min_ts,
+                    run_max_ts,
+                    &merged,
+                    Some(CompressionType::ZSTD),
+                )
+                .with_context(|| frame_context(seg, first_idx, first))?;
+            }
+
+            region.min_ts = region.min_ts.min(run_min_ts);
+            region.max_ts = region.max_ts.max(run_max_ts);
+            region.rows += run_rows as u64;
+            region.frames = region.frames.checked_add(1).ok_or_else(|| {
+                anyhow!(
+                    "segment {seg}: stream {}/{}/{} exceeds u32 frames",
+                    region.org,
+                    region.stream_type,
+                    region.stream
+                )
+            })?;
+            i = run_end;
+        }
     }
 
     let region_count = u32::try_from(regions.len())
@@ -278,43 +354,48 @@ fn encode_payload_v2(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_data_frame(
     buf: &mut Vec<u8>,
-    frame: &SegmentFrame,
+    org: &str,
+    stream_type: StreamType,
+    stream: &str,
+    min_ts: i64,
+    max_ts: i64,
+    batch: &RecordBatch,
     ipc_compression: Option<CompressionType>,
 ) -> Result<(), anyhow::Error> {
     let start = buf.len();
     buf.push(FRAME_TYPE_DATA);
-    write_len_prefixed(buf, frame.org.as_bytes(), "org")?;
-    let stream_type = frame.stream_type.to_string();
+    write_len_prefixed(buf, org.as_bytes(), "org")?;
+    let stream_type = stream_type.to_string();
     write_len_prefixed(buf, stream_type.as_bytes(), "stream_type")?;
-    write_len_prefixed(buf, frame.stream.as_bytes(), "stream")?;
-    buf.extend_from_slice(&frame.min_ts.to_le_bytes());
-    buf.extend_from_slice(&frame.max_ts.to_le_bytes());
-    let rows = u32::try_from(frame.batch.num_rows())
-        .map_err(|_| anyhow!("row count {} exceeds u32", frame.batch.num_rows()))?;
+    write_len_prefixed(buf, stream.as_bytes(), "stream")?;
+    buf.extend_from_slice(&min_ts.to_le_bytes());
+    buf.extend_from_slice(&max_ts.to_le_bytes());
+    let rows = u32::try_from(batch.num_rows())
+        .map_err(|_| anyhow!("row count {} exceeds u32", batch.num_rows()))?;
     buf.extend_from_slice(&rows.to_le_bytes());
 
     let options = IpcWriteOptions::default()
         .try_with_compression(ipc_compression)
         .context("arrow ipc compression option rejected")?;
-    let mut ipc = Vec::new();
+    let ipc_len_pos = buf.len();
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    let ipc_start = buf.len();
     {
         let mut writer = arrow::ipc::writer::StreamWriter::try_new_with_options(
-            &mut ipc,
-            &frame.batch.schema(),
+            &mut *buf,
+            batch.schema_ref(),
             options,
         )
         .context("arrow ipc writer open failed")?;
-        writer
-            .write(&frame.batch)
-            .context("arrow ipc write failed")?;
+        writer.write(batch).context("arrow ipc write failed")?;
         writer.finish().context("arrow ipc finish failed")?;
     }
-    let ipc_len =
-        u32::try_from(ipc.len()).map_err(|_| anyhow!("ipc length {} exceeds u32", ipc.len()))?;
-    buf.extend_from_slice(&ipc_len.to_le_bytes());
-    buf.extend_from_slice(&ipc);
+    let ipc_len = u32::try_from(buf.len() - ipc_start)
+        .map_err(|_| anyhow!("ipc length {} exceeds u32", buf.len() - ipc_start))?;
+    buf[ipc_len_pos..ipc_len_pos + 4].copy_from_slice(&ipc_len.to_le_bytes());
 
     let crc = crc32fast::hash(&buf[start..]);
     buf.extend_from_slice(&crc.to_le_bytes());
@@ -2389,5 +2470,60 @@ mod tests {
             let res = decode_segment(&encoded[..n]);
             assert!(res.is_err(), "prefix of {n} bytes decoded");
         }
+    }
+
+    #[test]
+    fn v2_coalesces_consecutive_same_schema_frames_and_preserves_aba_order() {
+        let h = header();
+        let frames = vec![
+            frame("o", StreamType::Logs, "s", 10, 20, batch_i64("v", &[1, 2])),
+            frame("o", StreamType::Logs, "s", 15, 30, batch_i64("v", &[3, 4])),
+            frame(
+                "o",
+                StreamType::Logs,
+                "s",
+                40,
+                50,
+                batch_utf8("v", &["mid"]),
+            ),
+            frame("o", StreamType::Logs, "s", 60, 70, batch_i64("v", &[5])),
+        ];
+        let encoded = encode_segment_version(&h, &frames, SEGMENT_VERSION_V2).unwrap();
+        let (decoded_header, decoded) = decode_segment(&encoded).unwrap();
+        assert_eq!(decoded_header, h);
+        assert_eq!(decoded.len(), 3);
+        assert_eq!((decoded[0].min_ts, decoded[0].max_ts), (10, 30));
+        assert_eq!(decoded[0].batch, batch_i64("v", &[1, 2, 3, 4]));
+        assert_eq!((decoded[1].min_ts, decoded[1].max_ts), (40, 50));
+        assert_eq!(decoded[1].batch, batch_utf8("v", &["mid"]));
+        assert_eq!((decoded[2].min_ts, decoded[2].max_ts), (60, 70));
+        assert_eq!(decoded[2].batch, batch_i64("v", &[5]));
+    }
+
+    #[test]
+    fn v2_coalesce_respects_row_cap_and_keeps_oversized_frame_intact() {
+        let h = header();
+        let mk = |start: i64, len: usize| {
+            let vals: Vec<i64> = (start..start + len as i64).collect();
+            batch_i64("v", &vals)
+        };
+        let frames = vec![
+            frame("o", StreamType::Logs, "s", 1, 10, mk(0, 4_000)),
+            frame("o", StreamType::Logs, "s", 11, 20, mk(4_000, 4_000)),
+            frame("o", StreamType::Logs, "s", 21, 30, mk(8_000, 1_000)),
+            frame("o", StreamType::Logs, "s", 31, 40, mk(9_000, 9_000)),
+            frame("o", StreamType::Logs, "s", 41, 41, mk(18_000, 0)),
+            frame("o", StreamType::Logs, "s", 42, 50, mk(18_000, 100)),
+        ];
+        let encoded = encode_segment_version(&h, &frames, SEGMENT_VERSION_V2).unwrap();
+        let (_, decoded) = decode_segment(&encoded).unwrap();
+        assert_eq!(decoded.len(), 4);
+        assert_eq!(decoded[0].batch.num_rows(), 8_000);
+        assert_eq!((decoded[0].min_ts, decoded[0].max_ts), (1, 20));
+        assert_eq!(decoded[1].batch.num_rows(), 1_000);
+        assert_eq!(decoded[2].batch.num_rows(), 9_000);
+        assert_eq!((decoded[2].min_ts, decoded[2].max_ts), (31, 40));
+        assert_eq!(decoded[3].batch.num_rows(), 100);
+        assert_eq!((decoded[3].min_ts, decoded[3].max_ts), (41, 50));
     }
 }
