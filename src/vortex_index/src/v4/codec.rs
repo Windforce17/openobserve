@@ -1,7 +1,7 @@
 // Copyright 2026 OpenObserve Inc.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use arrow::{
     array::{
@@ -15,7 +15,6 @@ use arrow::{
 use bitpacking::{BitPacker, BitPacker4x};
 use memchr::memmem;
 use rapidhash::fast::GlobalState;
-use std::collections::HashMap;
 use zstd::bulk::{Compressor, Decompressor};
 
 use super::{
@@ -1081,7 +1080,9 @@ fn encode_utf8_page(
             off = off
                 .checked_add(s.len() as u32)
                 .filter(|&v| v <= i32::MAX as u32)
-                .ok_or_else(|| VixError::Writer("v4 utf8 page exceeds Arrow i32::MAX bytes".into()))?;
+                .ok_or_else(|| {
+                    VixError::Writer("v4 utf8 page exceeds Arrow i32::MAX bytes".into())
+                })?;
         }
         packed.extend_from_slice(&off.to_le_bytes());
     }
@@ -1136,7 +1137,9 @@ fn encode_binary_page(
             off = off
                 .checked_add(b.len() as u32)
                 .filter(|&v| v <= i32::MAX as u32)
-                .ok_or_else(|| VixError::Writer("v4 binary page exceeds Arrow i32::MAX bytes".into()))?;
+                .ok_or_else(|| {
+                    VixError::Writer("v4 binary page exceeds Arrow i32::MAX bytes".into())
+                })?;
         }
         packed.extend_from_slice(&off.to_le_bytes());
     }
@@ -1231,7 +1234,10 @@ pub fn decode_column_page_with_options(
         dtype.to_arrow()
     };
     if codec == PageCodec::AllNull {
-        return Ok(new_null_array(&arrow_dt, row_indices.map_or(row_count, |s| s.len())));
+        return Ok(new_null_array(
+            &arrow_dt,
+            row_indices.map_or(row_count, |s| s.len()),
+        ));
     }
     if let Some(sel) = row_indices {
         if codec == PageCodec::Constant {
@@ -1289,15 +1295,33 @@ pub fn decode_column_page_with_options(
         return decode_sparse_page(bytes, dtype, row_count, utf8_as_view, decompressor, scratch);
     }
     match dtype {
-        ColDType::Int64 | ColDType::Int32 => {
-            decode_i64_page(bytes, raw_len, codec, dtype, row_count, decompressor, scratch)
-        }
-        ColDType::UInt64 | ColDType::UInt32 => {
-            decode_u64_page(bytes, raw_len, codec, dtype, row_count, decompressor, scratch)
-        }
-        ColDType::Float64 | ColDType::Float32 => {
-            decode_f64_page(bytes, raw_len, codec, dtype, row_count, decompressor, scratch)
-        }
+        ColDType::Int64 | ColDType::Int32 => decode_i64_page(
+            bytes,
+            raw_len,
+            codec,
+            dtype,
+            row_count,
+            decompressor,
+            scratch,
+        ),
+        ColDType::UInt64 | ColDType::UInt32 => decode_u64_page(
+            bytes,
+            raw_len,
+            codec,
+            dtype,
+            row_count,
+            decompressor,
+            scratch,
+        ),
+        ColDType::Float64 | ColDType::Float32 => decode_f64_page(
+            bytes,
+            raw_len,
+            codec,
+            dtype,
+            row_count,
+            decompressor,
+            scratch,
+        ),
         ColDType::Boolean => decode_bool_page(bytes, codec, row_count),
         ColDType::Utf8 => {
             if utf8_as_view {
@@ -1440,7 +1464,11 @@ fn try_decode_constant_selected(
     }
 }
 
-fn build_const_string_array(s: &str, row_count: usize, nulls: Option<NullBuffer>) -> Result<StringArray> {
+fn build_const_string_array(
+    s: &str,
+    row_count: usize,
+    nulls: Option<NullBuffer>,
+) -> Result<StringArray> {
     let s_bytes = s.as_bytes();
     let slen = s_bytes.len();
     let total_bytes = slen.saturating_mul(row_count);
@@ -1470,7 +1498,8 @@ fn build_const_string_array(s: &str, row_count: usize, nulls: Option<NullBuffer>
             offsets.push(off);
         }
     }
-    // SAFETY: `data` repeats valid UTF-8 `&str` bytes and `offsets` are monotonic within `data.len()`.
+    // SAFETY: `data` repeats valid UTF-8 `&str` bytes and `offsets` are monotonic within
+    // `data.len()`.
     Ok(unsafe {
         StringArray::new_unchecked(
             OffsetBuffer::new_unchecked(ScalarBuffer::from(offsets)),
@@ -1516,7 +1545,9 @@ fn decode_sparse_page(
     let mut take_idx = vec![None; row_count];
     for (dense_i, &pos) in positions.iter().enumerate() {
         if pos >= row_count {
-            return Err(VixError::Malformed("v4 sparse position out of range".into()));
+            return Err(VixError::Malformed(
+                "v4 sparse position out of range".into(),
+            ));
         }
         take_idx[pos] = Some(dense_i as u32);
     }
@@ -1599,7 +1630,10 @@ fn decode_i64_page(
             );
             pos += 8;
             let offsets = bitunpack_u32_slice(bytes, row_count, &mut pos)?;
-            let vals = offsets.into_iter().map(|d| base.wrapping_add(i64::from(d))).collect();
+            let vals = offsets
+                .into_iter()
+                .map(|d| base.wrapping_add(i64::from(d)))
+                .collect();
             (nulls, vals)
         }
         PageCodec::Plain | PageCodec::Zstd1Plain => {
@@ -1666,7 +1700,10 @@ fn decode_u64_page(
             );
             pos += 8;
             let offsets = bitunpack_u32_slice(bytes, row_count, &mut pos)?;
-            let vals = offsets.into_iter().map(|d| base.wrapping_add(u64::from(d))).collect();
+            let vals = offsets
+                .into_iter()
+                .map(|d| base.wrapping_add(u64::from(d)))
+                .collect();
             (nulls, vals)
         }
         PageCodec::Plain | PageCodec::Zstd1Plain => {
@@ -2120,9 +2157,8 @@ fn decode_binary_page(
     let mut offsets = Vec::with_capacity(row_count + 1);
     for c in off_slice.chunks_exact(4) {
         let v = u32::from_le_bytes(c.try_into().unwrap());
-        let v_i32 = i32::try_from(v).map_err(|_| {
-            VixError::Malformed("v4 binary offset exceeds i32::MAX".into())
-        })?;
+        let v_i32 = i32::try_from(v)
+            .map_err(|_| VixError::Malformed("v4 binary offset exceeds i32::MAX".into()))?;
         offsets.push(v_i32);
     }
     pos += off_bytes;
@@ -2140,6 +2176,299 @@ fn decode_binary_page(
         )
     };
     Ok(Arc::new(arr))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decompress_zstd_page_into(
+    bytes: &[u8],
+    raw_len: u32,
+    decompressor: &mut Decompressor<'_>,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    decompress_zstd_into(bytes, raw_len, decompressor, out)
+}
+
+pub(crate) fn match_dict_view_substring(
+    view: &DictPageView,
+    needle: &[u8],
+    case_insensitive: bool,
+    active_mask: Option<&[bool]>,
+) -> StringPageMatch {
+    let needle_unicode_lower: Option<String> = if case_insensitive {
+        std::str::from_utf8(needle).ok().map(str::to_lowercase)
+    } else {
+        None
+    };
+    let mut rows = if needle.is_empty() {
+        view.matching_rows(|_| true)
+    } else {
+        view.matching_rows(|s| {
+            contains_bytes(
+                s.as_bytes(),
+                needle,
+                case_insensitive,
+                needle_unicode_lower.as_deref(),
+            )
+        })
+    };
+    if let Some(m) = active_mask {
+        rows.retain(|&r| m[r as usize]);
+    }
+    if rows.is_empty() {
+        StringPageMatch::None
+    } else {
+        StringPageMatch::Rows(rows)
+    }
+}
+
+pub(crate) fn match_dict_view_regex(
+    view: &DictPageView,
+    regex: &regex::Regex,
+    negated: bool,
+    active_mask: Option<&[bool]>,
+) -> StringPageMatch {
+    let mut rows = view.matching_rows(|s| regex.is_match(s) != negated);
+    if let Some(m) = active_mask {
+        rows.retain(|&r| m[r as usize]);
+    }
+    if rows.is_empty() {
+        StringPageMatch::None
+    } else {
+        StringPageMatch::Rows(rows)
+    }
+}
+
+pub(crate) fn match_zstd1_utf8_decompressed(
+    decompressed: &[u8],
+    row_count: usize,
+    needle: &[u8],
+    case_insensitive: bool,
+    active_mask: Option<&[bool]>,
+) -> Result<StringPageMatch> {
+    let needle_unicode_lower: Option<String> = if case_insensitive {
+        std::str::from_utf8(needle).ok().map(str::to_lowercase)
+    } else {
+        None
+    };
+    let mut pos = 0usize;
+    let nulls = decode_validity(decompressed, row_count, &mut pos)?;
+    if needle.is_empty() {
+        let rows: Vec<u32> = match nulls {
+            None => match active_mask {
+                None => (0..row_count as u32).collect(),
+                Some(m) => (0..row_count).filter(|&i| m[i]).map(|i| i as u32).collect(),
+            },
+            Some(nb) => (0..row_count)
+                .filter(|&i| active_mask.is_none_or(|m| m[i]) && nb.is_valid(i))
+                .map(|i| i as u32)
+                .collect(),
+        };
+        return Ok(if rows.is_empty() {
+            StringPageMatch::None
+        } else {
+            StringPageMatch::Rows(rows)
+        });
+    }
+    let off_bytes = (row_count + 1) * 4;
+    if decompressed.len() < pos + off_bytes {
+        return Err(VixError::Malformed(
+            "v4 zstd1 utf8 offsets truncated".into(),
+        ));
+    }
+    let off_start = pos;
+    let data_start = pos + off_bytes;
+    let data = &decompressed[data_start..];
+    let off_slice = &decompressed[off_start..data_start];
+    let get_off = |r: usize| -> usize {
+        u32::from_le_bytes(off_slice[r * 4..(r + 1) * 4].try_into().unwrap()) as usize
+    };
+
+    if !case_insensitive {
+        let finder = memmem::Finder::new(needle);
+        if let Some(m) = active_mask {
+            let active_cnt = m.iter().filter(|&&b| b).count();
+            if active_cnt == 0 {
+                return Ok(StringPageMatch::None);
+            }
+            if active_cnt * 8 <= row_count {
+                let mut rows = Vec::new();
+                for (r, &active) in m.iter().enumerate() {
+                    if !active || nulls.as_ref().is_some_and(|nb| nb.is_null(r)) {
+                        continue;
+                    }
+                    let s = get_off(r);
+                    let e = get_off(r + 1);
+                    if finder.find(&data[s..e]).is_some() {
+                        rows.push(r as u32);
+                    }
+                }
+                return Ok(if rows.is_empty() {
+                    StringPageMatch::None
+                } else {
+                    StringPageMatch::Rows(rows)
+                });
+            }
+        }
+        let Some(mut hit_pos) = finder.find(data) else {
+            return Ok(StringPageMatch::None);
+        };
+        let mut rows = Vec::new();
+        let mut cur_row = 0usize;
+        loop {
+            let mut lo = cur_row;
+            let mut hi = row_count;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if get_off(mid + 1) <= hit_pos {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if lo >= row_count {
+                break;
+            }
+            let row_start = get_off(lo);
+            let row_end = get_off(lo + 1);
+            if hit_pos >= row_start && hit_pos + needle.len() <= row_end {
+                if active_mask.is_none_or(|m| m[lo])
+                    && nulls.as_ref().is_none_or(|nb| nb.is_valid(lo))
+                {
+                    rows.push(lo as u32);
+                }
+                cur_row = lo + 1;
+                if row_end >= data.len() {
+                    break;
+                }
+                match finder.find(&data[row_end..]) {
+                    Some(rel) => hit_pos = row_end + rel,
+                    None => break,
+                }
+            } else {
+                let next_start = hit_pos + 1;
+                if next_start >= data.len() {
+                    break;
+                }
+                match finder.find(&data[next_start..]) {
+                    Some(rel) => hit_pos = next_start + rel,
+                    None => break,
+                }
+            }
+        }
+        Ok(if rows.is_empty() {
+            StringPageMatch::None
+        } else {
+            StringPageMatch::Rows(rows)
+        })
+    } else {
+        let needle_is_ascii = needle.is_ascii();
+        let needle_lower: Vec<u8> = needle.iter().map(u8::to_ascii_lowercase).collect();
+        let mut rows = Vec::new();
+        for r in 0..row_count {
+            if active_mask.is_some_and(|m| !m[r]) || nulls.as_ref().is_some_and(|nb| nb.is_null(r))
+            {
+                continue;
+            }
+            let s = get_off(r);
+            let e = get_off(r + 1);
+            let cell = &data[s..e];
+            let hit = if needle_is_ascii && cell.is_ascii() {
+                contains_ascii_ci(cell, &needle_lower)
+            } else if let (Ok(cell_str), Some(nl_str)) =
+                (std::str::from_utf8(cell), needle_unicode_lower.as_deref())
+            {
+                cell_str.to_lowercase().contains(nl_str)
+            } else {
+                contains_ascii_ci(cell, &needle_lower)
+            };
+            if hit {
+                rows.push(r as u32);
+            }
+        }
+        Ok(if rows.is_empty() {
+            StringPageMatch::None
+        } else {
+            StringPageMatch::Rows(rows)
+        })
+    }
+}
+
+pub(crate) fn match_zstd1_utf8_regex_decompressed(
+    decompressed: &[u8],
+    row_count: usize,
+    regex: &regex::Regex,
+    negated: bool,
+    active_mask: Option<&[bool]>,
+) -> Result<StringPageMatch> {
+    if active_mask.is_some_and(|m| !m.iter().any(|&b| b)) {
+        return Ok(StringPageMatch::None);
+    }
+    let mut pos = 0usize;
+    let nulls = decode_validity(decompressed, row_count, &mut pos)?;
+    let off_bytes = (row_count + 1) * 4;
+    if decompressed.len() < pos + off_bytes {
+        return Err(VixError::Malformed(
+            "v4 zstd1 utf8 offsets truncated".into(),
+        ));
+    }
+    let off_start = pos;
+    let data_start = pos + off_bytes;
+    let data = &decompressed[data_start..];
+    let off_slice = &decompressed[off_start..data_start];
+    let mut rows = Vec::new();
+    for r in 0..row_count {
+        if active_mask.is_some_and(|m| !m[r]) || nulls.as_ref().is_some_and(|nb| nb.is_null(r)) {
+            continue;
+        }
+        let s = u32::from_le_bytes(off_slice[r * 4..(r + 1) * 4].try_into().unwrap()) as usize;
+        let e =
+            u32::from_le_bytes(off_slice[(r + 1) * 4..(r + 2) * 4].try_into().unwrap()) as usize;
+        if let Ok(cell_str) = std::str::from_utf8(&data[s..e])
+            && regex.is_match(cell_str) != negated
+        {
+            rows.push(r as u32);
+        }
+    }
+    Ok(if rows.is_empty() {
+        StringPageMatch::None
+    } else {
+        StringPageMatch::Rows(rows)
+    })
+}
+
+pub(crate) fn eval_zstd1_utf8_decompressed_pred(
+    decompressed: &[u8],
+    row_count: usize,
+    active: &[bool],
+    out: &mut [bool],
+    mut pred: impl FnMut(&str) -> bool,
+) -> Result<()> {
+    let mut pos = 0usize;
+    let nulls = decode_validity(decompressed, row_count, &mut pos)?;
+    let off_bytes = (row_count + 1) * 4;
+    if decompressed.len() < pos + off_bytes {
+        return Err(VixError::Malformed(
+            "v4 zstd1 utf8 offsets truncated".into(),
+        ));
+    }
+    let off_start = pos;
+    let data_start = pos + off_bytes;
+    let data = &decompressed[data_start..];
+    let off_slice = &decompressed[off_start..data_start];
+    for (r, slot) in out.iter_mut().enumerate().take(row_count) {
+        if !active[r] || nulls.as_ref().is_some_and(|nb| nb.is_null(r)) {
+            continue;
+        }
+        let s = u32::from_le_bytes(off_slice[r * 4..(r + 1) * 4].try_into().unwrap()) as usize;
+        let e =
+            u32::from_le_bytes(off_slice[(r + 1) * 4..(r + 2) * 4].try_into().unwrap()) as usize;
+        let cell = std::str::from_utf8(&data[s..e])
+            .map_err(|err| VixError::Malformed(format!("v4 zstd1 utf8 invalid: {err}")))?;
+        if pred(cell) {
+            *slot = true;
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2178,7 +2507,12 @@ pub fn match_utf8_page_simd_masked(
             let matched = if needle.is_empty() {
                 true
             } else {
-                contains_bytes(val, needle, case_insensitive, needle_unicode_lower.as_deref())
+                contains_bytes(
+                    val,
+                    needle,
+                    case_insensitive,
+                    needle_unicode_lower.as_deref(),
+                )
             };
             if !matched {
                 return Ok(StringPageMatch::None);
@@ -2186,10 +2520,7 @@ pub fn match_utf8_page_simd_masked(
             let rows: Vec<u32> = match nulls {
                 None => match active_mask {
                     None => (0..row_count as u32).collect(),
-                    Some(m) => (0..row_count)
-                        .filter(|&i| m[i])
-                        .map(|i| i as u32)
-                        .collect(),
+                    Some(m) => (0..row_count).filter(|&i| m[i]).map(|i| i as u32).collect(),
                 },
                 Some(nb) => (0..row_count)
                     .filter(|&i| active_mask.is_none_or(|m| m[i]) && nb.is_valid(i))
@@ -2204,172 +2535,19 @@ pub fn match_utf8_page_simd_masked(
         }
         PageCodec::DictUtf8 => {
             let view = decode_dict_utf8_view(bytes, row_count, decompressor)?;
-            let mut rows = if needle.is_empty() {
-                view.matching_rows(|_| true)
-            } else {
-                view.matching_rows(|s| {
-                    contains_bytes(
-                        s.as_bytes(),
-                        needle,
-                        case_insensitive,
-                        needle_unicode_lower.as_deref(),
-                    )
-                })
-            };
-            if let Some(m) = active_mask {
-                rows.retain(|&r| m[r as usize]);
-            }
-            Ok(if rows.is_empty() {
-                StringPageMatch::None
-            } else {
-                StringPageMatch::Rows(rows)
-            })
+            Ok(match_dict_view_substring(
+                &view,
+                needle,
+                case_insensitive,
+                active_mask,
+            ))
         }
         PageCodec::Zstd1Utf8 => {
+            if active_mask.is_some_and(|m| !m.iter().any(|&b| b)) {
+                return Ok(StringPageMatch::None);
+            }
             decompress_zstd_into(bytes, raw_len, decompressor, scratch)?;
-            let mut pos = 0usize;
-            let nulls = decode_validity(scratch, row_count, &mut pos)?;
-            if needle.is_empty() {
-                let rows: Vec<u32> = match nulls {
-                    None => match active_mask {
-                        None => (0..row_count as u32).collect(),
-                        Some(m) => (0..row_count)
-                            .filter(|&i| m[i])
-                            .map(|i| i as u32)
-                            .collect(),
-                    },
-                    Some(nb) => (0..row_count)
-                        .filter(|&i| active_mask.is_none_or(|m| m[i]) && nb.is_valid(i))
-                        .map(|i| i as u32)
-                        .collect(),
-                };
-                return Ok(if rows.is_empty() {
-                    StringPageMatch::None
-                } else {
-                    StringPageMatch::Rows(rows)
-                });
-            }
-            let off_bytes = (row_count + 1) * 4;
-            if scratch.len() < pos + off_bytes {
-                return Err(VixError::Malformed("v4 zstd1 utf8 offsets truncated".into()));
-            }
-            let off_start = pos;
-            let data_start = pos + off_bytes;
-            let data = &scratch[data_start..];
-            let off_slice = &scratch[off_start..data_start];
-            let get_off = |r: usize| -> usize {
-                u32::from_le_bytes(off_slice[r * 4..(r + 1) * 4].try_into().unwrap()) as usize
-            };
-
-            if !case_insensitive {
-                let finder = memmem::Finder::new(needle);
-                if let Some(m) = active_mask {
-                    let active_cnt = m.iter().filter(|&&b| b).count();
-                    if active_cnt == 0 {
-                        return Ok(StringPageMatch::None);
-                    }
-                    if active_cnt * 8 <= row_count {
-                        let mut rows = Vec::new();
-                        for (r, &active) in m.iter().enumerate() {
-                            if !active || nulls.as_ref().is_some_and(|nb| nb.is_null(r)) {
-                                continue;
-                            }
-                            let s = get_off(r);
-                            let e = get_off(r + 1);
-                            if finder.find(&data[s..e]).is_some() {
-                                rows.push(r as u32);
-                            }
-                        }
-                        return Ok(if rows.is_empty() {
-                            StringPageMatch::None
-                        } else {
-                            StringPageMatch::Rows(rows)
-                        });
-                    }
-                }
-                let Some(mut hit_pos) = finder.find(data) else {
-                    return Ok(StringPageMatch::None);
-                };
-                let mut rows = Vec::new();
-                let mut cur_row = 0usize;
-                loop {
-                    let mut lo = cur_row;
-                    let mut hi = row_count;
-                    while lo < hi {
-                        let mid = lo + (hi - lo) / 2;
-                        if get_off(mid + 1) <= hit_pos {
-                            lo = mid + 1;
-                        } else {
-                            hi = mid;
-                        }
-                    }
-                    if lo >= row_count {
-                        break;
-                    }
-                    let row_start = get_off(lo);
-                    let row_end = get_off(lo + 1);
-                    if hit_pos >= row_start && hit_pos + needle.len() <= row_end {
-                        if active_mask.is_none_or(|m| m[lo])
-                            && nulls.as_ref().is_none_or(|nb| nb.is_valid(lo))
-                        {
-                            rows.push(lo as u32);
-                        }
-                        cur_row = lo + 1;
-                        if row_end >= data.len() {
-                            break;
-                        }
-                        match finder.find(&data[row_end..]) {
-                            Some(rel) => hit_pos = row_end + rel,
-                            None => break,
-                        }
-                    } else {
-                        let next_start = hit_pos + 1;
-                        if next_start >= data.len() {
-                            break;
-                        }
-                        match finder.find(&data[next_start..]) {
-                            Some(rel) => hit_pos = next_start + rel,
-                            None => break,
-                        }
-                    }
-                }
-                Ok(if rows.is_empty() {
-                    StringPageMatch::None
-                } else {
-                    StringPageMatch::Rows(rows)
-                })
-            } else {
-                let needle_is_ascii = needle.is_ascii();
-                let needle_lower: Vec<u8> = needle.iter().map(u8::to_ascii_lowercase).collect();
-                let mut rows = Vec::new();
-                for r in 0..row_count {
-                    if active_mask.is_some_and(|m| !m[r])
-                        || nulls.as_ref().is_some_and(|nb| nb.is_null(r))
-                    {
-                        continue;
-                    }
-                    let s = get_off(r);
-                    let e = get_off(r + 1);
-                    let cell = &data[s..e];
-                    let hit = if needle_is_ascii && cell.is_ascii() {
-                        contains_ascii_ci(cell, &needle_lower)
-                    } else if let (Ok(cell_str), Some(nl_str)) =
-                        (std::str::from_utf8(cell), needle_unicode_lower.as_deref())
-                    {
-                        cell_str.to_lowercase().contains(nl_str)
-                    } else {
-                        contains_ascii_ci(cell, &needle_lower)
-                    };
-                    if hit {
-                        rows.push(r as u32);
-                    }
-                }
-                Ok(if rows.is_empty() {
-                    StringPageMatch::None
-                } else {
-                    StringPageMatch::Rows(rows)
-                })
-            }
+            match_zstd1_utf8_decompressed(scratch, row_count, needle, case_insensitive, active_mask)
         }
         PageCodec::Sparse => {
             if bytes.len() < 9 {
@@ -2461,10 +2639,7 @@ pub fn match_utf8_page_regex(
             let rows: Vec<u32> = match nulls {
                 None => match active_mask {
                     None => (0..row_count as u32).collect(),
-                    Some(m) => (0..row_count)
-                        .filter(|&i| m[i])
-                        .map(|i| i as u32)
-                        .collect(),
+                    Some(m) => (0..row_count).filter(|&i| m[i]).map(|i| i as u32).collect(),
                 },
                 Some(nb) => (0..row_count)
                     .filter(|&i| active_mask.is_none_or(|m| m[i]) && nb.is_valid(i))
@@ -2479,54 +2654,14 @@ pub fn match_utf8_page_regex(
         }
         PageCodec::DictUtf8 => {
             let view = decode_dict_utf8_view(bytes, row_count, decompressor)?;
-            let mut rows = view.matching_rows(|s| regex.is_match(s) != negated);
-            if let Some(m) = active_mask {
-                rows.retain(|&r| m[r as usize]);
-            }
-            Ok(if rows.is_empty() {
-                StringPageMatch::None
-            } else {
-                StringPageMatch::Rows(rows)
-            })
+            Ok(match_dict_view_regex(&view, regex, negated, active_mask))
         }
         PageCodec::Zstd1Utf8 => {
             if active_mask.is_some_and(|m| !m.iter().any(|&b| b)) {
                 return Ok(StringPageMatch::None);
             }
             decompress_zstd_into(bytes, raw_len, decompressor, scratch)?;
-            let mut pos = 0usize;
-            let nulls = decode_validity(scratch, row_count, &mut pos)?;
-            let off_bytes = (row_count + 1) * 4;
-            if scratch.len() < pos + off_bytes {
-                return Err(VixError::Malformed("v4 zstd1 utf8 offsets truncated".into()));
-            }
-            let off_start = pos;
-            let data_start = pos + off_bytes;
-            let data = &scratch[data_start..];
-            let off_slice = &scratch[off_start..data_start];
-            let mut rows = Vec::new();
-            for r in 0..row_count {
-                if active_mask.is_some_and(|m| !m[r])
-                    || nulls.as_ref().is_some_and(|nb| nb.is_null(r))
-                {
-                    continue;
-                }
-                let s = u32::from_le_bytes(off_slice[r * 4..(r + 1) * 4].try_into().unwrap())
-                    as usize;
-                let e = u32::from_le_bytes(
-                    off_slice[(r + 1) * 4..(r + 2) * 4].try_into().unwrap(),
-                ) as usize;
-                if let Ok(cell_str) = std::str::from_utf8(&data[s..e])
-                    && regex.is_match(cell_str) != negated
-                {
-                    rows.push(r as u32);
-                }
-            }
-            Ok(if rows.is_empty() {
-                StringPageMatch::None
-            } else {
-                StringPageMatch::Rows(rows)
-            })
+            match_zstd1_utf8_regex_decompressed(scratch, row_count, regex, negated, active_mask)
         }
         PageCodec::Sparse => {
             if bytes.len() < 9 {
@@ -2594,7 +2729,8 @@ fn contains_bytes(
     } else if needle.is_ascii() && haystack.is_ascii() {
         let nl: Vec<u8> = needle.iter().map(u8::to_ascii_lowercase).collect();
         contains_ascii_ci(haystack, &nl)
-    } else if let (Ok(h_str), Some(nl_str)) = (std::str::from_utf8(haystack), needle_unicode_lower) {
+    } else if let (Ok(h_str), Some(nl_str)) = (std::str::from_utf8(haystack), needle_unicode_lower)
+    {
         h_str.to_lowercase().contains(nl_str)
     } else {
         let nl: Vec<u8> = needle.iter().map(u8::to_ascii_lowercase).collect();
@@ -2690,7 +2826,9 @@ pub fn decode_source_micro_block_rows(
         }
     };
     if buf.len() < 4 {
-        return Err(VixError::Malformed("v4 source micro-block truncated".into()));
+        return Err(VixError::Malformed(
+            "v4 source micro-block truncated".into(),
+        ));
     }
     let count = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
     let dir_end = 4 + (count + 1) * 4;
@@ -2708,8 +2846,8 @@ pub fn decode_source_micro_block_rows(
             )));
         }
         let s = u32::from_le_bytes(buf[4 + r * 4..4 + (r + 1) * 4].try_into().unwrap()) as usize;
-        let e = u32::from_le_bytes(buf[4 + (r + 1) * 4..4 + (r + 2) * 4].try_into().unwrap())
-            as usize;
+        let e =
+            u32::from_le_bytes(buf[4 + (r + 1) * 4..4 + (r + 2) * 4].try_into().unwrap()) as usize;
         let slice = payload
             .get(s..e)
             .ok_or_else(|| VixError::Malformed("v4 source row range out of bounds".into()))?;
@@ -2742,7 +2880,9 @@ pub fn append_source_micro_block_all(
         }
     };
     if buf.len() < 4 {
-        return Err(VixError::Malformed("v4 source micro-block truncated".into()));
+        return Err(VixError::Malformed(
+            "v4 source micro-block truncated".into(),
+        ));
     }
     let count = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
     let dir_end = 4 + (count + 1) * 4;
@@ -2756,8 +2896,8 @@ pub fn append_source_micro_block_all(
         .map_err(|err| VixError::Malformed(format!("v4 source micro-block UTF-8: {err}")))?;
     let base_off = *out_offsets.last().unwrap_or(&0);
     for r in 0..count {
-        let e = u32::from_le_bytes(buf[4 + (r + 1) * 4..4 + (r + 2) * 4].try_into().unwrap())
-            as i32;
+        let e =
+            u32::from_le_bytes(buf[4 + (r + 1) * 4..4 + (r + 2) * 4].try_into().unwrap()) as i32;
         out_offsets.push(base_off + e);
     }
     out_data.extend_from_slice(payload);

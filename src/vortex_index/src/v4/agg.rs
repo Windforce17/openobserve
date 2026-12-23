@@ -8,8 +8,8 @@ use std::{
 };
 
 use arrow::array::{
-    Array, ArrayRef, BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array,
-    StringArray, StringViewArray, UInt32Array, UInt64Array,
+    Array, ArrayRef, BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array, StringArray,
+    StringViewArray, UInt32Array, UInt64Array,
 };
 use bytes::Bytes;
 use rapidhash::fast::GlobalState;
@@ -22,8 +22,8 @@ use super::{
     },
     meta::{ColDType, PageMeta, StatScalar},
     reader::{
-        ACTIVE_V4_SCANS, ActiveScanGuard, VixDocsV4, VixV4StrPredicate, apply_column_bound_mask,
-        page_fully_satisfies_bound,
+        ACTIVE_V4_SCANS, ActiveScanGuard, VixDocsV4, VixV4StrPredicate,
+        apply_column_bound_dict_view, apply_column_bound_mask, page_fully_satisfies_bound,
     },
 };
 use crate::{
@@ -52,7 +52,8 @@ pub struct V4GroupKeySpec {
     pub kind: V4GroupKeyKind,
 }
 
-/// Scalar type for `MIN` / `MAX` aggregates (32-bit variants require exact 32-bit physical storage).
+/// Scalar type for `MIN` / `MAX` aggregates (32-bit variants require exact 32-bit physical
+/// storage).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum V4ScalarKind {
     I64,
@@ -67,14 +68,30 @@ pub enum V4ScalarKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum V4AggExprSpec {
     CountAll,
-    CountCol { col: String },
-    SumI64 { col: String },
-    SumU64 { col: String },
-    SumF64 { col: String },
+    CountCol {
+        col: String,
+    },
+    SumI64 {
+        col: String,
+    },
+    SumU64 {
+        col: String,
+    },
+    SumF64 {
+        col: String,
+    },
     /// `AVG(col)` producing DataFusion's `(count: u64, sum: f64)` partial state.
-    AvgF64 { col: String },
-    Min { col: String, kind: V4ScalarKind },
-    Max { col: String, kind: V4ScalarKind },
+    AvgF64 {
+        col: String,
+    },
+    Min {
+        col: String,
+        kind: V4ScalarKind,
+    },
+    Max {
+        col: String,
+        kind: V4ScalarKind,
+    },
     /// `SUM(CASE WHEN col = lit THEN then_val [ELSE else_val] END)`.
     SumCaseEqStr {
         col: String,
@@ -82,8 +99,11 @@ pub enum V4AggExprSpec {
         then_val: i64,
         else_val: Option<i64>,
     },
-    /// Stream non-null numeric values cast to `f64` into `V4F64Sink` (for `__oo_shared_percentiles`).
-    CollectF64 { col: String },
+    /// Stream non-null numeric values cast to `f64` into `V4F64Sink` (for
+    /// `__oo_shared_percentiles`).
+    CollectF64 {
+        col: String,
+    },
 }
 
 impl V4AggExprSpec {
@@ -337,14 +357,17 @@ impl V4AggTable {
         let map_bytes = self.str1_non_null.capacity()
             * (std::mem::size_of::<(Arc<str>, usize)>() + 8)
             + self.gen1_map.capacity() * (std::mem::size_of::<(V4KeyVal, usize)>() + 8)
-            + self.gen2_map.capacity()
-                * (std::mem::size_of::<((V4KeyVal, V4KeyVal), usize)>() + 8);
+            + self.gen2_map.capacity() * (std::mem::size_of::<((V4KeyVal, V4KeyVal), usize)>() + 8);
         let key_vec_bytes: usize = self
             .key_cols
             .iter()
             .map(|v| v.capacity() * std::mem::size_of::<V4KeyVal>())
             .sum();
-        let agg_bytes: usize = self.agg_cols.iter().map(V4AggColState::estimated_bytes).sum();
+        let agg_bytes: usize = self
+            .agg_cols
+            .iter()
+            .map(V4AggColState::estimated_bytes)
+            .sum();
         map_bytes + key_vec_bytes + self.key_heap_bytes + agg_bytes
     }
 
@@ -868,7 +891,11 @@ impl VixDocsV4 {
 
         let n_slots = needed_col_indices.len();
         let mut slot_is_key_or_agg = vec![false; n_slots];
-        for &s in key_local_slots.iter().chain(agg_local_slots.iter()).flatten() {
+        for &s in key_local_slots
+            .iter()
+            .chain(agg_local_slots.iter())
+            .flatten()
+        {
             slot_is_key_or_agg[s] = true;
         }
         let mut slot_is_filter = vec![false; n_slots];
@@ -1007,8 +1034,8 @@ impl VixDocsV4 {
             }
         };
 
-        let mut dec =
-            Decompressor::new().map_err(|e| VixError::Malformed(format!("v4 agg zstd dec: {e}")))?;
+        let mut dec = Decompressor::new()
+            .map_err(|e| VixError::Malformed(format!("v4 agg zstd dec: {e}")))?;
         let mut scratch = Vec::with_capacity(128 * 1024);
         let mut f64_scratch: Vec<f64> = Vec::with_capacity(8192);
         let mut slot_f64_bufs: Vec<Vec<f64>> = Vec::new();
@@ -1028,6 +1055,8 @@ impl VixDocsV4 {
             let wave_len = wave.len();
             let mut wave_raw: Vec<Option<Bytes>> = vec![None; wave_len * n_slots];
             let mut wave_predecoded: Vec<Option<ArrayRef>> = vec![None; wave_len * n_slots];
+            let mut wave_predecoded_dict: Vec<Option<DictPageView>> =
+                (0..wave_len * n_slots).map(|_| None).collect();
 
             let mut phase1_keys: Vec<(usize, usize)> = Vec::new();
             let mut phase1_ranges: Vec<Range<u64>> = Vec::new();
@@ -1074,8 +1103,7 @@ impl VixDocsV4 {
                 }
             }
 
-            let mut surviving: Vec<(usize, usize, Option<Vec<u32>>)> =
-                Vec::with_capacity(wave_len);
+            let mut surviving: Vec<(usize, usize, Option<Vec<u32>>)> = Vec::with_capacity(wave_len);
             for (wi, &p) in wave.iter().enumerate() {
                 check_read_cancelled()?;
                 let row_count = meta.zones[p].row_count as usize;
@@ -1085,7 +1113,8 @@ impl VixDocsV4 {
                 let mut mask: Option<Vec<bool>> = None;
                 let mut active_sel: Option<Vec<u32>> = sel_by_page.remove(&p);
 
-                if let (Some((_, slot)), Some((ts_lo, ts_hi))) = (ts_col_slot, query.timestamp_filter)
+                if let (Some((_, slot)), Some((ts_lo, ts_hi))) =
+                    (ts_col_slot, query.timestamp_filter)
                 {
                     let z = meta.zones[p];
                     if z.ts_min < ts_lo || z.ts_max >= ts_hi {
@@ -1106,10 +1135,11 @@ impl VixDocsV4 {
                         let ts = arr.as_any().downcast_ref::<Int64Array>().ok_or_else(|| {
                             VixError::Malformed("v4 agg _timestamp not Int64".into())
                         })?;
-                        let m = mask
-                            .get_or_insert_with(|| init_mask(row_count, active_sel.as_deref()));
+                        let m =
+                            mask.get_or_insert_with(|| init_mask(row_count, active_sel.as_deref()));
                         for r in 0..row_count {
-                            if m[r] && (ts.is_null(r) || ts.value(r) < ts_lo || ts.value(r) >= ts_hi)
+                            if m[r]
+                                && (ts.is_null(r) || ts.value(r) < ts_lo || ts.value(r) >= ts_hi)
                             {
                                 m[r] = false;
                             }
@@ -1128,6 +1158,16 @@ impl VixDocsV4 {
                     let raw = wave_raw[wi * n_slots + slot].as_deref().unwrap_or(&[]);
                     let codec = PageCodec::from_u8(pm.codec)?;
                     let m = mask.get_or_insert_with(|| init_mask(row_count, active_sel.as_deref()));
+                    if meta.columns[cidx].dtype == ColDType::Utf8 && codec == PageCodec::DictUtf8 {
+                        let cache_idx = wi * n_slots + slot;
+                        if wave_predecoded_dict[cache_idx].is_none() {
+                            wave_predecoded_dict[cache_idx] =
+                                Some(decode_dict_utf8_view(raw, row_count, &mut dec)?);
+                        }
+                        let view = wave_predecoded_dict[cache_idx].as_ref().unwrap();
+                        let _ = apply_column_bound_dict_view(view, bound, m);
+                        continue;
+                    }
                     let want_arr = slot_is_key_or_agg[slot]
                         && !(meta.columns[cidx].dtype == ColDType::Utf8
                             && matches!(codec, PageCodec::DictUtf8 | PageCodec::Constant));
@@ -1162,15 +1202,25 @@ impl VixDocsV4 {
                     } else {
                         None
                     };
-                    let hit = sp.match_page(
-                        raw,
-                        pm.raw_len,
-                        codec,
-                        row_count,
-                        pass_mask,
-                        &mut dec,
-                        &mut scratch,
-                    )?;
+                    let hit = if codec == PageCodec::DictUtf8 {
+                        let cache_idx = wi * n_slots + slot;
+                        if wave_predecoded_dict[cache_idx].is_none() {
+                            wave_predecoded_dict[cache_idx] =
+                                Some(decode_dict_utf8_view(raw, row_count, &mut dec)?);
+                        }
+                        let view = wave_predecoded_dict[cache_idx].as_ref().unwrap();
+                        sp.match_dict_view(view, pass_mask)
+                    } else {
+                        sp.match_page(
+                            raw,
+                            pm.raw_len,
+                            codec,
+                            row_count,
+                            pass_mask,
+                            &mut dec,
+                            &mut scratch,
+                        )?
+                    };
                     match hit {
                         super::codec::StringPageMatch::None => {
                             active_sel = Some(Vec::new());
@@ -1206,6 +1256,9 @@ impl VixDocsV4 {
                 }
 
                 if active_sel.as_ref().is_some_and(Vec::is_empty) {
+                    for s in 0..n_slots {
+                        wave_predecoded_dict[wi * n_slots + s] = None;
+                    }
                     continue;
                 }
                 surviving.push((wi, p, active_sel));
@@ -1223,6 +1276,7 @@ impl VixDocsV4 {
                         if !slot_is_key_or_agg[slot]
                             || wave_raw[wi * n_slots + slot].is_some()
                             || wave_predecoded[wi * n_slots + slot].is_some()
+                            || wave_predecoded_dict[wi * n_slots + slot].is_some()
                         {
                             continue;
                         }
@@ -1259,6 +1313,10 @@ impl VixDocsV4 {
                     }
                     if let Some(arr) = wave_predecoded[wi * n_slots + slot].take() {
                         decoded_cols[slot] = Some(DecodedColPage::Array(arr));
+                        continue;
+                    }
+                    if let Some(view) = wave_predecoded_dict[wi * n_slots + slot].take() {
+                        decoded_cols[slot] = Some(DecodedColPage::DictUtf8(view));
                         continue;
                     }
                     let cidx = needed_col_indices[slot];
@@ -1312,8 +1370,8 @@ impl VixDocsV4 {
                 );
 
                 for (agg_idx, spec) in query.aggs.iter().enumerate() {
-                    let col_page = agg_local_slots[agg_idx]
-                        .and_then(|slot| decoded_cols[slot].as_ref());
+                    let col_page =
+                        agg_local_slots[agg_idx].and_then(|slot| decoded_cols[slot].as_ref());
                     accumulate_agg_on_page(
                         agg_idx,
                         spec,
@@ -1973,11 +2031,7 @@ fn accumulate_agg_on_page(
                             if let Some(e) = ev {
                                 let misses = surviving_rows - hits;
                                 if misses > 0 || hits == 0 {
-                                    table.add_sum_i64(
-                                        agg_idx,
-                                        *gid,
-                                        e.wrapping_mul(misses as i64),
-                                    );
+                                    table.add_sum_i64(agg_idx, *gid, e.wrapping_mul(misses as i64));
                                 }
                             }
                         }
@@ -1995,11 +2049,8 @@ fn accumulate_agg_on_page(
                                     for (r, &sc) in v.codes.iter().enumerate() {
                                         if sc == mc {
                                             let kc = key_view.codes[r];
-                                            let slot = if kc == u32::MAX {
-                                                n_dict
-                                            } else {
-                                                kc as usize
-                                            };
+                                            let slot =
+                                                if kc == u32::MAX { n_dict } else { kc as usize };
                                             local_valid[slot] += 1;
                                         }
                                     }
@@ -2009,11 +2060,8 @@ fn accumulate_agg_on_page(
                                         let ri = r as usize;
                                         if v.codes[ri] == mc {
                                             let kc = key_view.codes[ri];
-                                            let slot = if kc == u32::MAX {
-                                                n_dict
-                                            } else {
-                                                kc as usize
-                                            };
+                                            let slot =
+                                                if kc == u32::MAX { n_dict } else { kc as usize };
                                             local_valid[slot] += 1;
                                         }
                                     }
@@ -2191,12 +2239,16 @@ fn accumulate_agg_on_page(
         }
 
         V4AggExprSpec::Min { kind, .. } => {
-            accumulate_min_max(agg_idx, *kind, true, col_page, grouping, local_sel, row_count, table);
+            accumulate_min_max(
+                agg_idx, *kind, true, col_page, grouping, local_sel, row_count, table,
+            );
             Ok(())
         }
 
         V4AggExprSpec::Max { kind, .. } => {
-            accumulate_min_max(agg_idx, *kind, false, col_page, grouping, local_sel, row_count, table);
+            accumulate_min_max(
+                agg_idx, *kind, false, col_page, grouping, local_sel, row_count, table,
+            );
             Ok(())
         }
     }
@@ -2259,8 +2311,7 @@ fn accumulate_sum_i64_slice(
                 local_to_global,
                 ..
             },
-            _,
-            _,
+            ..,
         ) => {
             let n_dict = view.dict_len();
             let n_local = n_dict + 1;
@@ -2419,8 +2470,7 @@ fn accumulate_numeric_as_f64(
                         local_to_global,
                         ..
                     },
-                    _,
-                    _,
+                    ..,
                 ) => {
                     let n_dict = view.dict_len();
                     let n_local = n_dict + 1;
