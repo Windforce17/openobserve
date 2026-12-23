@@ -305,9 +305,15 @@ mod tests {
                 records_size,
             },
         );
-        let writer =
-            ingester::get_writer(0, "default", StreamType::Logs.as_str(), stream_name).await;
-        let stats = crate::ingestion::write_file(&writer, "default", stream_name, buf, false).await;
+        let stats = crate::ingestion::write_stream_file(
+            0,
+            "default",
+            StreamType::Logs,
+            stream_name,
+            buf,
+            false,
+        )
+        .await;
 
         // restore BEFORE asserting so a failed assert cannot leak the flag
         // into concurrently running tests

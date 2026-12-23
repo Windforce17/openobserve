@@ -396,16 +396,47 @@ pub fn init_functions_runtime() -> Runtime {
     crate::common::utils::functions::init_vrl_runtime()
 }
 
-pub async fn write_file(
-    writer: &Arc<ingester::Writer>,
+/// Write ingested records for `(org_id, stream_type, stream_name)`.
+///
+/// In segment WAL mode (`ingest_segment_mode == true`), appends straight to
+/// `segment_wal::global_buffer()` without touching `ingester::get_writer`
+/// (avoiding legacy WAL creation, memtable allocation, and background writer
+/// thread overhead). In legacy mode, resolves the thread-local writer and
+/// delegates to [`write_file`].
+pub async fn write_stream_file(
+    thread_id: usize,
     org_id: &str,
+    stream_type: StreamType,
     stream_name: &str,
     buf: HashMap<String, SchemaRecords>,
     fsync: bool,
 ) -> Result<RequestStats> {
-    let mut req_stats = RequestStats::default();
-    let entries = buf
-        .into_iter()
+    if config::get_config().common.ingest_segment_mode {
+        let entries = build_ingester_entries(org_id, stream_name, buf);
+        let (entries_records, entries_size) = sum_entry_stats(&entries);
+        segment_mode::append_entries(
+            segment_wal::global_buffer(),
+            org_id,
+            stream_type,
+            stream_name,
+            &entries,
+        )?;
+        return Ok(RequestStats {
+            size: entries_size as f64 / SIZE_IN_MB,
+            records: entries_records as i64,
+            ..Default::default()
+        });
+    }
+    let writer = ingester::get_writer(thread_id, org_id, stream_type.as_str(), stream_name).await;
+    write_file(&writer, org_id, stream_name, buf, fsync).await
+}
+
+fn build_ingester_entries(
+    org_id: &str,
+    stream_name: &str,
+    buf: HashMap<String, SchemaRecords>,
+) -> Vec<ingester::Entry> {
+    buf.into_iter()
         .filter_map(|(hour_key, entry)| {
             if entry.records.is_empty() {
                 None
@@ -422,13 +453,28 @@ pub async fn write_file(
                 })
             }
         })
-        .collect::<Vec<_>>();
-    let (entries_records, entries_size) = entries
+        .collect()
+}
+
+fn sum_entry_stats(entries: &[ingester::Entry]) -> (usize, usize) {
+    entries
         .iter()
         .map(|entry| (entry.data.len(), entry.data_size))
         .fold((0, 0), |(acc_records, acc_size), (records, size)| {
             (acc_records + records, acc_size + size)
-        });
+        })
+}
+
+pub async fn write_file(
+    writer: &Arc<ingester::Writer>,
+    org_id: &str,
+    stream_name: &str,
+    buf: HashMap<String, SchemaRecords>,
+    fsync: bool,
+) -> Result<RequestStats> {
+    let mut req_stats = RequestStats::default();
+    let entries = build_ingester_entries(org_id, stream_name, buf);
+    let (entries_records, entries_size) = sum_entry_stats(&entries);
     if config::get_config().common.ingest_segment_mode {
         // S3-first ingest (DESIGN-SEGMENT-WAL.md): the same arrow conversion
         // as the legacy writer, but the batches go to the in-process segment

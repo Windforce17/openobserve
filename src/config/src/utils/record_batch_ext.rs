@@ -13,7 +13,10 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-use std::sync::Arc;
+use std::{
+    cell::RefCell,
+    sync::{Arc, Weak},
+};
 
 use arrow::{
     array::{
@@ -954,6 +957,378 @@ pub fn sort_record_batch_by_column(
     RecordBatch::try_new(schema, sorted_columns?).map_err(|e| e.into())
 }
 
+#[cfg(feature = "gxhash")]
+type FieldIndexMap = HashMap<Box<str>, usize, gxhash::GxBuildHasher>;
+#[cfg(not(feature = "gxhash"))]
+type FieldIndexMap = HashMap<Box<str>, usize>;
+
+struct CachedSchemaIndex {
+    weak: Weak<Schema>,
+    fields: FieldIndexMap,
+    ts_idx: Option<usize>,
+}
+
+thread_local! {
+    static SCHEMA_INDEX_CACHE: RefCell<Vec<CachedSchemaIndex>> = const { RefCell::new(Vec::new()) };
+}
+
+const SCHEMA_INDEX_CACHE_CAP: usize = 8;
+
+#[inline]
+fn with_schema_field_index<R>(
+    schema: &Arc<Schema>,
+    f: impl FnOnce(&FieldIndexMap, Option<usize>) -> R,
+) -> R {
+    let target_ptr = Arc::as_ptr(schema);
+    SCHEMA_INDEX_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(pos) = cache
+            .iter()
+            .position(|e| std::ptr::eq(e.weak.as_ptr(), target_ptr) && e.weak.strong_count() > 0)
+        {
+            if pos > 0 {
+                let entry = cache.remove(pos);
+                cache.insert(0, entry);
+            }
+            let entry = &cache[0];
+            return f(&entry.fields, entry.ts_idx);
+        }
+        let mut map =
+            FieldIndexMap::with_capacity_and_hasher(schema.fields().len(), Default::default());
+        let mut ts_idx = None;
+        for (idx, field) in schema.fields().iter().enumerate() {
+            let name = field.name().as_str();
+            if name == TIMESTAMP_COL_NAME {
+                ts_idx = Some(idx);
+            }
+            map.insert(Box::from(name), idx);
+        }
+        if cache.len() >= SCHEMA_INDEX_CACHE_CAP {
+            cache.pop();
+        }
+        cache.insert(
+            0,
+            CachedSchemaIndex {
+                weak: Arc::downgrade(schema),
+                fields: map,
+                ts_idx,
+            },
+        );
+        let entry = &cache[0];
+        f(&entry.fields, entry.ts_idx)
+    })
+}
+
+enum TypedBuilder {
+    Utf8(StringBuilder),
+    Utf8View(StringViewBuilder),
+    LargeUtf8(LargeStringBuilder),
+    Int64(Int64Builder),
+    UInt64(UInt64Builder),
+    Float64(Float64Builder),
+    Boolean(BooleanBuilder),
+    Binary(BinaryBuilder),
+    Null(NullBuilder),
+    Other(Box<dyn ArrayBuilder>),
+}
+
+impl TypedBuilder {
+    #[inline]
+    fn new(data_type: &DataType, records_len: usize) -> Self {
+        match data_type {
+            DataType::Utf8 => Self::Utf8(StringBuilder::with_capacity(
+                records_len,
+                records_len.saturating_mul(24).max(1024),
+            )),
+            DataType::Utf8View => Self::Utf8View(StringViewBuilder::with_capacity(records_len)),
+            DataType::LargeUtf8 => Self::LargeUtf8(LargeStringBuilder::with_capacity(
+                records_len,
+                records_len.saturating_mul(24).max(1024),
+            )),
+            DataType::Int64 => Self::Int64(Int64Builder::with_capacity(records_len)),
+            DataType::UInt64 => Self::UInt64(UInt64Builder::with_capacity(records_len)),
+            DataType::Float64 => Self::Float64(Float64Builder::with_capacity(records_len)),
+            DataType::Boolean => Self::Boolean(BooleanBuilder::with_capacity(records_len)),
+            DataType::Binary => Self::Binary(BinaryBuilder::with_capacity(
+                records_len,
+                records_len.saturating_mul(16).max(1024),
+            )),
+            DataType::Null => Self::Null(NullBuilder::new()),
+            other => Self::Other(make_builder(other, records_len)),
+        }
+    }
+
+    #[inline(always)]
+    fn append_null(&mut self) {
+        match self {
+            Self::Utf8(b) => b.append_null(),
+            Self::Utf8View(b) => b.append_null(),
+            Self::LargeUtf8(b) => b.append_null(),
+            Self::Int64(b) => b.append_null(),
+            Self::UInt64(b) => b.append_null(),
+            Self::Float64(b) => b.append_null(),
+            Self::Boolean(b) => b.append_null(),
+            Self::Binary(b) => b.append_null(),
+            Self::Null(b) => b.append_null(),
+            Self::Other(_) => {}
+        }
+    }
+
+    #[inline]
+    fn append_nulls(&mut self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        match self {
+            Self::Utf8(b) => {
+                for _ in 0..n {
+                    b.append_null();
+                }
+            }
+            Self::Utf8View(b) => {
+                for _ in 0..n {
+                    b.append_null();
+                }
+            }
+            Self::LargeUtf8(b) => {
+                for _ in 0..n {
+                    b.append_null();
+                }
+            }
+            Self::Int64(b) => b.append_nulls(n),
+            Self::UInt64(b) => b.append_nulls(n),
+            Self::Float64(b) => b.append_nulls(n),
+            Self::Boolean(b) => b.append_nulls(n),
+            Self::Binary(b) => {
+                for _ in 0..n {
+                    b.append_null();
+                }
+            }
+            Self::Null(b) => b.append_nulls(n),
+            Self::Other(_) => {}
+        }
+    }
+
+    #[inline(always)]
+    fn append_json_value(&mut self, value: &serde_json::Value) -> Result<(), ArrowError> {
+        use serde_json::Value;
+        if value.is_null() {
+            self.append_null();
+            return Ok(());
+        }
+        match self {
+            Self::Utf8(b) => {
+                match value {
+                    Value::String(s) => b.append_value(s.as_str()),
+                    Value::Number(n) => {
+                        if let Some(i) = n.as_i64() {
+                            let mut buf = itoa::Buffer::new();
+                            b.append_value(buf.format(i));
+                        } else if let Some(u) = n.as_u64() {
+                            let mut buf = itoa::Buffer::new();
+                            b.append_value(buf.format(u));
+                        } else if let Some(f) = n.as_f64() {
+                            let mut buf = ryu::Buffer::new();
+                            b.append_value(buf.format(f));
+                        } else {
+                            b.append_value("");
+                        }
+                    }
+                    Value::Bool(bo) => b.append_value(if *bo { "true" } else { "false" }),
+                    _ => b.append_value(""),
+                }
+                Ok(())
+            }
+            Self::Utf8View(b) => {
+                match value {
+                    Value::String(s) => b.append_value(s.as_str()),
+                    Value::Number(n) => {
+                        if let Some(i) = n.as_i64() {
+                            let mut buf = itoa::Buffer::new();
+                            b.append_value(buf.format(i));
+                        } else if let Some(u) = n.as_u64() {
+                            let mut buf = itoa::Buffer::new();
+                            b.append_value(buf.format(u));
+                        } else if let Some(f) = n.as_f64() {
+                            let mut buf = ryu::Buffer::new();
+                            b.append_value(buf.format(f));
+                        } else {
+                            b.append_value("");
+                        }
+                    }
+                    Value::Bool(bo) => b.append_value(if *bo { "true" } else { "false" }),
+                    _ => b.append_value(""),
+                }
+                Ok(())
+            }
+            Self::LargeUtf8(b) => {
+                match value {
+                    Value::String(s) => b.append_value(s.as_str()),
+                    Value::Number(n) => {
+                        if let Some(i) = n.as_i64() {
+                            let mut buf = itoa::Buffer::new();
+                            b.append_value(buf.format(i));
+                        } else if let Some(u) = n.as_u64() {
+                            let mut buf = itoa::Buffer::new();
+                            b.append_value(buf.format(u));
+                        } else if let Some(f) = n.as_f64() {
+                            let mut buf = ryu::Buffer::new();
+                            b.append_value(buf.format(f));
+                        } else {
+                            b.append_value("");
+                        }
+                    }
+                    Value::Bool(bo) => b.append_value(if *bo { "true" } else { "false" }),
+                    _ => b.append_value(""),
+                }
+                Ok(())
+            }
+            Self::Int64(b) => {
+                let val = match value {
+                    Value::Number(n) => {
+                        if let Some(i) = n.as_i64() {
+                            i
+                        } else if let Some(u) = n.as_u64() {
+                            u as i64
+                        } else {
+                            n.as_f64().unwrap_or(0.0) as i64
+                        }
+                    }
+                    Value::String(s) => s.parse::<i64>().unwrap_or(0),
+                    Value::Bool(bo) if *bo => 1,
+                    _ => 0,
+                };
+                b.append_value(val);
+                Ok(())
+            }
+            Self::UInt64(b) => {
+                let val = match value {
+                    Value::Number(n) => {
+                        if let Some(u) = n.as_u64() {
+                            u
+                        } else if let Some(i) = n.as_i64() {
+                            i as u64
+                        } else {
+                            n.as_f64().unwrap_or(0.0) as u64
+                        }
+                    }
+                    Value::String(s) => s.parse::<u64>().unwrap_or(0),
+                    Value::Bool(bo) if *bo => 1,
+                    _ => 0,
+                };
+                b.append_value(val);
+                Ok(())
+            }
+            Self::Float64(b) => {
+                let val = match value {
+                    Value::Number(n) => n.as_f64().unwrap_or(0.0),
+                    Value::String(s) => s.parse::<f64>().unwrap_or(0.0),
+                    Value::Bool(bo) if *bo => 1.0,
+                    _ => 0.0,
+                };
+                b.append_value(val);
+                Ok(())
+            }
+            Self::Boolean(b) => {
+                let val = match value {
+                    Value::Bool(bo) => *bo,
+                    Value::Number(n) => n.as_f64().unwrap_or(0.0) > 0.0,
+                    Value::String(s) => s.parse::<bool>().unwrap_or(false),
+                    _ => false,
+                };
+                b.append_value(val);
+                Ok(())
+            }
+            Self::Binary(b) => {
+                if let Value::String(s) = value {
+                    let bin_data = hex::decode(s).map_err(|_| {
+                        ArrowError::SchemaError(
+                            "Cannot convert to [DataType::Binary] from non-hex string value"
+                                .to_string(),
+                        )
+                    })?;
+                    b.append_value(bin_data);
+                } else {
+                    return Err(ArrowError::SchemaError(
+                        "Cannot convert to [DataType::Binary] from non-string value".to_string(),
+                    ));
+                }
+                Ok(())
+            }
+            Self::Null(b) => {
+                b.append_null();
+                Ok(())
+            }
+            Self::Other(_) => Err(ArrowError::SchemaError(
+                "Cannot convert json to RecordBatch from non-basic type value".to_string(),
+            )),
+        }
+    }
+
+    #[inline]
+    fn finish(self) -> ArrayRef {
+        match self {
+            Self::Utf8(mut b) => Arc::new(b.finish()),
+            Self::Utf8View(mut b) => Arc::new(b.finish()),
+            Self::LargeUtf8(mut b) => Arc::new(b.finish()),
+            Self::Int64(mut b) => Arc::new(b.finish()),
+            Self::UInt64(mut b) => Arc::new(b.finish()),
+            Self::Float64(mut b) => Arc::new(b.finish()),
+            Self::Boolean(mut b) => Arc::new(b.finish()),
+            Self::Binary(mut b) => Arc::new(b.finish()),
+            Self::Null(mut b) => Arc::new(b.finish()),
+            Self::Other(mut b) => b.finish(),
+        }
+    }
+}
+
+/// Single-pass JSON-to-Arrow builder driver shared by both full-width and
+/// narrow-present conversions. Returns `(slot_of_field, slots, built_arrays)`.
+fn build_present_columns_single_pass(
+    schema: &Schema,
+    field_indices: &FieldIndexMap,
+    data: &[Arc<serde_json::Value>],
+) -> Result<(Vec<u32>, Vec<usize>, Vec<ArrayRef>), ArrowError> {
+    let records_len = data.len();
+    let num_fields = schema.fields().len();
+    let mut slot_of_field: Vec<u32> = vec![u32::MAX; num_fields];
+    let mut slots: Vec<usize> = Vec::with_capacity(num_fields.min(64));
+    let mut builders: Vec<TypedBuilder> = Vec::with_capacity(num_fields.min(64));
+    let mut last_seen_row: Vec<usize> = Vec::with_capacity(num_fields.min(64));
+
+    for (row_idx, record) in data.iter().enumerate() {
+        let obj = record
+            .as_object()
+            .ok_or_else(|| ArrowError::SchemaError("Expected JSON object".to_string()))?;
+        for (key, value) in obj.iter() {
+            if let Some(&idx) = field_indices.get(key.as_str()) {
+                let mut slot = slot_of_field[idx] as usize;
+                if slot == u32::MAX as usize {
+                    slot = builders.len();
+                    slot_of_field[idx] = slot as u32;
+                    slots.push(idx);
+                    let mut b = TypedBuilder::new(schema.field(idx).data_type(), records_len);
+                    if row_idx > 0 {
+                        b.append_nulls(row_idx);
+                    }
+                    builders.push(b);
+                    last_seen_row.push(usize::MAX);
+                }
+                last_seen_row[slot] = row_idx;
+                builders[slot].append_json_value(value)?;
+            }
+        }
+        for slot in 0..builders.len() {
+            if last_seen_row[slot] != row_idx {
+                builders[slot].append_null();
+            }
+        }
+    }
+
+    let built: Vec<ArrayRef> = builders.into_iter().map(TypedBuilder::finish).collect();
+    Ok((slot_of_field, slots, built))
+}
+
 pub fn convert_json_to_record_batch(
     schema: &Arc<Schema>,
     data: &[Arc<serde_json::Value>],
@@ -964,80 +1339,15 @@ pub fn convert_json_to_record_batch(
 
     let records_len = data.len();
     let num_fields = schema.fields().len();
+    let (slot_of_field, _slots, built) = with_schema_field_index(schema, |field_indices, _| {
+        build_present_columns_single_pass(schema, field_indices, data)
+    })?;
 
-    // Field name -> schema index (amortize lookup cost)
-    let field_indices: HashMap<&str, usize> = schema
-        .fields()
-        .iter()
-        .enumerate()
-        .map(|(idx, f)| (f.name().as_str(), idx))
-        .collect();
-
-    // PASS 1: find the schema fields this data actually carries. Stream
-    // schemas grow to thousands of union fields while any one batch carries
-    // a few dozen, so everything O(schema_width x rows) — builders, per-row
-    // null appends, per-row bitmaps — is the ingest hot path. Only present
-    // fields get builders and per-row work; every absent field becomes one
-    // SHARED null column at assembly.
-    let mut slot_of_field: Vec<usize> = vec![usize::MAX; num_fields];
-    let mut slots: Vec<usize> = Vec::new(); // builder slot -> schema index
-    for record in data.iter() {
-        let obj = record
-            .as_object()
-            .ok_or_else(|| ArrowError::SchemaError("Expected JSON object".to_string()))?;
-        for key in obj.keys() {
-            if let Some(&idx) = field_indices.get(key.as_str())
-                && slot_of_field[idx] == usize::MAX
-            {
-                slot_of_field[idx] = slots.len();
-                slots.push(idx);
-            }
-        }
-    }
-
-    let mut builders: Vec<Box<dyn ArrayBuilder>> = slots
-        .iter()
-        .map(|&idx| make_builder(schema.field(idx).data_type(), records_len))
-        .collect();
-    let data_types: Vec<&DataType> = slots
-        .iter()
-        .map(|&idx| schema.field(idx).data_type())
-        .collect();
-
-    // PASS 2: append values per row; nulls only for the batch-present
-    // fields the row lacks (row_seen is reused, not reallocated per row).
-    let mut row_seen = vec![false; slots.len()];
-    for record in data.iter() {
-        let obj = record
-            .as_object()
-            .expect("validated as JSON objects in pass 1");
-        row_seen.fill(false);
-        for (key, value) in obj.iter() {
-            if let Some(&idx) = field_indices.get(key.as_str()) {
-                let slot = slot_of_field[idx];
-                row_seen[slot] = true;
-                append_value_optimized(&mut builders[slot], data_types[slot], value)?;
-            }
-        }
-        for (slot, seen) in row_seen.iter().enumerate() {
-            if !seen {
-                append_null_optimized(&mut builders[slot], data_types[slot]);
-            }
-        }
-    }
-
-    // Assemble in schema order: present fields from their builders, absent
-    // fields as null columns SHARED per data type — one allocation per
-    // (type, len), Arc-cloned across every absent column of that type.
-    let built: Vec<ArrayRef> = builders
-        .into_iter()
-        .map(|mut builder| builder.finish())
-        .collect();
     let mut null_cache: HashMap<&DataType, ArrayRef> = HashMap::new();
     let mut cols: Vec<ArrayRef> = Vec::with_capacity(num_fields);
     for (idx, field) in schema.fields().iter().enumerate() {
-        let slot = slot_of_field[idx];
-        if slot != usize::MAX {
+        let slot = slot_of_field[idx] as usize;
+        if slot != u32::MAX as usize {
             cols.push(Arc::clone(&built[slot]));
         } else {
             let col = null_cache
@@ -1061,349 +1371,45 @@ pub fn convert_json_to_record_batch_present(
     schema: &Arc<Schema>,
     data: &[Arc<serde_json::Value>],
 ) -> Result<RecordBatch, ArrowError> {
-    let num_fields = schema.fields().len();
-
-    let field_indices: HashMap<&str, usize> = schema
-        .fields()
-        .iter()
-        .enumerate()
-        .map(|(idx, f)| (f.name().as_str(), idx))
-        .collect();
-
-    // present schema indices, in stream-schema order
-    let mut present = vec![false; num_fields];
-    if let Some(&ts_idx) = field_indices.get(TIMESTAMP_COL_NAME) {
-        present[ts_idx] = true; // batch identity column, always kept
-    }
-    for record in data.iter() {
-        let obj = record
-            .as_object()
-            .ok_or_else(|| ArrowError::SchemaError("Expected JSON object".to_string()))?;
-        for key in obj.keys() {
-            if let Some(&idx) = field_indices.get(key.as_str()) {
-                present[idx] = true;
-            }
-        }
-    }
-    let narrow_fields: Vec<usize> = (0..num_fields).filter(|&i| present[i]).collect();
-    let narrow_schema = Arc::new(Schema::new(
-        narrow_fields
-            .iter()
-            .map(|&i| schema.field(i).clone())
-            .collect::<Vec<_>>(),
-    ));
     if data.is_empty() {
+        let ts_idx = with_schema_field_index(schema, |_, ts| ts);
+        let narrow_schema = match ts_idx {
+            Some(idx) => Arc::new(Schema::new(vec![schema.field(idx).clone()])),
+            None => Arc::new(Schema::empty()),
+        };
         return Ok(RecordBatch::new_empty(narrow_schema));
     }
 
     let records_len = data.len();
-    let mut slot_of_field: Vec<usize> = vec![usize::MAX; num_fields];
-    for (slot, &idx) in narrow_fields.iter().enumerate() {
-        slot_of_field[idx] = slot;
-    }
-    let mut builders: Vec<Box<dyn ArrayBuilder>> = narrow_fields
-        .iter()
-        .map(|&idx| make_builder(schema.field(idx).data_type(), records_len))
-        .collect();
-    let data_types: Vec<&DataType> = narrow_fields
-        .iter()
-        .map(|&idx| schema.field(idx).data_type())
-        .collect();
+    let (slot_of_field, slots, built, ts_idx) =
+        with_schema_field_index(schema, |field_indices, ts_idx| {
+            let (sof, sl, b) = build_present_columns_single_pass(schema, field_indices, data)?;
+            Ok::<_, ArrowError>((sof, sl, b, ts_idx))
+        })?;
 
-    let mut row_seen = vec![false; narrow_fields.len()];
-    for record in data.iter() {
-        let obj = record
-            .as_object()
-            .expect("validated as JSON objects in pass 1");
-        row_seen.fill(false);
-        for (key, value) in obj.iter() {
-            if let Some(&idx) = field_indices.get(key.as_str()) {
-                let slot = slot_of_field[idx];
-                if slot != usize::MAX {
-                    row_seen[slot] = true;
-                    append_value_optimized(&mut builders[slot], data_types[slot], value)?;
-                }
-            }
-        }
-        for (slot, seen) in row_seen.iter().enumerate() {
-            if !seen {
-                append_null_optimized(&mut builders[slot], data_types[slot]);
-            }
+    let mut ordered: Vec<(usize, Option<usize>)> = Vec::with_capacity(slots.len() + 1);
+    for (slot, &schema_idx) in slots.iter().enumerate() {
+        ordered.push((schema_idx, Some(slot)));
+    }
+    if let Some(ti) = ts_idx
+        && slot_of_field[ti] == u32::MAX
+    {
+        ordered.push((ti, None));
+    }
+    ordered.sort_unstable_by_key(|&(schema_idx, _)| schema_idx);
+
+    let mut fields = Vec::with_capacity(ordered.len());
+    let mut cols = Vec::with_capacity(ordered.len());
+    for (schema_idx, slot_opt) in ordered {
+        let field = schema.field(schema_idx);
+        fields.push(field.clone());
+        match slot_opt {
+            Some(slot) => cols.push(Arc::clone(&built[slot])),
+            None => cols.push(new_null_array(field.data_type(), records_len)),
         }
     }
-
-    let cols: Vec<ArrayRef> = builders
-        .into_iter()
-        .map(|mut builder| builder.finish())
-        .collect();
+    let narrow_schema = Arc::new(Schema::new(fields));
     RecordBatch::try_new(narrow_schema, cols)
-}
-
-/// Fast append value with zero-copy optimization and inline type conversion
-#[inline(always)]
-fn append_value_optimized(
-    builder: &mut Box<dyn ArrayBuilder>,
-    data_type: &DataType,
-    value: &serde_json::Value,
-) -> Result<(), ArrowError> {
-    use serde_json::Value;
-
-    if value.is_null() {
-        append_null_optimized(builder, data_type);
-        return Ok(());
-    }
-
-    match data_type {
-        DataType::Utf8 => {
-            let b = builder
-                .as_any_mut()
-                .downcast_mut::<StringBuilder>()
-                .unwrap();
-            // Zero-copy for strings, fast path for numbers
-            match value {
-                Value::String(s) => b.append_value(s.as_str()), // Zero-copy!
-                Value::Number(n) => {
-                    // Fast integer/float formatting using specialized libraries
-                    if let Some(i) = n.as_i64() {
-                        let mut buf = itoa::Buffer::new();
-                        b.append_value(buf.format(i));
-                    } else if let Some(u) = n.as_u64() {
-                        let mut buf = itoa::Buffer::new();
-                        b.append_value(buf.format(u));
-                    } else if let Some(f) = n.as_f64() {
-                        let mut buf = ryu::Buffer::new();
-                        b.append_value(buf.format(f));
-                    } else {
-                        b.append_value("");
-                    }
-                }
-                Value::Bool(bo) => b.append_value(if *bo { "true" } else { "false" }),
-                _ => b.append_value(""),
-            }
-            Ok(())
-        }
-        DataType::Utf8View => {
-            let b = builder
-                .as_any_mut()
-                .downcast_mut::<StringViewBuilder>()
-                .unwrap();
-            match value {
-                Value::String(s) => b.append_value(s.as_str()),
-                Value::Number(n) => {
-                    if let Some(i) = n.as_i64() {
-                        let mut buf = itoa::Buffer::new();
-                        b.append_value(buf.format(i));
-                    } else if let Some(u) = n.as_u64() {
-                        let mut buf = itoa::Buffer::new();
-                        b.append_value(buf.format(u));
-                    } else if let Some(f) = n.as_f64() {
-                        let mut buf = ryu::Buffer::new();
-                        b.append_value(buf.format(f));
-                    } else {
-                        b.append_value("");
-                    }
-                }
-                Value::Bool(bo) => b.append_value(if *bo { "true" } else { "false" }),
-                _ => b.append_value(""),
-            }
-            Ok(())
-        }
-        DataType::LargeUtf8 => {
-            let b = builder
-                .as_any_mut()
-                .downcast_mut::<LargeStringBuilder>()
-                .unwrap();
-            match value {
-                Value::String(s) => b.append_value(s.as_str()),
-                Value::Number(n) => {
-                    if let Some(i) = n.as_i64() {
-                        let mut buf = itoa::Buffer::new();
-                        b.append_value(buf.format(i));
-                    } else if let Some(u) = n.as_u64() {
-                        let mut buf = itoa::Buffer::new();
-                        b.append_value(buf.format(u));
-                    } else if let Some(f) = n.as_f64() {
-                        let mut buf = ryu::Buffer::new();
-                        b.append_value(buf.format(f));
-                    } else {
-                        b.append_value("");
-                    }
-                }
-                Value::Bool(bo) => b.append_value(if *bo { "true" } else { "false" }),
-                _ => b.append_value(""),
-            }
-            Ok(())
-        }
-        DataType::Int64 => {
-            let b = builder.as_any_mut().downcast_mut::<Int64Builder>().unwrap();
-            // Inline fast path for common cases
-            let val = match value {
-                Value::Number(n) => {
-                    if let Some(i) = n.as_i64() {
-                        i
-                    } else if let Some(u) = n.as_u64() {
-                        u as i64
-                    } else {
-                        n.as_f64().unwrap_or(0.0) as i64
-                    }
-                }
-                Value::String(s) => s.parse::<i64>().unwrap_or(0),
-                Value::Bool(bo) if *bo => 1,
-                _ => 0,
-            };
-            b.append_value(val);
-            Ok(())
-        }
-        DataType::UInt64 => {
-            let b = builder
-                .as_any_mut()
-                .downcast_mut::<UInt64Builder>()
-                .unwrap();
-            let val = match value {
-                Value::Number(n) => {
-                    if let Some(u) = n.as_u64() {
-                        u
-                    } else if let Some(i) = n.as_i64() {
-                        i as u64
-                    } else {
-                        n.as_f64().unwrap_or(0.0) as u64
-                    }
-                }
-                Value::String(s) => s.parse::<u64>().unwrap_or(0),
-                Value::Bool(bo) if *bo => 1,
-                _ => 0,
-            };
-            b.append_value(val);
-            Ok(())
-        }
-        DataType::Float64 => {
-            let b = builder
-                .as_any_mut()
-                .downcast_mut::<Float64Builder>()
-                .unwrap();
-            let val = match value {
-                Value::Number(n) => n.as_f64().unwrap_or(0.0),
-                Value::String(s) => s.parse::<f64>().unwrap_or(0.0),
-                Value::Bool(bo) if *bo => 1.0,
-                _ => 0.0,
-            };
-            b.append_value(val);
-            Ok(())
-        }
-        DataType::Boolean => {
-            let b = builder
-                .as_any_mut()
-                .downcast_mut::<BooleanBuilder>()
-                .unwrap();
-            let val = match value {
-                Value::Bool(bo) => *bo,
-                Value::Number(n) => n.as_f64().unwrap_or(0.0) > 0.0,
-                Value::String(s) => s.parse::<bool>().unwrap_or(false),
-                _ => false,
-            };
-            b.append_value(val);
-            Ok(())
-        }
-        DataType::Binary => {
-            let b = builder
-                .as_any_mut()
-                .downcast_mut::<BinaryBuilder>()
-                .unwrap();
-            if let Value::String(s) = value {
-                let bin_data = hex::decode(s).map_err(|_| {
-                    ArrowError::SchemaError(
-                        "Cannot convert to [DataType::Binary] from non-hex string value"
-                            .to_string(),
-                    )
-                })?;
-                b.append_value(bin_data);
-            } else {
-                return Err(ArrowError::SchemaError(
-                    "Cannot convert to [DataType::Binary] from non-string value".to_string(),
-                ));
-            }
-            Ok(())
-        }
-        DataType::Null => {
-            let b = builder.as_any_mut().downcast_mut::<NullBuilder>().unwrap();
-            b.append_null();
-            Ok(())
-        }
-        _ => Err(ArrowError::SchemaError(
-            "Cannot convert json to RecordBatch from non-basic type value".to_string(),
-        )),
-    }
-}
-
-/// Fast null append
-#[inline(always)]
-fn append_null_optimized(builder: &mut Box<dyn ArrayBuilder>, data_type: &DataType) {
-    match data_type {
-        DataType::Utf8 => {
-            builder
-                .as_any_mut()
-                .downcast_mut::<StringBuilder>()
-                .unwrap()
-                .append_null();
-        }
-        DataType::Utf8View => {
-            builder
-                .as_any_mut()
-                .downcast_mut::<StringViewBuilder>()
-                .unwrap()
-                .append_null();
-        }
-        DataType::LargeUtf8 => {
-            builder
-                .as_any_mut()
-                .downcast_mut::<LargeStringBuilder>()
-                .unwrap()
-                .append_null();
-        }
-        DataType::Int64 => {
-            builder
-                .as_any_mut()
-                .downcast_mut::<Int64Builder>()
-                .unwrap()
-                .append_null();
-        }
-        DataType::UInt64 => {
-            builder
-                .as_any_mut()
-                .downcast_mut::<UInt64Builder>()
-                .unwrap()
-                .append_null();
-        }
-        DataType::Float64 => {
-            builder
-                .as_any_mut()
-                .downcast_mut::<Float64Builder>()
-                .unwrap()
-                .append_null();
-        }
-        DataType::Boolean => {
-            builder
-                .as_any_mut()
-                .downcast_mut::<BooleanBuilder>()
-                .unwrap()
-                .append_null();
-        }
-        DataType::Binary => {
-            builder
-                .as_any_mut()
-                .downcast_mut::<BinaryBuilder>()
-                .unwrap()
-                .append_null();
-        }
-        DataType::Null => {
-            builder
-                .as_any_mut()
-                .downcast_mut::<NullBuilder>()
-                .unwrap()
-                .append_null();
-        }
-        _ => {}
-    }
 }
 
 #[cfg(test)]

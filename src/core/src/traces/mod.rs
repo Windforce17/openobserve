@@ -71,7 +71,7 @@ use crate::{
         format_stream_name,
         ingestion::{
             TriggerAlertData, check_ingestion_allowed, evaluate_trigger, get_thread_id,
-            grpc::get_val, write_file,
+            grpc::get_val, write_stream_file,
         },
         logs::{O2IngestJsonData, bulk::TS_PARSE_FAILED},
         metadata::{MetadataItem, MetadataType, distinct_values::DvItem, write},
@@ -1719,16 +1719,10 @@ async fn write_traces(
     }
 
     // write data to wal
-    let writer = ingester::get_writer(
+    let req_stats = write_stream_file(
         get_thread_id(),
         org_id,
-        StreamType::Traces.as_str(),
-        stream_name,
-    )
-    .await;
-    let req_stats = write_file(
-        &writer,
-        org_id,
+        StreamType::Traces,
         stream_name,
         data_buf,
         !cfg.common.wal_fsync_disabled,

@@ -48,7 +48,9 @@ use crate::{
     service::{
         alerts::alert::AlertExt,
         db,
-        ingestion::{TriggerAlertData, evaluate_trigger, get_write_partition_key, write_file},
+        ingestion::{
+            TriggerAlertData, evaluate_trigger, get_write_partition_key, write_stream_file,
+        },
         metadata::{MetadataItem, MetadataType, distinct_values::DvItem, write},
         schema::{
             CanonicalizationSummary, canonicalize_record_into, check_for_schema,
@@ -959,11 +961,10 @@ async fn write_logs(
     }
 
     // write data to wal
-    let writer =
-        ingester::get_writer(thread_id, org_id, StreamType::Logs.as_str(), stream_name).await;
-    let req_stats = match write_file(
-        &writer,
+    let req_stats = match write_stream_file(
+        thread_id,
         org_id,
+        StreamType::Logs,
         stream_name,
         write_buf,
         !cfg.common.wal_fsync_disabled,

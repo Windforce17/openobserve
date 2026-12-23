@@ -60,6 +60,7 @@ use crate::{
         db, format_stream_name,
         ingestion::{
             TriggerAlertData, check_ingestion_allowed, evaluate_trigger, get_thread_id, write_file,
+            write_stream_file,
         },
         pipeline::batch_execution::ExecutablePipeline,
         schema::{
@@ -680,21 +681,37 @@ pub async fn remote_write(
         stream_count += 1;
 
         // write to file
-        let t = std::time::Instant::now();
-        let writer = ingester::get_writer(
-            get_thread_id(),
-            org_id,
-            StreamType::Metrics.as_str(),
-            &stream_name,
-        )
-        .await;
-        get_writer_time += t.elapsed().as_micros();
-
         // for performance issue, we will flush all when the app shutdown
         let fsync = false;
-        let t = std::time::Instant::now();
-        let mut req_stats = write_file(&writer, org_id, &stream_name, stream_data, fsync).await?;
-        write_file_time += t.elapsed().as_micros();
+        let mut req_stats = if config::get_config().common.ingest_segment_mode {
+            let t = std::time::Instant::now();
+            let stats = write_stream_file(
+                get_thread_id(),
+                org_id,
+                StreamType::Metrics,
+                &stream_name,
+                stream_data,
+                fsync,
+            )
+            .await?;
+            write_file_time += t.elapsed().as_micros();
+            stats
+        } else {
+            let t = std::time::Instant::now();
+            let writer = ingester::get_writer(
+                get_thread_id(),
+                org_id,
+                StreamType::Metrics.as_str(),
+                &stream_name,
+            )
+            .await;
+            get_writer_time += t.elapsed().as_micros();
+
+            let t = std::time::Instant::now();
+            let stats = write_file(&writer, org_id, &stream_name, stream_data, fsync).await?;
+            write_file_time += t.elapsed().as_micros();
+            stats
+        };
 
         let fns_length: usize = stream_executable_pipelines
             .get(&stream_name)

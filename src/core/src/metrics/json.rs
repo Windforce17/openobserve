@@ -49,7 +49,7 @@ use crate::{
         db, format_stream_name,
         ingestion::{
             TriggerAlertData, check_ingestion_allowed, evaluate_trigger, get_thread_id,
-            get_write_partition_key, write_file,
+            get_write_partition_key, write_stream_file,
         },
         pipeline::batch_execution::ExecutablePipeline,
         schema::{
@@ -604,16 +604,17 @@ pub async fn ingest(
             continue;
         }
 
-        let writer = ingester::get_writer(
-            get_thread_id(),
-            org_id,
-            StreamType::Metrics.as_str(),
-            &stream_name,
-        )
-        .await;
         // for performance issue, we will flush all when the app shutdown
         let fsync = false;
-        let mut req_stats = write_file(&writer, org_id, &stream_name, stream_data, fsync).await?;
+        let mut req_stats = write_stream_file(
+            get_thread_id(),
+            org_id,
+            StreamType::Metrics,
+            &stream_name,
+            stream_data,
+            fsync,
+        )
+        .await?;
 
         let email_str = user.to_email();
         req_stats.user_email = if email_str.is_empty() {

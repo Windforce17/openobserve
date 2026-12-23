@@ -323,16 +323,10 @@ impl Metadata for DistinctValues {
                 hour_buf.records_size += data_size;
             }
 
-            let writer = ingester::get_writer(
+            _ = ingestion::write_stream_file(
                 get_thread_id(),
                 &org_id,
-                StreamType::Metadata.as_str(),
-                &distinct_stream_name,
-            )
-            .await;
-            _ = ingestion::write_file(
-                &writer,
-                &org_id,
+                StreamType::Metadata,
                 &distinct_stream_name,
                 buf,
                 !cfg.common.wal_fsync_disabled,

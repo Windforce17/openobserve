@@ -56,7 +56,7 @@ use crate::{
         ingestion::{
             TriggerAlertData, check_ingestion_allowed, evaluate_trigger, get_thread_id,
             grpc::{get_exemplar_val, get_metric_val, get_val},
-            write_file,
+            write_stream_file,
         },
         metrics::get_exclude_labels,
         pipeline::batch_execution::ExecutablePipeline,
@@ -622,16 +622,17 @@ pub async fn handle_otlp_request(
         }
 
         // write to file
-        let writer = ingester::get_writer(
-            get_thread_id(),
-            org_id,
-            StreamType::Metrics.as_str(),
-            &stream_name,
-        )
-        .await;
         // for performance issue, we will flush all when the app shutdown
         let fsync = false;
-        let mut req_stats = write_file(&writer, org_id, &stream_name, stream_data, fsync).await?;
+        let mut req_stats = write_stream_file(
+            get_thread_id(),
+            org_id,
+            StreamType::Metrics,
+            &stream_name,
+            stream_data,
+            fsync,
+        )
+        .await?;
 
         let fns_length: usize = stream_executable_pipelines
             .get(&stream_name)
