@@ -415,22 +415,6 @@ fn vxi_v2_full_vix_reader_query_parity_vs_v1_mem_and_ranged() {
         Some(vec![true, false])
     );
 
-    let repack_opts = crate::SidecarRepackOptions {
-        sidecar_tail_zstd: true,
-        sidecar_meta_fb: true,
-        sidecar_meta_only: true,
-        auto_bloom: crate::bloom::AutoBloomPolicy::default(),
-        bloom_fpp: 0.01,
-    };
-    assert!(
-        crate::repack_sidecar(
-            CountingSource::new(d2.clone()),
-            CountingSource::new(i2.clone()),
-            &repack_opts,
-        )
-        .is_err()
-    );
-
     let num_tok = numeric_value_token(&canonical_i64_text(200));
     let queries: Vec<(&str, VixQuery)> = vec![
         ("exact_single", VixQuery::Exact { field: "trace_id".into(), token: b"tid-004321-xyz".to_vec() }),

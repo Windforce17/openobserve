@@ -21,8 +21,7 @@
 //! tail fetch and re-use every loaded cell. Identity-specific growth observers
 //! reconcile each admitted reader and enforce the budget without cache sweeps
 //! or another get/put. Sized by `ZO_VIX_READER_CACHE_MAX_SIZE` (default 10% of
-//! RAM, no upper clamp; falls back to the inverted-index footer-cache knob
-//! `ZO_INVERTED_INDEX_FOOTER_CACHE_MAX_SIZE` when only that one is set).
+//! RAM, no upper clamp).
 //! Admission is by REUSE DISTANCE (see [`VixReaderCache`]); eviction within
 //! the cache is LRU (a get refreshes the entry). Reader identity includes the
 //! logical data key plus the immutable sidecar generation and its exact size:

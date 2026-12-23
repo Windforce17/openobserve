@@ -1509,7 +1509,7 @@ mod tests {
     #[test]
     fn test_get_stream_setting_bloom_filter_fields() {
         // Test with None: returns the configured default fields (empty unless
-        // ZO_BLOOM_FILTER_DEFAULT_FIELDS is set)
+        // ZO_FEATURE_BLOOM_FILTER_EXTRA_FIELDS is set)
         let fields = get_stream_setting_bloom_filter_fields(&None);
         assert_eq!(fields, BLOOM_FILTER_DEFAULT_FIELDS.clone());
 

@@ -143,10 +143,6 @@ pub async fn run() -> Result<(), anyhow::Error> {
         cfg.compact.bloom_build_fallback_budget,
         std::sync::atomic::Ordering::Relaxed,
     );
-    REPACK_BUDGET.store(
-        cfg.compact.sidecar_repack_budget,
-        std::sync::atomic::Ordering::Relaxed,
-    );
     let composite_scope = config::vix_bloom_composite_scope(&cfg);
     let auto_id_scope =
         cfg.common.vix_bloom_only_auto_id_only && cfg.common.vix_bloom_only_auto_ratio > 0.0;
@@ -981,25 +977,17 @@ async fn process_bucket_locked(
     let mut fallback_streams = 0usize;
     let mut sidecar_only = 0usize;
     let mut deferred = 0usize;
-    // §5: pending files whose sidecar predates the current layout generation
-    let mut repack_candidates: Vec<BloomFence> = Vec::new();
-    let repack_opts = sidecar_repack_options(&cfg);
-    let target_layout_gen = vortex_index::target_layout_gen(&repack_opts);
     for (fence, key, result) in results {
         match result {
             Ok(Some(LoadedFile {
                 presence,
                 blooms,
                 source,
-                layout_gen,
             })) => {
                 match source {
                     LoadSource::Sidecar => sidecar_only += 1,
                     LoadSource::Dictionary => fallback_streams += 1,
                     LoadSource::Reader => {}
-                }
-                if layout_gen < target_layout_gen {
-                    repack_candidates.push(fence);
                 }
                 // a file with neither a section nor an authoritative column
                 // set brings nothing a `.bf` could prune on
@@ -1052,60 +1040,6 @@ async fn process_bucket_locked(
         )
         .await?
     };
-    // §5 old-file convergence: repack the oldest-layout sidecars within the
-    // per-pass budget and publish them as new index generations. A repacked
-    // file leaves THIS build (its row re-pends under the new generation and
-    // joins a later build with the new layout) and the sentinel stamps
-    // (fenced on the old generation) no longer match it.
-    let mut repacked = 0usize;
-    if !repack_candidates.is_empty() && REPACK_BUDGET.load(std::sync::atomic::Ordering::Relaxed) > 0
-    {
-        let by_fence: HashMap<BloomFence, &FileKey> = pending
-            .iter()
-            .map(|file| {
-                (
-                    (file.id, file.meta.index_generation, file.meta.index_size),
-                    file,
-                )
-            })
-            .collect();
-        let mut done: HashSet<BloomFence> = HashSet::new();
-        for fence in repack_candidates {
-            if REPACK_BUDGET.fetch_sub(1, std::sync::atomic::Ordering::Relaxed) <= 0 {
-                REPACK_BUDGET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                break;
-            }
-            let Some(file) = by_fence.get(&fence) else {
-                continue;
-            };
-            match repack_and_publish(org_id, stream_type, stream_name, file, &repack_opts).await {
-                Ok(true) => {
-                    done.insert(fence);
-                    repacked += 1;
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    // a DETERMINISTIC (file-shaped) failure hands its slot
-                    // back, like `budgeted_backfill`: the file is stamped out
-                    // of the pending set below and must not crowd healthy
-                    // candidates out of a small budget; transient failures
-                    // keep the slot (the work was done, it retries once the
-                    // file re-pends)
-                    if vortex_index::bloom::is_unbuildable(&e) {
-                        REPACK_BUDGET.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    log::warn!(
-                        "[COMPACTOR:BLOOM] {}: sidecar repack failed (kept as is): {e:#}",
-                        file.key
-                    );
-                }
-            }
-        }
-        if !done.is_empty() {
-            members.retain(|member| !done.contains(&member.fence));
-            not_applicable.retain(|fence| !done.contains(fence));
-        }
-    }
 
     // B4 consolidation: an hour fragmented into many small chunks folds its
     // small ones into this build (their files move by CAS restamp). Bounded
@@ -1326,8 +1260,8 @@ async fn process_bucket_locked(
     log::info!(
         "[COMPACTOR:BLOOM] {org_id}/{stream_type}/{stream_name}/{date}: built .bf for {built} \
          files ({chunk_idx} chunks of <= {chunk_files}; {sidecar_only} sidecar-only loads, \
-         {fallback_streams} dictionary fallbacks, {deferred} deferred, {repacked} sidecars \
-         repacked to the current layout, {consolidated_files} consolidated from small chunks, \
+         {fallback_streams} dictionary fallbacks, {deferred} deferred, \
+         {consolidated_files} consolidated from small chunks, \
          {reloaded} of them reloaded from their sidecars, {moved} restamped, {retired} \
          superseded + {gc_queued} orphaned chunks queued for deletion, \
          {not_applicable_matched} not applicable, {unbuildable_matched} unbuildable; \
@@ -2029,13 +1963,11 @@ enum LoadSource {
 }
 
 /// One loaded pending file: its presence declaration plus the sections it
-/// contributes, and the sidecar's layout generation (§5: a file below the
-/// current writer's generation is a repack candidate).
+/// contributes.
 struct LoadedFile {
     presence: GroupMember,
     blooms: Vec<vortex_index::bloom::FileBloom>,
     source: LoadSource,
-    layout_gen: u32,
 }
 
 enum LoadedBlooms {
@@ -2052,116 +1984,6 @@ enum LoadedBlooms {
 /// backfill buckets otherwise pin a builder pass for hours and starve the
 /// queue. Reset each pass.
 static FALLBACK_BUDGET: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
-
-/// Per-pass budget of §5 sidecar repacks (process-wide, `ZO_COMPACT_SIDECAR_
-/// REPACK_BUDGET`, default 0 = off): each is one sidecar download + upload.
-/// Reset each pass.
-static REPACK_BUDGET: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
-
-/// What the current writers stamp — the repack target (same knobs as
-/// `core_writer_options_from_config`).
-fn sidecar_repack_options(cfg: &config::Config) -> vortex_index::SidecarRepackOptions {
-    vortex_index::SidecarRepackOptions {
-        sidecar_tail_zstd: cfg.limit.vix_sidecar_tail_zstd,
-        sidecar_meta_fb: cfg.limit.vix_sidecar_meta_fb,
-        sidecar_meta_only: cfg.limit.vix_sidecar_meta_only,
-        auto_bloom: vortex_index::bloom::AutoBloomPolicy {
-            min_distinct: cfg.common.vix_bloom_auto_min_distinct,
-            max_ratio: cfg.common.vix_bloom_auto_max_ratio,
-            max_data_pct: cfg.common.vix_bloom_auto_max_data_pct,
-        },
-        bloom_fpp: cfg.common.vix_bloom_fpp,
-    }
-}
-
-/// §5: repack one file's sidecar to the current layout and publish it as a
-/// new index generation (the heal's publication path: create-only upload,
-/// CAS, cache invalidation, broadcast; the row re-pends at `bloom_ver = 0`).
-/// `Ok(true)` = a new generation was published (or the CAS lost to a
-/// concurrent rewrite — either way the file left this build).
-async fn repack_and_publish(
-    org_id: &str,
-    stream_type: config::meta::stream::StreamType,
-    stream_name: &str,
-    file: &FileKey,
-    opts: &vortex_index::SidecarRepackOptions,
-) -> Result<bool, anyhow::Error> {
-    let handle = tokio::runtime::Handle::current();
-    let data: Arc<dyn vortex_index::VixRangeSource> = Arc::new(HealProbeRangeSource {
-        account: file.account.clone(),
-        location: object_store::path::Path::from(file.key.as_str()),
-        size: file.meta.compressed_size as u64,
-        handle,
-        cancel: None,
-    });
-    // The repack copies every blob and walks the whole dictionary, i.e. it
-    // reads the sidecar end to end: one whole-object GET (dev 2026-10-14: a
-    // ranged walk cost ~1,200 serial GETs = 100 s for a 250 MB sidecar)
-    let Some(sidecar_key) = config::vix_sidecar_key(&file.key, file.meta.index_generation)
-        .filter(|_| file.meta.index_size > 0)
-    else {
-        return Ok(false);
-    };
-    let started = std::time::Instant::now();
-    let sidecar = infra::storage::get_bytes(&file.account, &sidecar_key)
-        .await
-        .map_err(|e| anyhow::anyhow!("{}: download sidecar for repack: {e}", file.key))?;
-    let index = vortex_index::BytesRangeSource::new(sidecar_key, sidecar);
-    let opts = *opts;
-    let repack =
-        tokio::task::spawn_blocking(move || vortex_index::repack_sidecar(data, index, &opts))
-            .await?
-            .map_err(|e| {
-                // a sidecar whose own bytes cannot be repacked (missing
-                // properties, unknown dictionary codec, bad zstd frame)
-                // fails the same way on every attempt: carry the poison
-                // marker so the caller refunds its budget slot
-                if vix_error_is_deterministic(&e) {
-                    e.context(vortex_index::bloom::UnbuildableFile)
-                } else {
-                    e
-                }
-            })?;
-    log::info!(
-        "[COMPACTOR:BLOOM] {}: repacked sidecar layout_gen {} -> {}, {} -> {} bytes, AUTO \
-         sections added {:?}, took {:?}",
-        file.key,
-        repack.from_layout_gen,
-        vortex_index::target_layout_gen(&opts),
-        file.meta.index_size,
-        repack.sidecar.len(),
-        repack.added_sections,
-        started.elapsed()
-    );
-    let index_size = repack.sidecar.len() as u64;
-    let outcome = crate::service::vix::core_writer::SidecarHealOutcome::Rebuilt {
-        index: repack.sidecar,
-        stats: vortex_index::VixWriterStats {
-            row_count: repack.row_count,
-            term_count: repack.term_count,
-            index_size,
-            ..Default::default()
-        },
-    };
-    let cfg = get_config();
-    let stream_settings = infra::schema::get_settings(org_id, stream_name, stream_type).await;
-    let compliance = cfg.s3.feature_force_infrequent_access
-        && stream_settings
-            .map(|s| s.storage_type)
-            .unwrap_or(config::meta::stream::StorageType::Normal)
-            .is_compliance();
-    super::merge::publish_sidecar_generation(
-        0,
-        org_id,
-        stream_type,
-        stream_name,
-        file,
-        outcome,
-        compliance,
-        "repacked",
-    )
-    .await
-}
 
 /// The ranged source of a file's `.vxi` sidecar. v3 split: the per-file bloom
 /// blob (and the dictionary the backfill streams) live in the SIDECAR,
@@ -2259,14 +2081,12 @@ async fn load_file_blooms(
                     presence,
                     blooms,
                     source: LoadSource::Sidecar,
-                    layout_gen: probe.layout_gen(),
                 }));
             }
         }
         // the full reader: legacy sections, scope supplements, backfills
         let reader = VixReader::open_ranged_with_index(source, index_source)?;
         let presence = presence_of(file_id, reader.field_names(), reader.columns_complete());
-        let layout_gen = reader.layout_gen();
         Ok(
             match load_blooms_sync(
                 &reader,
@@ -2282,13 +2102,11 @@ async fn load_file_blooms(
                     presence,
                     blooms,
                     source: LoadSource::Reader,
-                    layout_gen,
                 }),
                 LoadedBlooms::FromDict(blooms) => Some(LoadedFile {
                     presence,
                     blooms,
                     source: LoadSource::Dictionary,
-                    layout_gen,
                 }),
                 LoadedBlooms::Deferred => None,
             },

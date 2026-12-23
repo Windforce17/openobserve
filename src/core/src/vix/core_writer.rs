@@ -2977,12 +2977,6 @@ pub enum CoreFileStatus {
     /// dictionary cannot express the plan at all); a rebuild heals it. The
     /// string names the first gap found.
     NeedsRebuild(String),
-    /// The file is capability-current, but uses an older on-disk format than
-    /// the active v4/meta_v2/vxi_v2 target and matched the opt-in compactor
-    /// format-upgrade gate. Upgraded via `execute_core_merge` ->
-    /// `merge_core_files_v4` (streaming or zero-decode passthrough + index
-    /// merge), not `sidecar_only_heal` or `rebuild_over_sources`.
-    NeedsFormatUpgrade(String),
 }
 
 /// Classify ONE stored core file against the CURRENT stream schema and
@@ -3041,34 +3035,6 @@ pub fn classify_core_file(
     )
 }
 
-/// Like [`classify_core_file`], additionally returning
-/// [`CoreFileStatus::NeedsFormatUpgrade`] when `allow_format_upgrade` is `true`
-/// and an otherwise capability-current file uses an older on-disk format than
-/// the active v4 / `MetaV4` / `.vxi` targets.
-#[allow(clippy::too_many_arguments)]
-pub fn classify_core_file_with_upgrade_policy(
-    stream_type: StreamType,
-    key: &str,
-    source: Arc<dyn VixRangeSource>,
-    index_source: Option<Arc<dyn VixRangeSource>>,
-    latest_schema: &Schema,
-    fts_fields: &[String],
-    bloom_fields: &[String],
-    allow_format_upgrade: bool,
-) -> Result<CoreFileStatus, anyhow::Error> {
-    classify_core_file_inner(
-        stream_type,
-        key,
-        source,
-        index_source,
-        latest_schema,
-        fts_fields,
-        bloom_fields,
-        BatchCaps::default(),
-        allow_format_upgrade,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn classify_core_file_with_caps(
     stream_type: StreamType,
@@ -3079,31 +3045,6 @@ fn classify_core_file_with_caps(
     fts_fields: &[String],
     bloom_fields: &[String],
     caps: BatchCaps,
-) -> Result<CoreFileStatus, anyhow::Error> {
-    classify_core_file_inner(
-        stream_type,
-        key,
-        source,
-        index_source,
-        latest_schema,
-        fts_fields,
-        bloom_fields,
-        caps,
-        false,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn classify_core_file_inner(
-    stream_type: StreamType,
-    key: &str,
-    source: Arc<dyn VixRangeSource>,
-    index_source: Option<Arc<dyn VixRangeSource>>,
-    latest_schema: &Schema,
-    fts_fields: &[String],
-    bloom_fields: &[String],
-    caps: BatchCaps,
-    allow_format_upgrade: bool,
 ) -> Result<CoreFileStatus, anyhow::Error> {
     let reader = match VixReader::open_ranged_with_index(Arc::clone(&source), index_source) {
         Ok(reader) => reader,
@@ -3170,34 +3111,6 @@ fn classify_core_file_inner(
     // v2 all-columns: the plan's preserved set IS this file's own column
     // union, so a per-column probe is vacuous — column capabilities can no
     // longer lag settings.
-    if allow_format_upgrade && !plan.store_original {
-        if effective_data_format_version() == 4 {
-            let target_meta_ver = effective_v4_meta_version();
-            if !reader.is_v4() {
-                return Ok(CoreFileStatus::NeedsFormatUpgrade(format!(
-                    "data format < v4 (target v4 meta_v{target_meta_ver})"
-                )));
-            }
-            if let Some(meta_ver) = reader
-                .v4_meta_version()
-                .map_err(|e| anyhow::anyhow!("core file {key}: read v4 meta_version: {e:#}"))?
-                && meta_ver < target_meta_ver
-            {
-                return Ok(CoreFileStatus::NeedsFormatUpgrade(format!(
-                    "v4 meta_version={meta_ver} < target {target_meta_ver}"
-                )));
-            }
-            if plan.opts.index_enabled
-                && effective_index_format_version() == 2
-                && reader.term_count() > 0
-                && !reader.is_vxi_v2()
-            {
-                return Ok(CoreFileStatus::NeedsFormatUpgrade(
-                    "index sidecar format < vxi v2 (target layout_gen=3)".to_string(),
-                ));
-            }
-        }
-    }
     Ok(CoreFileStatus::Current)
 }
 
@@ -18237,7 +18150,7 @@ mod tests {
     /// End-to-end verification of `ZO_VIX_DATA_FORMAT_VERSION=4` through
     /// `core_writer`: L0 build (indexed & index-off), v4+v4 zero-decode
     /// passthrough merge (with schema drift + index merge), mixed v3+v4 merge,
-    /// `VixReader` sidecar-first open, `classify_core_file`, and `repack_sidecar`.
+    /// `VixReader` sidecar-first open, and `classify_core_file`.
     #[tokio::test]
     async fn v4_l0_build_compaction_passthrough_mixed_v3_v4_and_sidecar_heal_e2e() {
         assert_default_index_policy();
@@ -18415,20 +18328,6 @@ mod tests {
             ),
             Ok(CoreFileStatus::Current)
         ));
-        // Verify `repack_sidecar` succeeds on a v4 data object + .vxi sidecar
-        let repacked = vortex_index::repack_sidecar(
-            vortex_index::BytesRangeSource::new("merged.vix", merged_bytes.clone()),
-            vortex_index::BytesRangeSource::new("merged.vxi", merged_idx.clone()),
-            &vortex_index::SidecarRepackOptions {
-                sidecar_tail_zstd: true,
-                sidecar_meta_fb: true,
-                sidecar_meta_only: true,
-                auto_bloom: vortex_index::bloom::AutoBloomPolicy::default(),
-                bloom_fpp: 0.01,
-            },
-        )
-        .unwrap();
-        assert_eq!(repacked.row_count, 10_000);
 
         // 4. Mixed v3 + v4 compaction merge -> re-encodes cleanly into v4
         let v3_pair = build_core_file(
@@ -18961,24 +18860,6 @@ mod tests {
         assert_eq!(h_rdr.row_count(), 15_000);
         assert_eq!(matching_docs(&h_rdr, &exact("svc", "v2a-svc-2")).len(), 1_250);
 
-        // `repack_sidecar` intentionally rejects already-v2 (`layout_gen = 3`) sidecars.
-        let repack_err = vortex_index::repack_sidecar(
-            vortex_index::BytesRangeSource::new("m.vix", m_data),
-            vortex_index::BytesRangeSource::new("m.vxi", healed_idx),
-            &vortex_index::SidecarRepackOptions {
-                sidecar_tail_zstd: true,
-                sidecar_meta_fb: true,
-                sidecar_meta_only: true,
-                auto_bloom: vortex_index::bloom::AutoBloomPolicy::default(),
-                bloom_fpp: 0.01,
-            },
-        )
-        .unwrap_err();
-        assert!(
-            repack_err.to_string().contains("layout_gen=3"),
-            "unexpected repack_sidecar error: {repack_err:#}"
-        );
-
         // 5. Tiny slivers (< 4,096 rows) under v2 must compact-reencode into 1 dense v2 page!
         let sl1 = write_core_file_from_sorted_batch(
             "v4-sliver-1",
@@ -19024,18 +18905,17 @@ mod tests {
         assert_eq!(sl_v4.page_count(), 1, "two 500-row slivers must coalesce into 1 v2 page");
     }
 
-    /// End-to-end verification of the opt-in single-file v4 format-upgrade lane:
+    /// End-to-end verification of single-file v4 merges from legacy inputs:
     /// 1. `v3 + vxi1` (both `ts_desc` and multi-region `concat`!) upgrades via
     ///    `preflight_core_merge(IndexedOnly)` + `execute_core_merge` -> `merge_core_files_v4`
     ///    with `used_index_merge = true` (zero JSON re-tokenization!), preserving exact
     ///    `row_order`, `row_regions`, row values, and term lookup parity.
     /// 2. `v4(meta_v1) + vxi2` (>= 4,096 rows) upgrades via zero-decode passthrough
     ///    (`docs_passthrough_inputs = 1`, `used_index_merge = true`) while preserving `TsDesc`.
-    /// 3. Default `classify_core_file` (`allow_format_upgrade = false`) keeps legacy files
-    ///    `Current`, while `allow_format_upgrade = true` triggers on old formats and converges
-    ///    to `Current` on upgraded outputs (zero rebuild loops).
+    /// 3. `classify_core_file` keeps healthy legacy v3 and v4(meta_v1) files `Current`
+    ///    and converges to `Current` on v4(meta_v2) outputs (zero rebuild loops).
     #[tokio::test]
-    async fn v4_format_upgrade_single_v3_and_v4_meta_v1_end_to_end() {
+    async fn v4_single_file_merge_from_v3_and_v4_meta_v1_end_to_end() {
         let guard = pin_test_format_full(Some(3), Some(1), Some(1));
         let set_formats = |data_ver: usize, index_ver: usize, meta_ver: usize| {
             guard.set(Some(data_ver), Some(index_ver), Some(meta_ver));
@@ -19168,58 +19048,32 @@ mod tests {
         // 3. Flip active target to v4 + MetaV4 v2 + vxi v2.
         set_formats(4, 2, 2);
 
-        // Default classify (allow_format_upgrade = false) must keep healthy v3 & v4(v1) Current!
+        let classify = |name: &str, pair: &BuiltPair| {
+            classify_core_file(
+                StreamType::Logs,
+                name,
+                vortex_index::BytesRangeSource::new(name, pair.0.clone()),
+                pair.1
+                    .clone()
+                    .map(|b| vortex_index::BytesRangeSource::new("idx.vxi", b)),
+                &latest_schema,
+                &fts_fields,
+                &bloom_fields,
+            )
+            .unwrap()
+        };
+        // Healthy v3 & v4(meta_v1) files must stay Current (no rebuild loop).
         for (name, pair) in [
             ("v3_ts_desc.vix", &v3_ts_desc_pair),
             ("v3_concat.vix", &v3_concat_pair),
             ("v4_mv1.vix", &v4_mv1_pair),
         ] {
-            let default_status = classify_core_file(
-                StreamType::Logs,
-                name,
-                vortex_index::BytesRangeSource::new(name, pair.0.clone()),
-                pair.1
-                    .clone()
-                    .map(|b| vortex_index::BytesRangeSource::new("idx.vxi", b)),
-                &latest_schema,
-                &fts_fields,
-                &bloom_fields,
-            )
-            .unwrap();
+            let default_status = classify(name, pair);
             assert!(
                 matches!(default_status, CoreFileStatus::Current),
-                "{name} must stay Current when format upgrade is disabled, got {default_status:?}"
+                "{name} must stay Current, got {default_status:?}"
             );
         }
-
-        // With allow_format_upgrade = true, all 3 classify as NeedsFormatUpgrade!
-        let classify_upgrade = |name: &str, pair: &BuiltPair| {
-            classify_core_file_with_upgrade_policy(
-                StreamType::Logs,
-                name,
-                vortex_index::BytesRangeSource::new(name, pair.0.clone()),
-                pair.1
-                    .clone()
-                    .map(|b| vortex_index::BytesRangeSource::new("idx.vxi", b)),
-                &latest_schema,
-                &fts_fields,
-                &bloom_fields,
-                true,
-            )
-            .unwrap()
-        };
-        assert!(matches!(
-            classify_upgrade("v3_ts_desc.vix", &v3_ts_desc_pair),
-            CoreFileStatus::NeedsFormatUpgrade(ref r) if r.contains("data format < v4")
-        ));
-        assert!(matches!(
-            classify_upgrade("v3_concat.vix", &v3_concat_pair),
-            CoreFileStatus::NeedsFormatUpgrade(ref r) if r.contains("data format < v4")
-        ));
-        assert!(matches!(
-            classify_upgrade("v4_mv1.vix", &v4_mv1_pair),
-            CoreFileStatus::NeedsFormatUpgrade(ref r) if r.contains("meta_version=1")
-        ));
 
         // Helper executing the exact single-file compactor upgrade path (`IndexedOnly` -> `execute_core_merge`).
         let run_single_upgrade = |name: &str, pair: &BuiltPair| -> MergedCoreFile {
@@ -19273,7 +19127,7 @@ mod tests {
         assert_eq!(up_ts_rdr.row_count(), 200);
         assert_eq!(matching_docs(&up_ts_rdr, &exact("svc", "v3a-svc-1")).len(), 50);
         assert!(matches!(
-            classify_upgrade("up_ts.vix", &up_ts_pair),
+            classify("up_ts.vix", &up_ts_pair),
             CoreFileStatus::Current
         ));
 
@@ -19313,7 +19167,7 @@ mod tests {
             matching_docs(&v3_concat_rdr, &exact("svc", "v3b-svc-2"))
         );
         assert!(matches!(
-            classify_upgrade("up_cc.vix", &up_cc_pair),
+            classify("up_cc.vix", &up_cc_pair),
             CoreFileStatus::Current
         ));
 
@@ -19344,7 +19198,7 @@ mod tests {
         assert_eq!(up_mv1_rdr.row_count(), 5_000);
         assert_eq!(matching_docs(&up_mv1_rdr, &exact("svc", "mv1-svc-3")).len(), 1_250);
         assert!(matches!(
-            classify_upgrade("up_mv1.vix", &up_mv1_pair),
+            classify("up_mv1.vix", &up_mv1_pair),
             CoreFileStatus::Current
         ));
     }

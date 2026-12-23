@@ -130,41 +130,6 @@ fn damage_meta_blob(index: &Bytes) -> Bytes {
     Bytes::from(damaged)
 }
 
-fn repack_options(stored: Stored, add_blooms: bool) -> crate::SidecarRepackOptions {
-    let (sidecar_meta_fb, sidecar_meta_only) = stored.switches();
-    crate::SidecarRepackOptions {
-        sidecar_tail_zstd: true,
-        sidecar_meta_fb,
-        sidecar_meta_only,
-        auto_bloom: if add_blooms {
-            crate::bloom::AutoBloomPolicy {
-                min_distinct: 100,
-                max_ratio: 0.25,
-                max_data_pct: 100.0,
-            }
-        } else {
-            crate::bloom::AutoBloomPolicy {
-                min_distinct: 0,
-                max_ratio: 0.0,
-                max_data_pct: 0.0,
-            }
-        },
-        bloom_fpp: 0.001,
-    }
-}
-
-fn repack(data: &Bytes, index: &Bytes, opts: &crate::SidecarRepackOptions) -> Bytes {
-    Bytes::from(
-        crate::repack_sidecar(
-            BytesRangeSource::new("data", data.clone()),
-            BytesRangeSource::new("index", index.clone()),
-            opts,
-        )
-        .unwrap()
-        .sidecar,
-    )
-}
-
 /// Everything a query or a merge reads from the open-time tables.
 fn observe(reader: &VixReader) -> Vec<String> {
     let mut seen = vec![
@@ -356,44 +321,6 @@ fn a_blob_outside_the_eager_tail_is_fetched_only_when_it_is_the_only_copy() {
     assert!(reader.sidecar_meta.is_some());
     assert!(matches!(reader.fields, FieldTable::Flat(_)));
     assert_eq!(observe(&reader), expected);
-}
-
-#[test]
-fn repack_writes_the_blob_from_the_repacked_properties() {
-    let (data, json_index) = build(Stored::Json);
-    for stored in [Stored::BlobAndJson, Stored::BlobOnly] {
-        // The repack may add per-field blooms: the blob must carry the fields
-        // table the repack wrote, not the input's.
-        let with_json = repack(
-            &data,
-            &json_index,
-            &repack_options(Stored::BlobAndJson, true),
-        );
-        let via_json = observe(&open_whole(&data, &damage_meta_blob(&with_json)));
-        let repacked = repack(&data, &json_index, &repack_options(stored, true));
-        let reader = open_whole(&data, &repacked);
-        assert!(reader.sidecar_meta.is_some(), "{stored:?}");
-        assert_eq!(observe(&reader), via_json, "{stored:?}");
-    }
-}
-
-#[test]
-fn repack_of_a_blob_only_sidecar_restores_or_keeps_the_tables() {
-    let (data, json_index) = build(Stored::Json);
-    let (_, only_index) = build(Stored::BlobOnly);
-    let expected = observe(&open_whole(&data, &json_index));
-
-    // Back to JSON properties: byte for byte what a repack of the JSON
-    // sidecar produces, for each target.
-    for target in [Stored::Json, Stored::BlobAndJson, Stored::BlobOnly] {
-        let opts = repack_options(target, false);
-        let from_only = repack(&data, &only_index, &opts);
-        let from_json = repack(&data, &json_index, &opts);
-        assert_eq!(from_only, from_json, "{target:?}");
-        for open in [open_whole, open_ranged] {
-            assert_eq!(observe(&open(&data, &from_only)), expected, "{target:?}");
-        }
-    }
 }
 
 #[test]

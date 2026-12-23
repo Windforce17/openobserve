@@ -98,7 +98,6 @@ pub mod postings;
 mod query;
 mod reader;
 mod reader_compact;
-mod repack;
 pub mod runtime_reclaim;
 pub mod sbbf;
 mod sidecar_meta;
@@ -150,7 +149,6 @@ pub use reader::{
     FieldValueCounts, PlistCursor, ReaderMemoryObserver, TermVisitor, VixReader, ZoneChunk,
 };
 pub use reader_compact::initialize_reader_compact;
-pub use repack::{SidecarRepack, SidecarRepackOptions, repack_sidecar, target_layout_gen};
 pub use source::{
     BytesRangeSource, VixRangeSource, VixReadOperation, check_read_cancelled, check_read_memory,
     with_read_operation,

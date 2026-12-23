@@ -1336,7 +1336,7 @@ pub struct Common {
     #[env_config(
         name = "ZO_FEATURE_BLOOM_FILTER_EXTRA_FIELDS",
         default = "",
-        help = "Comma-separated fields to build bloom filter on for all streams (unioned with each stream's bloom_filter_fields setting). Core .vix files carry per-file value blooms assembled into group .bf files by the compactor; parquet-era paths keep their column blooms. Replaces the deprecated ZO_BLOOM_FILTER_DEFAULT_FIELDS"
+        help = "Comma-separated fields to build bloom filter on for all streams (unioned with each stream's bloom_filter_fields setting). Core .vix files carry per-file value blooms assembled into group .bf files by the compactor; parquet-era paths keep their column blooms."
     )]
     pub feature_bloom_filter_extra_fields: String,
     #[env_config(name = "ZO_FEATURE_DISTINCT_EXTRA_FIELDS", default = "")]
@@ -1460,12 +1460,6 @@ pub struct Common {
         help = "Write per-column bloom filters into parquet files (WAL and non-core streams such as metrics). Not applicable to core .vix files"
     )]
     pub bloom_filter_parquet_enabled: bool,
-    #[deprecated(
-        since = "0.92.0",
-        note = "Please use `ZO_FEATURE_BLOOM_FILTER_EXTRA_FIELDS` instead. This ENV will be removed in v1.0.0"
-    )]
-    #[env_config(name = "ZO_BLOOM_FILTER_DEFAULT_FIELDS", default = "")]
-    pub bloom_filter_default_fields: String,
     #[env_config(
         name = "ZO_SEARCH_AROUND_DEFAULT_FIELDS",
         default = "",
@@ -3517,20 +3511,12 @@ pub struct Limit {
     )]
     pub inverted_index_result_cache_max_size: usize,
     #[env_config(
-        name = "ZO_INVERTED_INDEX_FOOTER_CACHE_MAX_SIZE",
-        default = 0, // MB, default is 5% of total memory
-        help = "Maximum memory size in MB for the footer cache. Higher values allow caching more file footers but increase memory usage."
-    )]
-    pub inverted_index_footer_cache_max_size: usize,
-    #[env_config(
         name = "ZO_VIX_READER_CACHE_MAX_SIZE",
         default = 0, // MB, default is 10% of total memory (no upper clamp)
         help = "Maximum accounted memory in MB for cached parsed .vix readers: properties, \
                 block dictionaries and retained encoded metadata, including growth after \
                 admission. Unset (0) defaults to 10% of total memory with no upper clamp. \
-                This is not a bound on active borrowed readers or process RSS. Falls back \
-                to ZO_INVERTED_INDEX_FOOTER_CACHE_MAX_SIZE when that legacy knob is set \
-                explicitly and this one is not."
+                This is not a bound on active borrowed readers or process RSS."
     )]
     pub vix_reader_cache_max_size: usize,
     #[env_config(
@@ -3863,16 +3849,6 @@ pub struct Compact {
                 (one or two suffix GETs each; healthy chunks are remembered per process)."
     )]
     pub bloom_heal_checks: usize,
-    #[env_config(
-        name = "ZO_COMPACT_SIDECAR_REPACK_BUDGET",
-        default = 0,
-        help = "DESIGN-COLD-MISS §5 old-file convergence: per `.bf` builder pass, how many \
-                sidecars of an older layout generation (`layout_gen` below the current \
-                writer's) are REPACKED — index blobs copied verbatim, the current tail \
-                format + AUTO per-field blooms added, published as a new index generation \
-                (one sidecar download + upload each; no term re-derivation). 0 = off."
-    )]
-    pub sidecar_repack_budget: i64,
     #[env_config(name = "ZO_COMPACT_STRATEGY", default = "file_time")]
     // file_size, file_time, time_range
     pub strategy: String,
@@ -4015,24 +3991,6 @@ pub struct Compact {
         help = "Comma-separated list of hours (0-23) when retention can run. Empty means run at all hours. Example: 5,6,8"
     )]
     pub retention_allowed_hours: String,
-    #[env_config(
-        name = "ZO_COMPACT_UPGRADE_V4_SINCE",
-        default = 0,
-        help = "Opt-in format-upgrade lane: settled core files with max_ts >= this Unix microsecond \
-                timestamp (and matching ZO_COMPACT_UPGRADE_V4_STREAMS) are upgraded via the v4 merge \
-                fast path when their data format is < v4, MetaV4 version is below \
-                ZO_VIX_V4_META_VERSION, or .vxi sidecar is below ZO_VIX_INDEX_FORMAT_VERSION. \
-                0 disables format upgrades."
-    )]
-    pub upgrade_v4_since: i64,
-    #[env_config(
-        name = "ZO_COMPACT_UPGRADE_V4_STREAMS",
-        default = "",
-        help = "Comma-separated stream allowlist for ZO_COMPACT_UPGRADE_V4_SINCE. Each entry may be \
-                \"*\", \"<org>/<stream_type>/<stream_name>\", or \"<stream_name>\". Empty disables \
-                format upgrades."
-    )]
-    pub upgrade_v4_streams: String,
 }
 #[derive(Serialize, EnvConfig, Default)]
 pub struct CacheLatestFiles {
@@ -5310,25 +5268,6 @@ fn check_common_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
         ));
     }
 
-    // migrate deprecated ZO_BLOOM_FILTER_DEFAULT_FIELDS into
-    // ZO_FEATURE_BLOOM_FILTER_EXTRA_FIELDS for backward compatibility
-    #[allow(deprecated)]
-    if !cfg.common.bloom_filter_default_fields.is_empty() {
-        log::warn!(
-            "ZO_BLOOM_FILTER_DEFAULT_FIELDS is deprecated and will be removed in v1.0.0, please use ZO_FEATURE_BLOOM_FILTER_EXTRA_FIELDS instead"
-        );
-        if cfg.common.feature_bloom_filter_extra_fields.is_empty() {
-            cfg.common.feature_bloom_filter_extra_fields =
-                cfg.common.bloom_filter_default_fields.clone();
-        } else {
-            cfg.common.feature_bloom_filter_extra_fields = format!(
-                "{},{}",
-                cfg.common.feature_bloom_filter_extra_fields,
-                cfg.common.bloom_filter_default_fields
-            );
-        }
-    }
-
     // check for join match one
     if cfg.common.feature_join_match_one_enabled && cfg.common.feature_join_right_side_max_rows == 0
     {
@@ -5642,26 +5581,11 @@ fn check_memory_config_with(cfg: &mut Config, mem_total: usize) -> Result<(), an
 
     // The vix reader cache defaults to 10% of RAM with NO upper clamp (parsed
     // dictionaries are the working set of every hot query — an artificial cap
-    // silently degrades hosts serving many files). Resolve it BEFORE the
-    // legacy footer knob is defaulted so "legacy knob set, new knob unset"
-    // still honors the operator's explicit value.
+    // silently degrades hosts serving many files).
     if cfg.limit.vix_reader_cache_max_size == 0 {
-        if cfg.limit.inverted_index_footer_cache_max_size > 0 {
-            // compat: fall back to the explicitly-set legacy footer knob (MB)
-            cfg.limit.vix_reader_cache_max_size =
-                cfg.limit.inverted_index_footer_cache_max_size * (SIZE_IN_MB as usize);
-        } else {
-            cfg.limit.vix_reader_cache_max_size = (cfg.limit.mem_total as f64 * 0.10) as usize;
-        }
+        cfg.limit.vix_reader_cache_max_size = (cfg.limit.mem_total as f64 * 0.10) as usize;
     } else {
         cfg.limit.vix_reader_cache_max_size *= SIZE_IN_MB as usize;
-    }
-    if cfg.limit.inverted_index_footer_cache_max_size == 0 {
-        cfg.limit.inverted_index_footer_cache_max_size =
-            ((cfg.limit.mem_total as f64 / SIZE_IN_MB * 0.05) as usize).clamp(100, 1024)
-                * (SIZE_IN_MB as usize);
-    } else {
-        cfg.limit.inverted_index_footer_cache_max_size *= SIZE_IN_MB as usize;
     }
     if cfg.limit.bloom_footer_cache_max_size == 0 {
         // 2% of total mem, clamped to [32, 512] MB. v2 group footers carry
@@ -6004,37 +5928,6 @@ impl Compact {
             self.max_file_size as i64,
             self.max_file_size_compressed as i64,
         )
-    }
-
-    /// Whether the opt-in compactor v4 format-upgrade lane applies to one core file.
-    pub fn should_upgrade_v4(
-        &self,
-        org_id: &str,
-        stream_type: &str,
-        stream_name: &str,
-        file_max_ts: i64,
-    ) -> bool {
-        if self.upgrade_v4_since <= 0 || file_max_ts < self.upgrade_v4_since {
-            return false;
-        }
-        let allowlist = self.upgrade_v4_streams.trim();
-        if allowlist.is_empty() {
-            return false;
-        }
-        allowlist.split(',').map(str::trim).any(|entry| {
-            if entry.is_empty() {
-                return false;
-            }
-            if entry == "*" {
-                return true;
-            }
-            if let Some((org, rest)) = entry.split_once('/')
-                && let Some((stype, sname)) = rest.split_once('/')
-            {
-                return org == org_id && stype == stream_type && sname == stream_name;
-            }
-            entry == stream_name
-        })
     }
 }
 
@@ -8143,44 +8036,6 @@ mod tests {
         cfg.limit.logs_query_retention = "weekly".to_string();
         check_limit_config(&mut cfg).unwrap();
         assert_eq!(cfg.limit.logs_query_retention, "weekly");
-    }
-
-    #[test]
-    #[allow(deprecated)]
-    fn test_check_common_config_bloom_filter_fields_migration() {
-        let mut cfg = Config::init().unwrap();
-        // deprecated ZO_BLOOM_FILTER_DEFAULT_FIELDS should migrate to the new ENV
-        cfg.common.bloom_filter_default_fields = "trace_id,span_id".to_string();
-        cfg.common.feature_bloom_filter_extra_fields = "".to_string();
-        check_common_config(&mut cfg).unwrap();
-        assert_eq!(
-            cfg.common.feature_bloom_filter_extra_fields,
-            "trace_id,span_id"
-        );
-    }
-
-    #[test]
-    #[allow(deprecated)]
-    fn test_check_common_config_bloom_filter_fields_merge() {
-        let mut cfg = Config::init().unwrap();
-        // when both ENVs are set, the deprecated one is merged into the new one
-        cfg.common.bloom_filter_default_fields = "span_id".to_string();
-        cfg.common.feature_bloom_filter_extra_fields = "trace_id".to_string();
-        check_common_config(&mut cfg).unwrap();
-        assert_eq!(
-            cfg.common.feature_bloom_filter_extra_fields,
-            "trace_id,span_id"
-        );
-    }
-
-    #[test]
-    #[allow(deprecated)]
-    fn test_check_common_config_bloom_filter_fields_no_migration() {
-        let mut cfg = Config::init().unwrap();
-        cfg.common.bloom_filter_default_fields = "".to_string();
-        cfg.common.feature_bloom_filter_extra_fields = "trace_id".to_string();
-        check_common_config(&mut cfg).unwrap();
-        assert_eq!(cfg.common.feature_bloom_filter_extra_fields, "trace_id");
     }
 
     #[test]
