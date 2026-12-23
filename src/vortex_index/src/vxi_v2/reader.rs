@@ -26,31 +26,29 @@ use puffin::{
 };
 use zstd::bulk::Decompressor;
 
-#[cfg(test)]
-use super::{
-    BLOB_TAG_DICT_BLOCKS_V2, BLOB_TAG_DICT_V3, BLOB_TAG_PLIST_V2,
-    BLOB_TAG_TERMS_DIR_V2, BLOB_TAG_TERMS_V2, BLOB_TYPE_DICT_BLOCKS_V2, BLOB_TYPE_DICT_V3,
-    BLOB_TYPE_PLIST_V2, BLOB_TYPE_TERMS_DIR_V2, BLOB_TYPE_TERMS_V2, LAYOUT_GEN_VXI_V2,
-    VXI_V2_EAGER_TAIL_BYTES,
-    dict_v2::scan_dict_block,
-    postings_v2::{PostingV2Cursor, intersect_two_postings_v2},
-};
 use super::{
     BITSET_CHUNK_ROWS,
-    dict_v2::{
-        DictV2Index, decompress_dict_block, lookup_in_dict_block,
-        scan_dict_block_while,
-    },
+    dict_v2::{DictV2Index, decompress_dict_block, lookup_in_dict_block, scan_dict_block_while},
     postings_v2::{
-        BitsetChunkTag, PostingV2Header, count_posting_v2_filtered, decode_posting_v2_all,
-        decode_posting_v2_complement, decode_skip_span, intersect_posting_v2_into_bitset,
+        BitsetChunkTag, PostingV2Cursor, PostingV2Header, count_posting_v2_filtered,
+        decode_posting_v2_all, decode_posting_v2_complement, decode_skip_span,
+        intersect_many_postings_v2_ranges, intersect_posting_v2_into_bitset,
         intersect_posting_v2_or_into_bitset, intersect_posting_v2_with_sorted,
-        parse_posting_v2_header, posting_v2_complement_len,
-        posting_v2_header_len, skip_span_ranges_for_targets, subtract_posting_v2_from_bitset,
+        parse_posting_v2_header, posting_v2_complement_len, posting_v2_header_len,
+        skip_span_ranges_for_targets, subtract_posting_v2_from_bitset,
         subtract_posting_v2_from_sorted, union_posting_v2_into_bitset,
     },
     terms_v2::{DecodedSlotBlock, PostingSlot, TermsV2Dir, decode_doc_count_block},
 };
+#[cfg(test)]
+use super::{
+    BLOB_TAG_DICT_BLOCKS_V2, BLOB_TAG_DICT_V3, BLOB_TAG_PLIST_V2, BLOB_TAG_TERMS_DIR_V2,
+    BLOB_TAG_TERMS_V2, BLOB_TYPE_DICT_BLOCKS_V2, BLOB_TYPE_DICT_V3, BLOB_TYPE_PLIST_V2,
+    BLOB_TYPE_TERMS_DIR_V2, BLOB_TYPE_TERMS_V2, LAYOUT_GEN_VXI_V2, VXI_V2_EAGER_TAIL_BYTES,
+    dict_v2::scan_dict_block, postings_v2::intersect_two_postings_v2,
+};
+#[cfg(test)]
+use crate::source::compact_bytes;
 #[cfg(test)]
 use crate::{
     bloom::BloomSectionEntry,
@@ -59,8 +57,6 @@ use crate::{
         PROP_LAYOUT_GEN, PROP_ROW_COUNT, PROP_TERM_COUNT,
     },
 };
-#[cfg(test)]
-use crate::source::compact_bytes;
 use crate::{
     bloom::{FileBloom, parse_file_blooms},
     container::BlobHandle,
@@ -91,7 +87,8 @@ pub enum ContainsEvalOutcome {
     Matched(Vec<u32>),
 }
 
-/// Handle returned by [`VxiV2Reader::open_plist_v2_for_ordinal`] for `VixReader::single_term_plist_cursor`.
+/// Handle returned by [`VxiV2Reader::open_plist_v2_for_ordinal`] for
+/// `VixReader::single_term_plist_cursor`.
 pub enum V2PlistHandle {
     Memory {
         record: Bytes,
@@ -151,8 +148,9 @@ impl VxiV2MergeTable {
                 Ok(false)
             }
             PostingSlot::ExternalPlist { offset, len } => {
-                let s = usize::try_from(offset)
-                    .map_err(|_| VixError::Malformed("vxi_v2 merge plist offset overflow".into()))?;
+                let s = usize::try_from(offset).map_err(|_| {
+                    VixError::Malformed("vxi_v2 merge plist offset overflow".into())
+                })?;
                 let slice = match len {
                     Some(l) => {
                         let e = s
@@ -264,7 +262,8 @@ impl BlobRegion {
             Some(BlobHandle::Ranged(r)) => {
                 let base = r.range.start;
                 let len = r.range.end.saturating_sub(r.range.start);
-                if let Some((raw_source, tail_start, tail_bytes)) = r.source.unwrap_retained_tail() {
+                if let Some((raw_source, tail_start, tail_bytes)) = r.source.unwrap_retained_tail()
+                {
                     let tail_end = tail_start.saturating_add(tail_bytes.len() as u64);
                     let tail = (tail_start <= base && tail_end >= r.range.end)
                         .then_some((tail_start, tail_bytes));
@@ -362,7 +361,7 @@ impl BlobRegion {
                 let mut released = tail
                     .take()
                     .map_or(0, |(_, b)| b.len() + crate::reader::RETAINED_BYTES_OVERHEAD);
-                if let Some((raw_source, _, _)) = source.unwrap_retained_tail() {
+                if let Some((raw_source, ..)) = source.unwrap_retained_tail() {
                     let ptr = Arc::as_ptr(source) as *const () as usize;
                     let before = source.retained_bytes();
                     *source = raw_source;
@@ -412,7 +411,9 @@ impl BlobRegion {
                 if let Some((t_start, t_bytes)) = tail {
                     let t_end = t_start.saturating_add(t_bytes.len() as u64);
                     if abs_s >= *t_start && abs_e <= t_end {
-                        return Ok(t_bytes.slice((abs_s - *t_start) as usize..(abs_e - *t_start) as usize));
+                        return Ok(
+                            t_bytes.slice((abs_s - *t_start) as usize..(abs_e - *t_start) as usize)
+                        );
                     }
                 }
                 block_fetch(source.as_ref(), abs_s..abs_e)
@@ -561,10 +562,12 @@ impl VxiV2Reader {
         terms_v2: Option<BlobHandle>,
         plist_v2: Option<BlobHandle>,
     ) -> Result<Self> {
-        let row_count_u32 = u32::try_from(row_count)
-            .map_err(|_| VixError::Malformed(format!("vxi_v2 row_count {row_count} exceeds u32")))?;
-        let term_count_u32 = u32::try_from(term_count)
-            .map_err(|_| VixError::Malformed(format!("vxi_v2 term_count {term_count} exceeds u32")))?;
+        let row_count_u32 = u32::try_from(row_count).map_err(|_| {
+            VixError::Malformed(format!("vxi_v2 row_count {row_count} exceeds u32"))
+        })?;
+        let term_count_u32 = u32::try_from(term_count).map_err(|_| {
+            VixError::Malformed(format!("vxi_v2 term_count {term_count} exceeds u32"))
+        })?;
 
         let (dict_bytes, dir_bytes) = match (dict_v3, terms_dir_v2) {
             (Some(BlobHandle::Ranged(dr)), Some(BlobHandle::Ranged(tr)))
@@ -612,7 +615,9 @@ impl VxiV2Reader {
 
         if term_count_u32 > 0 {
             if dict_index.blocks.is_empty() {
-                return Err(VixError::Malformed("vxi_v2 dict_v3 has no blocks for non-empty index".into()));
+                return Err(VixError::Malformed(
+                    "vxi_v2 dict_v3 has no blocks for non-empty index".into(),
+                ));
             }
             if terms_dir.term_count != term_count_u32 {
                 return Err(VixError::Malformed(format!(
@@ -657,10 +662,10 @@ impl VxiV2Reader {
         }
         let mut tail_start = total.saturating_sub(VXI_V2_EAGER_TAIL_BYTES);
         let mut tail = block_fetch(source.as_ref(), tail_start..total)?;
-        if tail.len() < FOOTER_SIZE as usize
-            || tail[tail.len() - MAGIC_SIZE as usize..] != MAGIC
-        {
-            return Err(VixError::Malformed("vxi_v2 puffin tail magic mismatch".into()));
+        if tail.len() < FOOTER_SIZE as usize || tail[tail.len() - MAGIC_SIZE as usize..] != MAGIC {
+            return Err(VixError::Malformed(
+                "vxi_v2 puffin tail magic mismatch".into(),
+            ));
         }
         let payload_size = u64::from(u32::from_le_bytes(
             tail[tail.len() - FOOTER_SIZE as usize
@@ -673,7 +678,9 @@ impl VxiV2Reader {
             .and_then(|v| v.checked_add(FOOTER_SIZE))
             .ok_or_else(|| VixError::Malformed("vxi_v2 footer_region overflow".into()))?;
         if footer_region > total {
-            return Err(VixError::Malformed("vxi_v2 footer_region exceeds file len".into()));
+            return Err(VixError::Malformed(
+                "vxi_v2 footer_region exceeds file len".into(),
+            ));
         }
         if footer_region > tail.len() as u64 {
             let new_start = total
@@ -785,8 +792,9 @@ impl VxiV2Reader {
         let (dict_bytes, dir_bytes) = if let Some(ref data) = mem_data {
             (
                 has_dict.then(|| data.slice(dict_range.start as usize..dict_range.end as usize)),
-                has_terms_dir
-                    .then(|| data.slice(terms_dir_range.start as usize..terms_dir_range.end as usize)),
+                has_terms_dir.then(|| {
+                    data.slice(terms_dir_range.start as usize..terms_dir_range.end as usize)
+                }),
             )
         } else {
             let src = ranged_source.as_ref().unwrap();
@@ -796,9 +804,10 @@ impl VxiV2Reader {
             let mut t_out = None;
             if has_dict {
                 if dict_range.start >= tail_start && dict_range.end <= tail_end {
-                    d_out = Some(
-                        tail.slice((dict_range.start - tail_start) as usize..(dict_range.end - tail_start) as usize),
-                    );
+                    d_out = Some(tail.slice(
+                        (dict_range.start - tail_start) as usize
+                            ..(dict_range.end - tail_start) as usize,
+                    ));
                 } else {
                     want.push((0usize, dict_range.clone()));
                 }
@@ -935,7 +944,11 @@ impl VxiV2Reader {
                     .keys()
                     .map(String::capacity)
                     .sum::<usize>();
-        let blooms_bytes = self.blooms.read().as_ref().map_or(0, Self::blooms_map_bytes);
+        let blooms_bytes = self
+            .blooms
+            .read()
+            .as_ref()
+            .map_or(0, Self::blooms_map_bytes);
         self.dict_index.memory_size()
             + self.terms_dir.memory_size()
             + self.fields.owned_heap_bytes()
@@ -1082,11 +1095,9 @@ impl VxiV2Reader {
                 })
                 .collect();
             let fetched = self.dict_blocks_region.fetch_many(ranges, 64 * 1024)?;
-            let est_raw_bytes: usize = bids
-                .iter()
-                .fold(0usize, |acc, &bid| {
-                    acc.saturating_add(self.dict_index.blocks[bid].raw_len as usize)
-                });
+            let est_raw_bytes: usize = bids.iter().fold(0usize, |acc, &bid| {
+                acc.saturating_add(self.dict_index.blocks[bid].raw_len as usize)
+            });
             let _batch_mem = self.reserve_memory(est_raw_bytes)?;
             let mut dec = Decompressor::new()
                 .map_err(|e| VixError::Malformed(format!("dict_v2 zstd dec: {e}")))?;
@@ -1191,7 +1202,8 @@ impl VxiV2Reader {
         Ok(results)
     }
 
-    /// Batched exact lookup for arbitrary `(leaf_idx, key)` pairs (used by `VixReader::resolve_points_in`).
+    /// Batched exact lookup for arbitrary `(leaf_idx, key)` pairs (used by
+    /// `VixReader::resolve_points_in`).
     pub fn resolve_composite_keys_batch(
         &self,
         queries: &[(usize, Vec<u8>)],
@@ -1216,7 +1228,8 @@ impl VxiV2Reader {
         for ((leaf_idx, key, bid), raw) in plan.into_iter().zip(blocks) {
             check_read_cancelled()?;
             if let Some(local_idx) = lookup_in_dict_block(&raw, key)? {
-                let ord = u64::from(self.dict_index.blocks[bid].first_ordinal) + u64::from(local_idx);
+                let ord =
+                    u64::from(self.dict_index.blocks[bid].first_ordinal) + u64::from(local_idx);
                 if ord >= u64::from(self.term_count) {
                     return Err(VixError::Malformed("dict_v2 point ordinal OOB".into()));
                 }
@@ -1260,12 +1273,18 @@ impl VxiV2Reader {
         }
         let start = self.dict_index.find_block(lower)?.unwrap_or(0);
         let mut last = match upper {
-            Some((bound, _)) => self.dict_index.find_block(bound)?.unwrap_or(start).max(start),
+            Some((bound, _)) => self
+                .dict_index
+                .find_block(bound)?
+                .unwrap_or(start)
+                .max(start),
             None => self.dict_index.blocks.len().saturating_sub(1),
         }
         .min(self.dict_index.blocks.len().saturating_sub(1));
         if let Some((bound, inclusive)) = upper
-            && !self.dict_index.block_starts_before(last, bound, inclusive)?
+            && !self
+                .dict_index
+                .block_starts_before(last, bound, inclusive)?
         {
             if last == 0 {
                 return Ok(());
@@ -1710,8 +1729,8 @@ impl VxiV2Reader {
     }
 
     /// Open a `V2PlistHandle` for `VixReader::single_term_plist_cursor` when `ordinal` is backed
-    /// by an external `plist_v2` posting (returns `Ok(None)` for small inline/in-slot/dense-all terms
-    /// so the caller uses the cheap direct bitmap path).
+    /// by an external `plist_v2` posting (returns `Ok(None)` for small inline/in-slot/dense-all
+    /// terms so the caller uses the cheap direct bitmap path).
     pub fn open_plist_v2_for_ordinal(&self, ordinal: u64) -> Result<Option<V2PlistHandle>> {
         if ordinal >= u64::from(self.term_count) {
             return Ok(None);
@@ -1728,10 +1747,14 @@ impl VxiV2Reader {
             let abs = (base + rel.start)..(base + rel.end);
             let total_len = (rel.end - rel.start) as usize;
             let probe_len = total_len.min(64 * 1024);
-            let mut prefix = self.plist_region.fetch_range(rel.start..rel.start + probe_len as u64)?;
+            let mut prefix = self
+                .plist_region
+                .fetch_range(rel.start..rel.start + probe_len as u64)?;
             let header_len = posting_v2_header_len(&prefix)?;
             if header_len > total_len {
-                return Err(VixError::Malformed("plist_v2 header exceeds record len".into()));
+                return Err(VixError::Malformed(
+                    "plist_v2 header exceeds record len".into(),
+                ));
             }
             if header_len > prefix.len() {
                 let rest = self
@@ -1771,7 +1794,7 @@ impl VxiV2Reader {
         Ok(match sb.slot(in_blk)? {
             PostingSlot::DenseAll => 0,
             PostingSlot::Single(_) => 4,
-            PostingSlot::Pair(_, _) => 8,
+            PostingSlot::Pair(..) => 8,
             PostingSlot::Inline { len, .. } => len as usize,
             PostingSlot::ExternalPlist { offset, len } => {
                 let r = self.resolve_external_range(offset, len)?;
@@ -1932,7 +1955,8 @@ impl VxiV2Reader {
         let mut decoded_slots = Vec::with_capacity(ordinals.len());
         for ((&ord, &dc), sb) in ordinals.iter().zip(counts.iter()).zip(slot_blocks.iter()) {
             let slot = sb.slot((ord % bsize) as usize)?;
-            if matches!(slot, PostingSlot::DenseAll) || (dc == u64::from(self.row_count) && dc > 0) {
+            if matches!(slot, PostingSlot::DenseAll) || (dc == u64::from(self.row_count) && dc > 0)
+            {
                 saw_dense = true;
             }
             if (!saw_dense || !allow_dense_shortcut)
@@ -2034,8 +2058,8 @@ impl VxiV2Reader {
         Ok(out)
     }
 
-    /// Count per-ordinal hits inside `filter`, returning `(unfiltered_sum, per_ordinal_filtered_counts)`
-    /// for `VixReader::field_value_counts_filtered_inner`.
+    /// Count per-ordinal hits inside `filter`, returning `(unfiltered_sum,
+    /// per_ordinal_filtered_counts)` for `VixReader::field_value_counts_filtered_inner`.
     pub fn count_ordinals_filtered(
         &self,
         ordinals: &[u64],
@@ -2127,7 +2151,8 @@ impl VxiV2Reader {
                 let pos = ord_idx(ord);
                 let dc = all_counts[pos];
                 let slot = all_slot_blocks[pos].slot((ord % bsize) as usize)?;
-                if matches!(slot, PostingSlot::DenseAll) || (dc == u64::from(self.row_count) && dc > 0)
+                if matches!(slot, PostingSlot::DenseAll)
+                    || (dc == u64::from(self.row_count) && dc > 0)
                 {
                     is_dense = true;
                     break;
@@ -2248,110 +2273,116 @@ impl VxiV2Reader {
             }
         }
 
-        let fetch_leaf_externals = |leaf: &[u64],
-                                    preloaded: &HashMap<u64, Bytes>|
-         -> Result<(HashMap<u64, Bytes>, Option<crate::reader::PendingMemory>)> {
-            let mut ext_ords = Vec::new();
-            let mut ext_ranges = Vec::new();
-            let mut seen = std::collections::HashSet::new();
-            for &ord in leaf {
-                if preloaded.contains_key(&ord) || !seen.insert(ord) {
-                    continue;
+        let fetch_leaf_externals =
+            |leaf: &[u64],
+             preloaded: &HashMap<u64, Bytes>|
+             -> Result<(HashMap<u64, Bytes>, Option<crate::reader::PendingMemory>)> {
+                let mut ext_ords = Vec::new();
+                let mut ext_ranges = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                for &ord in leaf {
+                    if preloaded.contains_key(&ord) || !seen.insert(ord) {
+                        continue;
+                    }
+                    let pos = ord_idx(ord);
+                    if let PostingSlot::ExternalPlist { offset, len } =
+                        all_slot_blocks[pos].slot((ord % bsize) as usize)?
+                    {
+                        ext_ords.push(ord);
+                        ext_ranges.push(self.resolve_external_range(offset, len)?);
+                    }
                 }
-                let pos = ord_idx(ord);
-                if let PostingSlot::ExternalPlist { offset, len } =
-                    all_slot_blocks[pos].slot((ord % bsize) as usize)?
-                {
-                    ext_ords.push(ord);
-                    ext_ranges.push(self.resolve_external_range(offset, len)?);
+                if ext_ranges.is_empty() {
+                    return Ok((HashMap::new(), None));
                 }
-            }
-            if ext_ranges.is_empty() {
-                return Ok((HashMap::new(), None));
-            }
-            let fetched = self.plist_region.fetch_many(ext_ranges, 256 * 1024)?;
-            let mut bytes_total = 0usize;
-            let mut map = HashMap::with_capacity(ext_ords.len());
-            for (ord, b) in ext_ords.into_iter().zip(fetched) {
-                bytes_total = bytes_total.saturating_add(b.len());
-                map.insert(ord, b);
-            }
-            let mem = self.reserve_memory(bytes_total)?;
-            Ok((map, mem))
-        };
+                let fetched = self.plist_region.fetch_many(ext_ranges, 256 * 1024)?;
+                let mut bytes_total = 0usize;
+                let mut map = HashMap::with_capacity(ext_ords.len());
+                for (ord, b) in ext_ords.into_iter().zip(fetched) {
+                    bytes_total = bytes_total.saturating_add(b.len());
+                    map.insert(ord, b);
+                }
+                let mem = self.reserve_memory(bytes_total)?;
+                Ok((map, mem))
+            };
 
-        let decode_sparse_leaf = |leaf: &[u64],
-                                  est_dc: u64,
-                                  preloaded: &HashMap<u64, Bytes>,
-                                  leaf_ext: &HashMap<u64, Bytes>|
-         -> Result<(Vec<u32>, Option<crate::reader::PendingMemory>)> {
-            let mem = self.reserve_memory((est_dc as usize).saturating_mul(4))?;
-            let _decode = acquire_decode_permit()?;
-            if leaf.len() == 1 {
-                let ord = leaf[0];
-                let pos = ord_idx(ord);
-                let dc = all_counts[pos];
-                let sb = &all_slot_blocks[pos];
-                let ids = match sb.slot((ord % bsize) as usize)? {
-                    PostingSlot::DenseAll => (0..self.row_count).collect(),
-                    PostingSlot::Single(d) => vec![d],
-                    PostingSlot::Pair(d0, d1) => vec![d0, d1],
-                    PostingSlot::Inline { offset, len } => {
-                        sb.decode_inline(offset, len, dc as usize)?
-                    }
-                    PostingSlot::ExternalPlist { .. } => {
-                        let bytes = preloaded
-                            .get(&ord)
-                            .or_else(|| leaf_ext.get(&ord))
-                            .ok_or_else(|| VixError::Malformed("missing fetched plist_v2".into()))?;
-                        if bytes.first().copied()
-                            == Some(super::postings_v2::POSTING_CODEC_DENSE_ALL)
-                            || posting_v2_complement_len(bytes).is_some()
-                        {
-                            let _extra = self.reserve_memory(n_rows.saturating_mul(4))?;
+        let decode_sparse_leaf =
+            |leaf: &[u64],
+             est_dc: u64,
+             preloaded: &HashMap<u64, Bytes>,
+             leaf_ext: &HashMap<u64, Bytes>|
+             -> Result<(Vec<u32>, Option<crate::reader::PendingMemory>)> {
+                let mem = self.reserve_memory((est_dc as usize).saturating_mul(4))?;
+                let _decode = acquire_decode_permit()?;
+                if leaf.len() == 1 {
+                    let ord = leaf[0];
+                    let pos = ord_idx(ord);
+                    let dc = all_counts[pos];
+                    let sb = &all_slot_blocks[pos];
+                    let ids = match sb.slot((ord % bsize) as usize)? {
+                        PostingSlot::DenseAll => (0..self.row_count).collect(),
+                        PostingSlot::Single(d) => vec![d],
+                        PostingSlot::Pair(d0, d1) => vec![d0, d1],
+                        PostingSlot::Inline { offset, len } => {
+                            sb.decode_inline(offset, len, dc as usize)?
                         }
-                        decode_posting_v2_all(bytes, self.row_count)?
-                    }
-                };
-                return Ok((ids, mem));
-            }
-            let mut ids = Vec::with_capacity(est_dc as usize);
-            for (idx, &ord) in leaf.iter().enumerate() {
-                if idx.is_multiple_of(256) {
-                    check_read_cancelled()?;
-                }
-                let pos = ord_idx(ord);
-                let dc = all_counts[pos];
-                let sb = &all_slot_blocks[pos];
-                match sb.slot((ord % bsize) as usize)? {
-                    PostingSlot::DenseAll => return Ok(((0..self.row_count).collect(), mem)),
-                    PostingSlot::Single(d) => ids.push(d),
-                    PostingSlot::Pair(d0, d1) => {
-                        ids.push(d0);
-                        ids.push(d1);
-                    }
-                    PostingSlot::Inline { offset, len } => {
-                        ids.extend(sb.decode_inline(offset, len, dc as usize)?);
-                    }
-                    PostingSlot::ExternalPlist { .. } => {
-                        let bytes = preloaded
-                            .get(&ord)
-                            .or_else(|| leaf_ext.get(&ord))
-                            .ok_or_else(|| VixError::Malformed("missing fetched plist_v2".into()))?;
-                        if bytes.first().copied()
-                            == Some(super::postings_v2::POSTING_CODEC_DENSE_ALL)
-                            || posting_v2_complement_len(bytes).is_some()
-                        {
-                            let _extra = self.reserve_memory(n_rows.saturating_mul(4))?;
+                        PostingSlot::ExternalPlist { .. } => {
+                            let bytes = preloaded
+                                .get(&ord)
+                                .or_else(|| leaf_ext.get(&ord))
+                                .ok_or_else(|| {
+                                    VixError::Malformed("missing fetched plist_v2".into())
+                                })?;
+                            if bytes.first().copied()
+                                == Some(super::postings_v2::POSTING_CODEC_DENSE_ALL)
+                                || posting_v2_complement_len(bytes).is_some()
+                            {
+                                let _extra = self.reserve_memory(n_rows.saturating_mul(4))?;
+                            }
+                            decode_posting_v2_all(bytes, self.row_count)?
                         }
-                        ids.extend(decode_posting_v2_all(bytes, self.row_count)?);
+                    };
+                    return Ok((ids, mem));
+                }
+                let mut ids = Vec::with_capacity(est_dc as usize);
+                for (idx, &ord) in leaf.iter().enumerate() {
+                    if idx.is_multiple_of(256) {
+                        check_read_cancelled()?;
+                    }
+                    let pos = ord_idx(ord);
+                    let dc = all_counts[pos];
+                    let sb = &all_slot_blocks[pos];
+                    match sb.slot((ord % bsize) as usize)? {
+                        PostingSlot::DenseAll => return Ok(((0..self.row_count).collect(), mem)),
+                        PostingSlot::Single(d) => ids.push(d),
+                        PostingSlot::Pair(d0, d1) => {
+                            ids.push(d0);
+                            ids.push(d1);
+                        }
+                        PostingSlot::Inline { offset, len } => {
+                            ids.extend(sb.decode_inline(offset, len, dc as usize)?);
+                        }
+                        PostingSlot::ExternalPlist { .. } => {
+                            let bytes = preloaded
+                                .get(&ord)
+                                .or_else(|| leaf_ext.get(&ord))
+                                .ok_or_else(|| {
+                                    VixError::Malformed("missing fetched plist_v2".into())
+                                })?;
+                            if bytes.first().copied()
+                                == Some(super::postings_v2::POSTING_CODEC_DENSE_ALL)
+                                || posting_v2_complement_len(bytes).is_some()
+                            {
+                                let _extra = self.reserve_memory(n_rows.saturating_mul(4))?;
+                            }
+                            ids.extend(decode_posting_v2_all(bytes, self.row_count)?);
+                        }
                     }
                 }
-            }
-            ids.sort_unstable();
-            ids.dedup();
-            Ok((ids, mem))
-        };
+                ids.sort_unstable();
+                ids.dedup();
+                Ok((ids, mem))
+            };
 
         let build_dense_from_leaf = |leaf: &[u64],
                                      preloaded: &HashMap<u64, Bytes>,
@@ -2410,7 +2441,9 @@ impl VxiV2Reader {
                         let bytes = preloaded
                             .get(&ord)
                             .or_else(|| leaf_ext.get(&ord))
-                            .ok_or_else(|| VixError::Malformed("missing fetched plist_v2".into()))?;
+                            .ok_or_else(|| {
+                                VixError::Malformed("missing fetched plist_v2".into())
+                            })?;
                         union_posting_v2_into_bitset(bytes, self.row_count, &mut bits)?;
                     }
                 }
@@ -2795,8 +2828,7 @@ impl VxiV2Reader {
                         }
                     }
                     if leaf_sum_dc <= sparse_cap as u64 {
-                        let (leaf_ext, _leaf_ext_mem) =
-                            fetch_leaf_externals(leaf, &preloaded_ext)?;
+                        let (leaf_ext, _leaf_ext_mem) = fetch_leaf_externals(leaf, &preloaded_ext)?;
                         let (ids, ids_mem) =
                             decode_sparse_leaf(leaf, leaf_sum_dc, &preloaded_ext, &leaf_ext)?;
                         let out_mem = self.reserve_memory(ids.len().saturating_mul(4))?;
@@ -3026,7 +3058,8 @@ impl VxiV2Reader {
         Ok(Some(bm))
     }
 
-    /// Load all term metadata + `plist_v2` + `dict_blocks_v2` in 3 contiguous reads for compaction merge.
+    /// Load all term metadata + `plist_v2` + `dict_blocks_v2` in 3 contiguous reads for compaction
+    /// merge.
     pub fn load_all_for_merge(&self) -> Result<VxiV2MergeTable> {
         let term_count = self.term_count as usize;
         if term_count == 0 {
@@ -3091,7 +3124,8 @@ impl VxiV2Reader {
         })
     }
 
-    /// Stream every `(composite_key, doc_count, doc_ids)` in global ordinal order for `VixReader::for_each_term`.
+    /// Stream every `(composite_key, doc_count, doc_ids)` in global ordinal order for
+    /// `VixReader::for_each_term`.
     pub fn for_each_term_raw(
         &self,
         on_term: &mut dyn FnMut(&[u8], u64, &[u32]) -> anyhow::Result<()>,
@@ -3267,10 +3301,7 @@ impl VxiV2Reader {
                 let mut out = Vec::with_capacity(candidates.len().min(4096));
                 for &id in candidates {
                     let c = (id as usize) / BITSET_CHUNK_ROWS;
-                    let matched = match chunk_tags
-                        .get(c)
-                        .copied()
-                        .unwrap_or(BitsetChunkTag::Empty)
+                    let matched = match chunk_tags.get(c).copied().unwrap_or(BitsetChunkTag::Empty)
                     {
                         BitsetChunkTag::Empty => false,
                         BitsetChunkTag::All => true,
@@ -3325,7 +3356,9 @@ impl VxiV2Reader {
                 }
                 let ranges: Vec<Range<u64>> = spans
                     .iter()
-                    .map(|(_, r)| (rel_range.start + r.start as u64)..(rel_range.start + r.end as u64))
+                    .map(|(_, r)| {
+                        (rel_range.start + r.start as u64)..(rel_range.start + r.end as u64)
+                    })
                     .collect();
                 let fetched = self.plist_region.fetch_many(ranges, 32 * 1024)?;
                 let mut span_map: HashMap<usize, Bytes> = HashMap::with_capacity(spans.len());
@@ -3342,9 +3375,9 @@ impl VxiV2Reader {
                     }
                     let span = skips.partition_point(|s| s.last_doc_id < target);
                     if cur_span != Some(span) {
-                        let slice = span_map
-                            .get(&span)
-                            .ok_or_else(|| VixError::Malformed("missing fetched skip span".into()))?;
+                        let slice = span_map.get(&span).ok_or_else(|| {
+                            VixError::Malformed("missing fetched skip span".into())
+                        })?;
                         decode_skip_span(slice, span, list_count, skips, &mut decoded_span)?;
                         cur_span = Some(span);
                     }
@@ -3400,8 +3433,7 @@ impl VxiV2Reader {
         let mut ext_items: Vec<(u64, Range<u64>)> = Vec::new();
         for (idx, (&ord, &dc)) in neg_ords.iter().zip(counts.iter()).enumerate() {
             let slot = slot_blocks[idx].slot((ord % bsize) as usize)?;
-            if matches!(slot, PostingSlot::DenseAll)
-                || (dc == u64::from(self.row_count) && dc > 0)
+            if matches!(slot, PostingSlot::DenseAll) || (dc == u64::from(self.row_count) && dc > 0)
             {
                 return Ok(BooleanBuffer::new_unset(n_rows));
             }
@@ -3437,7 +3469,7 @@ impl VxiV2Reader {
                     .iter()
                     .map(|item| match *item {
                         InlineSlot::Single(_) => 1,
-                        InlineSlot::Pair(_, _) => 2,
+                        InlineSlot::Pair(..) => 2,
                         InlineSlot::Inline { doc_count, .. } => doc_count,
                     })
                     .sum();
@@ -3463,9 +3495,7 @@ impl VxiV2Reader {
                             len,
                             doc_count,
                         } => {
-                            for d in slot_blocks[block_idx].decode_inline(
-                                offset, len, doc_count,
-                            )? {
+                            for d in slot_blocks[block_idx].decode_inline(offset, len, doc_count)? {
                                 push_checked(d, &mut excluded)?;
                             }
                         }
@@ -3624,6 +3654,122 @@ impl VxiV2Reader {
         Ok(candidates)
     }
 
+    /// Streaming bounded exact-AND evaluation across sorted, disjoint doc-id `ranges`,
+    /// returning up to `limit_per_range` ascending matches from each range without decoding
+    /// full postings into a file-wide `BooleanBuffer`.
+    ///
+    /// Returns `Ok(None)` when the rarest term is tiny and a later term is a large external
+    /// plist where partial skip-block probing in `intersect_ordinal_leaves` avoids fetching
+    /// the large plist, or if `ranges` are not monotonically non-overlapping.
+    pub fn eval_exact_and_in_ranges_limit(
+        &self,
+        ords: &[u64],
+        ranges: &[Range<u32>],
+        limit_per_range: usize,
+    ) -> Result<Option<Vec<u32>>> {
+        if limit_per_range == 0 || ranges.is_empty() || self.row_count == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        if !ranges.windows(2).all(|w| w[0].end <= w[1].start) {
+            return Ok(None);
+        }
+
+        let emit_dense = || -> Vec<u32> {
+            let mut out =
+                Vec::with_capacity(ranges.len().saturating_mul(limit_per_range).min(65_536));
+            let lim_u32 = u32::try_from(limit_per_range).unwrap_or(u32::MAX);
+            for r in ranges {
+                let lo = r.start.min(self.row_count);
+                let hi = r.end.min(self.row_count);
+                if lo < hi {
+                    let take = lim_u32.min(hi - lo);
+                    out.extend(lo..lo + take);
+                }
+            }
+            out
+        };
+
+        if ords.is_empty() {
+            return Ok(Some(emit_dense()));
+        }
+
+        let (counts, slot_blocks) = self.load_doc_counts_and_slots_batched(ords)?;
+        let bsize = u64::from(self.terms_dir.block_ordinals);
+        let mut items: Vec<(u64, PostingSlot, Arc<DecodedSlotBlock>)> =
+            Vec::with_capacity(ords.len());
+        for ((&ord, dc), sb) in ords.iter().zip(counts).zip(slot_blocks) {
+            let slot = sb.slot((ord % bsize) as usize)?;
+            if dc == 0 {
+                return Ok(Some(Vec::new()));
+            }
+            if matches!(slot, PostingSlot::DenseAll) || dc == u64::from(self.row_count) {
+                continue;
+            }
+            items.push((dc, slot, sb));
+        }
+        if items.is_empty() {
+            return Ok(Some(emit_dense()));
+        }
+        items.sort_by_key(|x| x.0);
+
+        const LARGE_EXT_PLIST_BYTES: u64 = 512 * 1024;
+        let rarest_is_tiny = items[0].0 <= 64;
+        let mut ext_indices: Vec<usize> = Vec::new();
+        let mut ext_ranges: Vec<Range<u64>> = Vec::new();
+        for (idx, (_, slot, _)) in items.iter().enumerate() {
+            if let PostingSlot::ExternalPlist { offset, len } = *slot {
+                let range = self.resolve_external_range(offset, len)?;
+                if rarest_is_tiny && idx > 0 && (range.end - range.start) > LARGE_EXT_PLIST_BYTES {
+                    return Ok(None);
+                }
+                ext_indices.push(idx);
+                ext_ranges.push(range);
+            }
+        }
+
+        let mut ext_bytes: Vec<Option<Bytes>> = vec![None; items.len()];
+        if !ext_ranges.is_empty() {
+            let fetched = self.plist_region.fetch_many(ext_ranges, 64 * 1024)?;
+            for (idx, b) in ext_indices.into_iter().zip(fetched) {
+                ext_bytes[idx] = Some(b);
+            }
+        }
+
+        let _decode = acquire_decode_permit()?;
+        let mut cursors: Vec<PostingV2Cursor<'_>> = Vec::with_capacity(items.len());
+        for (idx, (dc, slot, sb)) in items.iter().enumerate() {
+            let cursor = match *slot {
+                PostingSlot::Single(d) => PostingV2Cursor::from_sorted_vec(vec![d], self.row_count),
+                PostingSlot::Pair(d0, d1) => {
+                    PostingV2Cursor::from_sorted_vec(vec![d0, d1], self.row_count)
+                }
+                PostingSlot::Inline { offset, len } => {
+                    let docs = sb.decode_inline(offset, len, *dc as usize)?;
+                    PostingV2Cursor::from_sorted_vec(docs, self.row_count)
+                }
+                PostingSlot::DenseAll => PostingV2Cursor::dense_all(self.row_count),
+                PostingSlot::ExternalPlist { .. } => {
+                    let bytes = ext_bytes[idx].as_deref().ok_or_else(|| {
+                        VixError::Malformed("missing fetched external plist".into())
+                    })?;
+                    PostingV2Cursor::from_plist(bytes, self.row_count)?
+                }
+            };
+            cursors.push(cursor);
+        }
+
+        let clamped: Vec<Range<u32>> = ranges
+            .iter()
+            .filter_map(|r| {
+                let lo = r.start.min(self.row_count);
+                let hi = r.end.min(self.row_count);
+                (lo < hi).then_some(lo..hi)
+            })
+            .collect();
+        let out = intersect_many_postings_v2_ranges(&mut cursors, &clamped, Some(limit_per_range))?;
+        Ok(Some(out))
+    }
+
     #[cfg(test)]
     pub fn intersect_exact_terms(
         &self,
@@ -3712,7 +3858,9 @@ impl VxiV2Reader {
                 (0..self.row_count).collect()
             }
             PostingSlot::Inline { offset, len } => {
-                items[0].3.decode_inline(*offset, *len, items[0].1 as usize)?
+                items[0]
+                    .3
+                    .decode_inline(*offset, *len, items[0].1 as usize)?
             }
             PostingSlot::ExternalPlist { .. } => {
                 let _mem = self.reserve_memory((items[0].1 as usize).saturating_mul(4))?;
@@ -3796,7 +3944,9 @@ impl VxiV2Reader {
                 m.blocks_offset..m.blocks_offset + u64::from(m.comp_len)
             })
             .collect();
-        let fetched = self.dict_blocks_region.fetch_many(ranges, 2 * 1024 * 1024)?;
+        let fetched = self
+            .dict_blocks_region
+            .fetch_many(ranges, 2 * 1024 * 1024)?;
 
         let worker_count = if n_blocks < 8 {
             1
@@ -3815,7 +3965,9 @@ impl VxiV2Reader {
             needle.to_vec()
         };
 
-        let scan_slice = |metas: &[super::DictV2BlockMeta], comp_slice: &[Bytes]| -> Result<Vec<u64>> {
+        let scan_slice = |metas: &[super::DictV2BlockMeta],
+                          comp_slice: &[Bytes]|
+         -> Result<Vec<u64>> {
             let mut dec = Decompressor::new()
                 .map_err(|e| VixError::Malformed(format!("dict_v2 parallel zstd: {e}")))?;
             let mut scratch = Vec::with_capacity(72 * 1024);
@@ -3831,7 +3983,8 @@ impl VxiV2Reader {
                         return;
                     }
                     let token = &key[2..];
-                    if token == [0x00, 0xFF, 0xFF] || crate::numeric::is_numeric_value_token(token) {
+                    if token == [0x00, 0xFF, 0xFF] || crate::numeric::is_numeric_value_token(token)
+                    {
                         return;
                     }
                     let hit = if needle_lower.is_empty() {

@@ -1002,8 +1002,8 @@ impl PlistCursor {
                                     v.insert(tmp)
                                 }
                             };
-                            let before =
-                                (span * crate::vxi_v2::PLIST_V2_SKIP_DOCS).min(*list_count as usize);
+                            let before = (span * crate::vxi_v2::PLIST_V2_SKIP_DOCS)
+                                .min(*list_count as usize);
                             let in_span = buf.partition_point(|&id| id < clamped);
                             let raw_rank = (before + in_span) as u64;
                             out.push(if *complement {
@@ -1223,8 +1223,9 @@ impl PlistCursor {
                             .take(c1.saturating_sub(c0) + 1)
                         {
                             if tag == crate::vxi_v2::BitsetChunkTag::Raw {
-                                let chunk_rows = crate::vxi_v2::BITSET_CHUNK_ROWS
-                                    .min(total.saturating_sub(c * crate::vxi_v2::BITSET_CHUNK_ROWS));
+                                let chunk_rows = crate::vxi_v2::BITSET_CHUNK_ROWS.min(
+                                    total.saturating_sub(c * crate::vxi_v2::BITSET_CHUNK_ROWS),
+                                );
                                 let nbytes = chunk_rows.div_ceil(8) as u64;
                                 let off = chunk_offsets[c] as u64;
                                 touched.push(c);
@@ -1243,8 +1244,8 @@ impl PlistCursor {
                         for c in c0..=c1.min(chunk_tags.len().saturating_sub(1)) {
                             check_read_cancelled()?;
                             let chunk_lo = (c * crate::vxi_v2::BITSET_CHUNK_ROWS) as u32;
-                            let chunk_hi = (((c + 1) * crate::vxi_v2::BITSET_CHUNK_ROWS) as u32)
-                                .min(hi);
+                            let chunk_hi =
+                                (((c + 1) * crate::vxi_v2::BITSET_CHUNK_ROWS) as u32).min(hi);
                             let lo = start.max(chunk_lo);
                             match chunk_tags[c] {
                                 crate::vxi_v2::BitsetChunkTag::Empty => {}
@@ -2192,7 +2193,9 @@ impl VixReader {
                             };
                             let len = zstd::zstd_safe::get_frame_content_size(&compressed)
                                 .map_err(|e| {
-                                    VixError::Malformed(format!("dict index zstd frame header: {e}"))
+                                    VixError::Malformed(format!(
+                                        "dict index zstd frame header: {e}"
+                                    ))
                                 })?
                                 .ok_or_else(|| {
                                     VixError::Malformed(
@@ -2227,7 +2230,9 @@ impl VixReader {
                             .map(|property| {
                                 serde_json::from_str::<crate::dict_blocks::DictFieldPages>(property)
                                     .map_err(|e| {
-                                        VixError::Malformed(format!("invalid dict field pages: {e}"))
+                                        VixError::Malformed(format!(
+                                            "invalid dict field pages: {e}"
+                                        ))
                                     })
                             })
                             .transpose()?,
@@ -2247,11 +2252,9 @@ impl VixReader {
                             .dict
                             .ok_or_else(|| VixError::Malformed("missing dict blob".to_string()))?,
                     );
-                    dict_blocks_blob = Some(
-                        index.dict_blocks.ok_or_else(|| {
-                            VixError::Malformed("missing dict_blocks blob".to_string())
-                        })?,
-                    );
+                    dict_blocks_blob = Some(index.dict_blocks.ok_or_else(|| {
+                        VixError::Malformed("missing dict_blocks blob".to_string())
+                    })?);
                     if index.terms.is_none() {
                         return Err(VixError::Malformed("missing terms blob".to_string()));
                     }
@@ -2782,6 +2785,25 @@ impl VixReader {
     pub fn count(&self, query: &VixQuery) -> anyhow::Result<u64> {
         let _pending = self.memory.reserve(0)?;
         let result = self.count_inner(query, None)?;
+        check_read_cancelled()?;
+        Ok(result)
+    }
+
+    /// Streaming bounded evaluation of an exact-AND / single-field-FTS-AND query
+    /// across sorted, disjoint doc-id `ranges` on `.vxi` v2 files, returning up to
+    /// `limit_per_range` ascending matches per range without materializing a
+    /// file-wide `BooleanBuffer`.
+    ///
+    /// Returns `Ok(None)` when the file or query shape is ineligible so the caller
+    /// can fall back cleanly to [`Self::eval`].
+    pub fn eval_exact_and_limit(
+        &self,
+        query: &VixQuery,
+        ranges: &[std::ops::Range<u64>],
+        limit_per_range: usize,
+    ) -> anyhow::Result<Option<Vec<u32>>> {
+        let _pending = self.memory.reserve(0)?;
+        let result = self.eval_exact_and_limit_inner(query, ranges, limit_per_range)?;
         check_read_cancelled()?;
         Ok(result)
     }
@@ -4187,11 +4209,13 @@ impl VixReader {
             return Ok(());
         }
         if let Some(v2) = &self.vxi_v2 {
-            return v2.for_each_term_raw(on_term).map_err(|e| match e.downcast::<VixError>() {
-                Ok(v @ VixError::Malformed(_)) => unbuildable(v),
-                Ok(other) => other.into(),
-                Err(orig) => orig,
-            });
+            return v2
+                .for_each_term_raw(on_term)
+                .map_err(|e| match e.downcast::<VixError>() {
+                    Ok(v @ VixError::Malformed(_)) => unbuildable(v),
+                    Ok(other) => other.into(),
+                    Err(orig) => orig,
+                });
         }
         let terms_blob = self
             .terms_blob
@@ -5621,12 +5645,7 @@ impl VixReader {
             if range.start == range.end {
                 return Ok(());
             }
-            let v4_res = v4.visit_dict_chunks_in_range(
-                name,
-                range,
-                include_timestamps,
-                visitor,
-            );
+            let v4_res = v4.visit_dict_chunks_in_range(name, range, include_timestamps, visitor);
             check_read_cancelled()?;
             match v4_res {
                 Err(VixError::Callback(e)) => return Err(e),
@@ -6350,6 +6369,211 @@ impl VixReader {
         .map(Some)
     }
 
+    fn eval_exact_and_limit_inner(
+        &self,
+        query: &VixQuery,
+        ranges: &[std::ops::Range<u64>],
+        limit_per_range: usize,
+    ) -> Result<Option<Vec<u32>>> {
+        check_read_cancelled()?;
+        let Some(v2) = &self.vxi_v2 else {
+            return Ok(None);
+        };
+        if self.row_count > u64::from(u32::MAX) {
+            return Ok(None);
+        }
+        let row_count_u32 = self.row_count as u32;
+        if limit_per_range == 0 || ranges.is_empty() || row_count_u32 == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let mut u32_ranges: Vec<std::ops::Range<u32>> = Vec::with_capacity(ranges.len());
+        for r in ranges {
+            let lo = r.start.min(self.row_count) as u32;
+            let hi = r.end.min(self.row_count) as u32;
+            if let Some(prev) = u32_ranges.last()
+                && lo < prev.end
+            {
+                return Ok(None);
+            }
+            if lo < hi {
+                u32_ranges.push(lo..hi);
+            }
+        }
+        if u32_ranges.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        if !self.index_enabled && !matches!(query, VixQuery::All) {
+            return Ok(None);
+        }
+
+        let mut scopes = self.query_vec::<Admitted<Vec<u16>>>(1)?;
+        let mut flat = self.query_vec::<(&VixQuery, usize)>(4)?;
+        self.flatten_and(std::slice::from_ref(query), 0, &mut flat, &mut scopes)?;
+        let scope_of = |index: usize| -> Option<&[u16]> {
+            if index == 0 {
+                None
+            } else {
+                Some(scopes.value[index - 1].value.as_slice())
+            }
+        };
+
+        let mut points = self.query_vec::<&VixQuery>(flat.value.len())?;
+        let mut tokens = self.query_vec::<(&[u8], usize)>(flat.value.len())?;
+        for &(sub, scope_index) in flat.value.iter() {
+            check_read_cancelled()?;
+            match sub {
+                VixQuery::All => {}
+                VixQuery::Nothing => return Ok(Some(Vec::new())),
+                VixQuery::Exact { .. } | VixQuery::KeyExists { .. } => points.push(sub)?,
+                VixQuery::TokenAnyField { token } => {
+                    tokens.push((token.as_slice(), scope_index))?;
+                }
+                _ => return Ok(None),
+            }
+        }
+
+        if points.value.is_empty() && tokens.value.is_empty() {
+            return v2.eval_exact_and_in_ranges_limit(&[], &u32_ranges, limit_per_range);
+        }
+
+        let point_count = points.value.len();
+        let mut point_keys = self.query_vec::<&[u8]>(point_count)?;
+        let mut point_fids = self.query_vec::<u16>(point_count)?;
+        let mut point_fields = self.query_vec::<u16>(point_count)?;
+        for sub in points.value.iter() {
+            let (token, fid) = match sub {
+                VixQuery::Exact { field, token } => {
+                    (token.as_slice(), self.require_field_id(field)?)
+                }
+                VixQuery::KeyExists { path } => (path.as_bytes(), KEY_FIELD_ID),
+                _ => unreachable!(),
+            };
+            point_keys.push(token)?;
+            point_fids.push(fid)?;
+            point_fields.push(fid)?;
+        }
+        point_fields.value.sort_unstable();
+        point_fields.value.dedup();
+
+        let mut token_keys = self.query_vec::<&[u8]>(tokens.value.len())?;
+        let mut token_fields = self.query_vec::<u16>(0)?;
+        let mut broad = false;
+        for &(token, scope_index) in tokens.value.iter() {
+            token_keys.push(token)?;
+            match scope_of(scope_index) {
+                None => broad = true,
+                Some(fids) => {
+                    for &fid in fids {
+                        token_fields.push(fid)?;
+                    }
+                }
+            }
+        }
+        if broad {
+            for &fid in &self.indexed_field_ids {
+                token_fields.push(fid)?;
+            }
+        }
+        token_fields.value.sort_unstable();
+        token_fields.value.dedup();
+        let token_admit = |leaf: usize, fid: u16| match scope_of(tokens.value[leaf].1) {
+            None => true,
+            Some(fids) => fids.binary_search(&fid).is_ok(),
+        };
+
+        let mut ords: Vec<u64> = Vec::with_capacity(point_count + tokens.value.len());
+        let token_bytes = if !tokens.value.is_empty() && point_count > 0 {
+            self.planned_point_bytes(
+                &token_keys.value,
+                &token_fields.value,
+                broad,
+                &token_admit,
+                MERGED_POINT_WAVE_MAX_BYTES,
+            )?
+        } else {
+            0
+        };
+        let merge_tokens = point_count > 0
+            && !tokens.value.is_empty()
+            && token_bytes <= MERGED_POINT_WAVE_MAX_BYTES;
+
+        if merge_tokens {
+            let mut keys = self.query_vec::<&[u8]>(point_count + tokens.value.len())?;
+            for &k in point_keys.value.iter() {
+                keys.push(k)?;
+            }
+            for &k in token_keys.value.iter() {
+                keys.push(k)?;
+            }
+            let mut fields =
+                self.query_vec::<u16>(point_fields.value.len() + token_fields.value.len())?;
+            for &f in point_fields.value.iter() {
+                fields.push(f)?;
+            }
+            for &f in token_fields.value.iter() {
+                fields.push(f)?;
+            }
+            fields.value.sort_unstable();
+            fields.value.dedup();
+            let resolved =
+                self.resolve_points_in(&keys.value, &fields.value, broad, |leaf, fid| {
+                    if leaf < point_count {
+                        point_fids.value[leaf] == fid
+                    } else {
+                        token_admit(leaf - point_count, fid)
+                    }
+                })?;
+            for leaf_ords in &resolved.value {
+                if leaf_ords.value.is_empty() {
+                    return Ok(Some(Vec::new()));
+                }
+                if leaf_ords.value.len() > 1 {
+                    return Ok(None);
+                }
+                ords.push(leaf_ords.value[0]);
+            }
+        } else {
+            if point_count > 0 {
+                let resolved = self.resolve_points_in(
+                    &point_keys.value,
+                    &point_fields.value,
+                    false,
+                    |leaf, fid| point_fids.value[leaf] == fid,
+                )?;
+                for leaf_ords in &resolved.value {
+                    if leaf_ords.value.is_empty() {
+                        return Ok(Some(Vec::new()));
+                    }
+                    if leaf_ords.value.len() > 1 {
+                        return Ok(None);
+                    }
+                    ords.push(leaf_ords.value[0]);
+                }
+            }
+            if !tokens.value.is_empty() {
+                let resolved = self.resolve_points_in(
+                    &token_keys.value,
+                    &token_fields.value,
+                    broad,
+                    token_admit,
+                )?;
+                for leaf_ords in &resolved.value {
+                    if leaf_ords.value.is_empty() {
+                        return Ok(Some(Vec::new()));
+                    }
+                    if leaf_ords.value.len() > 1 {
+                        return Ok(None);
+                    }
+                    ords.push(leaf_ords.value[0]);
+                }
+            }
+        }
+
+        ords.sort_unstable();
+        ords.dedup();
+        v2.eval_exact_and_in_ranges_limit(&ords, &u32_ranges, limit_per_range)
+    }
+
     fn eval_query(&self, query: &VixQuery, scope: Option<&[u16]>) -> Result<BooleanBuffer> {
         self.eval_query_inner(query, scope, true)
     }
@@ -6611,8 +6835,9 @@ impl VixReader {
         } else {
             0
         };
-        let merge_tokens =
-            point_count > 0 && !tokens.value.is_empty() && token_bytes <= MERGED_POINT_WAVE_MAX_BYTES;
+        let merge_tokens = point_count > 0
+            && !tokens.value.is_empty()
+            && token_bytes <= MERGED_POINT_WAVE_MAX_BYTES;
         let merge_ors = point_count > 0
             && or_arm_count > 0
             && or_bytes.saturating_add(if merge_tokens { token_bytes } else { 0 })
@@ -6668,7 +6893,11 @@ impl VixReader {
             }
             let field_cap = point_fields.value.len()
                 + if merge_ors { or_fields.value.len() } else { 0 }
-                + if merge_tokens { token_fields.value.len() } else { 0 };
+                + if merge_tokens {
+                    token_fields.value.len()
+                } else {
+                    0
+                };
             let mut fields = self.query_vec::<u16>(field_cap)?;
             for &fid in point_fields.value.iter() {
                 fields.push(fid)?;
@@ -6782,12 +7011,8 @@ impl VixReader {
         }
 
         if !tokens_done {
-            let resolved = self.resolve_points_in(
-                &token_keys.value,
-                &token_fields.value,
-                broad,
-                token_admit,
-            )?;
+            let resolved =
+                self.resolve_points_in(&token_keys.value, &token_fields.value, broad, token_admit)?;
             for ordinals in resolved.value {
                 if ordinals.value.is_empty() {
                     return Ok(BooleanBuffer::new_unset(len));
@@ -6899,7 +7124,8 @@ impl VixReader {
                 acc = Some(next);
             } else {
                 for &(sub, scope_index) in point_nots.value.iter() {
-                    let bitmap = self.eval_query_inner(sub, scope_of(scope_index), fuse_contains)?;
+                    let bitmap =
+                        self.eval_query_inner(sub, scope_of(scope_index), fuse_contains)?;
                     let next = match &acc {
                         Some(prev) => prev & &bitmap,
                         None => bitmap,
@@ -6943,12 +7169,10 @@ impl VixReader {
         unique_fids.value.sort_unstable();
         unique_fids.value.dedup();
 
-        let resolved = self.resolve_points_in(
-            &keys.value,
-            &unique_fids.value,
-            false,
-            |leaf, fid| term_fids.value[leaf] == fid,
-        )?;
+        let resolved =
+            self.resolve_points_in(&keys.value, &unique_fids.value, false, |leaf, fid| {
+                term_fids.value[leaf] == fid
+            })?;
         let total_ords: usize = resolved.value.iter().map(|o| o.value.len()).sum();
         if total_ords == 0 {
             return Ok(acc);
@@ -6968,11 +7192,7 @@ impl VixReader {
         self.subtract_v1_ordinals(acc, &neg_ords.value)
     }
 
-    fn subtract_v1_ordinals(
-        &self,
-        acc: BooleanBuffer,
-        neg_ords: &[u64],
-    ) -> Result<BooleanBuffer> {
+    fn subtract_v1_ordinals(&self, acc: BooleanBuffer, neg_ords: &[u64]) -> Result<BooleanBuffer> {
         let small_record_bytes = self.partial_record_min_bytes;
         const PARTIAL_GROUP_RATIO: u64 = 4;
         const PLIST_FETCH_GAP_BYTES: u64 = 1024 * 1024;
@@ -7116,8 +7336,8 @@ impl VixReader {
             };
             let record_len = window.1 - window.0;
             let header_len = postings::record_header_len_for(*doc_count as usize) as u64;
-            let entries = (*doc_count as usize / postings::BLOCK_LEN)
-                .div_ceil(postings::SKIP_STRIDE) as u64;
+            let entries =
+                (*doc_count as usize / postings::BLOCK_LEN).div_ceil(postings::SKIP_STRIDE) as u64;
             let full = record_len <= small_record_bytes
                 || header_len >= record_len
                 || bound.saturating_mul(PARTIAL_GROUP_RATIO) > entries;
@@ -7171,9 +7391,7 @@ impl VixReader {
             )?;
             let mut slots = Vec::with_capacity(windows.len());
             for group in windows {
-                wave_b.push(
-                    window.0 + group.range.start as u64..window.0 + group.range.end as u64,
-                );
+                wave_b.push(window.0 + group.range.start as u64..window.0 + group.range.end as u64);
                 slots.push((group, wave_b.len() - 1));
             }
             group_plans.push(V1GroupPlan {
@@ -7254,10 +7472,8 @@ impl VixReader {
         let fid = self.field_id(field)?;
         if let Some(v2) = &self.vxi_v2 {
             let walk_bytes = v2.field_compressed_dict_bytes(fid);
-            return (walk_bytes >= self.walk_verify_min_bytes).then_some(WalkPlan {
-                field,
-                walk_bytes,
-            });
+            return (walk_bytes >= self.walk_verify_min_bytes)
+                .then_some(WalkPlan { field, walk_bytes });
         }
         let directory = self.dict_field_pages.as_ref()?;
         let slot = directory
@@ -9383,7 +9599,7 @@ impl VixReader {
                         .map_err(|e| VixError::Malformed(format!("v2 doc_count batch: {e}")))?;
                     visitor(batch)?;
                 }
-                RowSelection::Vortex(_) | RowSelection::VortexRange(_, _) => {
+                RowSelection::Vortex(_) | RowSelection::VortexRange(..) => {
                     return Err(VixError::UnsupportedFormat(
                         "vxi_v2 scan_doc_count_batches does not accept Vortex selections".into(),
                     ));

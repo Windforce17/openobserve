@@ -253,6 +253,44 @@ pub(super) fn simple_select(
     Ok(candidates)
 }
 
+/// Bounded-cursor counterpart of [`simple_select`]: turns pre-selected
+/// ascending candidate `rows` (already limited to `limit` for globally
+/// `ts_desc` files, or `limit` per proven `ts_desc` region for concat files)
+/// into exact best-first `(_timestamp, doc_id)` candidates.
+pub(super) fn simple_select_from_rows(
+    reader: &VixReader,
+    rows: &[u32],
+    limit: usize,
+    ascend: bool,
+) -> anyhow::Result<Vec<(i64, u32)>> {
+    if rows.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let u64_rows: Vec<u64> = rows.iter().map(|&r| u64::from(r)).collect();
+    if !reader.row_order().is_ts_desc() {
+        let take = limit.min(u64_rows.len());
+        return select_top_by_value(reader, u64_rows, take, ascend);
+    }
+    let timestamps = read_timestamps(reader, Some(&u64_rows))?;
+    if timestamps.null_count() > 0 {
+        return Err(anyhow::anyhow!(
+            "missing {TIMESTAMP_COL_NAME} value in select candidates"
+        ));
+    }
+    let mut candidates: Vec<(i64, u32)> = u64_rows
+        .iter()
+        .enumerate()
+        .map(|(i, &row)| (timestamps.value(i), row as u32))
+        .collect();
+    if ascend {
+        candidates.sort_unstable();
+    } else {
+        candidates.sort_unstable_by(|a, b| b.cmp(a));
+    }
+    candidates.truncate(limit);
+    Ok(candidates)
+}
+
 /// [`simple_select`] for files whose stored order proves nothing (#51c-c
 /// concat files without proven regions): read every matched row's
 /// `_timestamp` and select the true top-`take` by VALUE (partial select,
@@ -1366,18 +1404,19 @@ fn visit_selected_dict_chunks_inner(
     }
     let mut visit_range = |range: std::ops::Range<u64>| -> anyhow::Result<()> {
         const CHUNK_ROWS: u64 = 65_536;
-        let max_dense_batch_rows: u64 = if reader.is_v4() { 1_048_576 } else { CHUNK_ROWS };
+        let max_dense_batch_rows: u64 = if reader.is_v4() {
+            1_048_576
+        } else {
+            CHUNK_ROWS
+        };
         let mut pending_dense: Option<std::ops::Range<u64>> = None;
         let flush_dense = |pending: &mut Option<std::ops::Range<u64>>,
                            visitor: &mut DocsDictChunkVisitor<'_>|
          -> anyhow::Result<()> {
             if let Some(dense) = pending.take() {
-                reader.visit_docs_dict_chunks(
-                    field,
-                    dense,
-                    window.is_some(),
-                    &mut |batch| visitor(batch, None),
-                )?;
+                reader.visit_docs_dict_chunks(field, dense, window.is_some(), &mut |batch| {
+                    visitor(batch, None)
+                })?;
             }
             Ok(())
         };

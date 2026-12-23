@@ -291,8 +291,8 @@ pub async fn vix_search(
             &idx_optimize_mode,
             Some(IndexOptimizeMode::SimpleHistogram(..))
         );
-    let native_count = single_equality
-        && matches!(&idx_optimize_mode, Some(IndexOptimizeMode::SimpleCount));
+    let native_count =
+        single_equality && matches!(&idx_optimize_mode, Some(IndexOptimizeMode::SimpleCount));
     let all_histogram = condition_all
         && matches!(
             &idx_optimize_mode,
@@ -2293,8 +2293,9 @@ fn translate_condition_to_v4_docs(
     cond: &crate::index::Condition,
     allow_partial: bool,
 ) -> Option<(vortex_index::v4::VixV4DocsExpr, bool)> {
-    use crate::index::{Condition, NumericKind};
     use vortex_index::v4::{VixV4DocsExpr, VixV4StrPredicate};
+
+    use crate::index::{Condition, NumericKind};
 
     match cond {
         Condition::NormalizedOr(inner) => translate_condition_to_v4_docs(inner, allow_partial),
@@ -2611,17 +2612,10 @@ async fn search_vix_docs_optimized(
             .ok()
             .filter(|size| *size > 0)
             .zip(tokio::runtime::Handle::try_current().ok())
-            .map(|(size, handle)| {
-                VixDocsInput::Ranged {
-                    key: key.clone(),
-                    size,
-                    source: Arc::new(LadderRangeSource::new(
-                        account.clone(),
-                        &key,
-                        size,
-                        handle,
-                    )),
-                }
+            .map(|(size, handle)| VixDocsInput::Ranged {
+                key: key.clone(),
+                size,
+                source: Arc::new(LadderRangeSource::new(account.clone(), &key, size, handle)),
             }),
         VixReadMode::Cached => None,
     };
@@ -2858,11 +2852,7 @@ fn evaluate_vix_index(
     full_text_fields: Option<&[String]>,
 ) -> anyhow::Result<RawVixResult> {
     let absent_or_enabled = get_config().limit.vix_absent_or_pruning_enabled;
-    let simplified = absent_or::simplify(
-        reader,
-        condition,
-        absent_or_enabled,
-    );
+    let simplified = absent_or::simplify(reader, condition, absent_or_enabled);
     let condition = simplified.as_ref().unwrap_or(condition);
     evaluate_vix_index_with_flags(
         trace_id,
@@ -3067,9 +3057,7 @@ fn evaluate_vix_index_with_flags(
     // back); fields NO document carries evaluate to the exact empty result
     // (the file is eliminated, not scanned). match_all values tokenize with
     // the canonical index tokenizer (the writer's).
-    let drop_absent_or_arms = absent_or_enabled
-        && reader.has_index()
-        && reader.columns_complete();
+    let drop_absent_or_arms = absent_or_enabled && reader.has_index() && reader.columns_complete();
     let (query, verdicts) = match condition.to_vix_query_detailed_with_arm_guard(
         trace_id,
         &|field| field_capability(reader, field),
@@ -3077,9 +3065,7 @@ fn evaluate_vix_index_with_flags(
         fulltext_servable,
         &|idx| safe_conjuncts.get(idx).copied().unwrap_or(true),
         drop_absent_or_arms,
-        &|arm, cap| {
-            crate::index::pruning::arm_candidates_safe(arm, cap, reader, &docs)
-        },
+        &|arm, cap| crate::index::pruning::arm_candidates_safe(arm, cap, reader, &docs),
     ) {
         Ok(built) => built,
         // M16 §4: the whole condition is ONE skipped conjunct
@@ -3410,6 +3396,23 @@ fn evaluate_vix_index_with_flags(
             // ones refined by the residual above — every candidate row
             // survives the filter, so the pruner may count it. A refused
             // superset select falls to the row-id arm below.
+            if !ascend && query_is_exact && file_in_range && limit > 0 {
+                let ranges = if reader.row_order().is_ts_desc() {
+                    Some(vec![0..reader.row_count()])
+                } else {
+                    reader.ts_desc_row_ranges()
+                };
+                if let Some(ranges) = ranges
+                    && let Some(rows) = reader.eval_exact_and_limit(&query, &ranges, limit)?
+                {
+                    let candidates = collect::simple_select_from_rows(reader, &rows, limit, false)?;
+                    return Ok(RawVixResult::SelectCandidates {
+                        candidates,
+                        row_count: reader.row_count(),
+                        row_group_size,
+                    });
+                }
+            }
             let bitmap = eval_bitmap(reader)?;
             let candidates = collect::simple_select(reader, &bitmap, limit, ascend)?;
             Ok(RawVixResult::SelectCandidates {
@@ -4146,11 +4149,7 @@ mod tests {
         assert_eq!(broad_select_window_for(0, 0), 1);
 
         let mut broad = IndexCondition::new();
-        broad.add_condition(Condition::StrMatch(
-            "body".into(),
-            "error".into(),
-            false,
-        ));
+        broad.add_condition(Condition::StrMatch("body".into(), "error".into(), false));
         assert!(index_condition_needs_broad_dict_scan(&broad));
 
         let mut exact = IndexCondition::new();
@@ -11993,7 +11992,10 @@ mod warm_file_tests {
             Field::new("body", DataType::Utf8, false),
             Field::new("status", DataType::Int64, false),
         ]));
-        let make_v4_file = |schema: Arc<Schema>, key: String, base_ts: i64, has_billing_timeout: bool| async move {
+        let make_v4_file = |schema: Arc<Schema>,
+                            key: String,
+                            base_ts: i64,
+                            has_billing_timeout: bool| async move {
             const N: usize = 4_096;
             let ts: Vec<i64> = (0..N).map(|i| base_ts - (i as i64) * 1_000).collect();
             let svc: Vec<&str> = (0..N)
@@ -12110,7 +12112,10 @@ mod warm_file_tests {
         .await
         .unwrap();
         assert!(!add_filter_back);
-        assert!(files.is_empty(), "all files answered natively by SimpleCount");
+        assert!(
+            files.is_empty(),
+            "all files answered natively by SimpleCount"
+        );
         match result {
             MultiResult::Count(c) => assert_eq!(c, 32),
             other => panic!("expected Count(32), got {other:?}"),
@@ -12138,14 +12143,10 @@ mod warm_file_tests {
         );
 
         let mut files = vec![f_hit.clone(), f_miss.clone()];
-        let (_, add_filter_back, _) = vix_search(
-            mk_params("v4-docs-general"),
-            &mut files,
-            Some(cond),
-            None,
-        )
-        .await
-        .unwrap();
+        let (_, add_filter_back, _) =
+            vix_search(mk_params("v4-docs-general"), &mut files, Some(cond), None)
+                .await
+                .unwrap();
         assert!(!add_filter_back);
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].key, f_hit.key);

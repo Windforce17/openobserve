@@ -9,18 +9,18 @@
 //! 1-RTT cold-miss opens, `SidecarMeta` FlatBuffers compatibility, and the sole
 //! `doc_id: 0..row_count` contract with `.vix` v3/v4:
 //!
-//! - `o2-vix-plist-v2`: adaptive external postings with 4,096-doc skip tables
-//!   (`BitPack4xSkip`), high-frequency complement encoding (`ComplementBitPack4xSkip`),
-//!   O(1)-probe 64k-row chunked bitsets (`ChunkedBitset`), and 1-byte `DenseAll`.
-//! - `o2-vix-dictblocks-v2`: 64 KiB prefix-compressed blocks with 16-entry in-block
-//!   restart tables (binary search inside each block) and independent per-block `zstd-1`
-//!   compression (1 RTT point lookup, ~55-70% smaller, parallel dict walk).
+//! - `o2-vix-plist-v2`: adaptive external postings with 4,096-doc skip tables (`BitPack4xSkip`),
+//!   high-frequency complement encoding (`ComplementBitPack4xSkip`), O(1)-probe 64k-row chunked
+//!   bitsets (`ChunkedBitset`), and 1-byte `DenseAll`.
+//! - `o2-vix-dictblocks-v2`: 64 KiB prefix-compressed blocks with 16-entry in-block restart tables
+//!   (binary search inside each block) and independent per-block `zstd-1` compression (1 RTT point
+//!   lookup, ~55-70% smaller, parallel dict walk).
 //! - `o2-vix-terms-v2` + `o2-vix-terms-dir-v2`: zero-Vortex flat binary tables split into
 //!   independent 4,096-ordinal `BitPacker4x` `doc_count` blocks (O(1) cost-probing / 0-plist
 //!   bail-out) and 8-byte tagged posting slots (in-slot 1-doc and 2-doc packing, 3..=16 inline
 //!   pool, >16 `plist_v2` ptr).
-//! - `o2-vix-dict-v3`: `zstd-1` compressed predecessor block index with exact
-//!   `(offset, comp_len, raw_len, first_ordinal)` and per-field block spans.
+//! - `o2-vix-dict-v3`: `zstd-1` compressed predecessor block index with exact `(offset, comp_len,
+//!   raw_len, first_ordinal)` and per-field block spans.
 
 pub mod dict_v2;
 pub mod postings_v2;
@@ -38,19 +38,20 @@ pub use postings_v2::{
     BITSET_CHUNK_ROWS, BitsetChunkTag, POSTING_CODEC_BITPACK_SKIP, POSTING_CODEC_CHUNKED_BITSET,
     POSTING_CODEC_COMPLEMENT_BITPACK_SKIP, POSTING_CODEC_DENSE_ALL, PostingV2Cursor,
     PostingV2Header, SkipEntry, decode_posting_v2_all, encode_posting_v2,
-    for_each_in_range_posting_v2, intersect_posting_v2_with_sorted,
-    parse_posting_v2_header, posting_v2_header_len, rank_at_posting_v2,
-    subtract_posting_v2_from_bitset, subtract_posting_v2_from_sorted,
+    for_each_in_range_posting_v2, intersect_many_postings_v2, intersect_many_postings_v2_ranges,
+    intersect_posting_v2_with_sorted, parse_posting_v2_header, posting_v2_header_len,
+    rank_at_posting_v2, subtract_posting_v2_from_bitset, subtract_posting_v2_from_sorted,
+    take_posting_v2_limit,
 };
 #[cfg(test)]
 pub use reader::ContainsEvalOutcome;
 pub use reader::{V2PlistHandle, VxiV2MergeTable, VxiV2Reader};
 pub use terms_v2::{PostingSlot, TermsV2Dir};
-#[cfg(test)]
-pub use writer::{VxiV2Finished, VxiV2Writer};
 pub use writer::{
     VxiV2BlobSet, VxiV2SinkParts, VxiV2TermSink, VxiV2WriteOptions, stitch_vxi_v2_sink_parts,
 };
+#[cfg(test)]
+pub use writer::{VxiV2Finished, VxiV2Writer};
 
 /// Sidecar `layout_gen` stamped in Puffin properties for `.vxi` v2.
 pub const LAYOUT_GEN_VXI_V2: &str = "3";

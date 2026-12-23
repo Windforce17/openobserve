@@ -6,25 +6,21 @@
 //! 1-byte `DenseAll`.
 //!
 //! Every external posting blob starts with a 1-byte `codec_tag`:
-//! - `0` (`BitPack4xSkip`):
-//!   `[u8 0][u32 doc_count][u32 skip_count][skip_entries: (u32 last_doc_id, u32 byte_offset) * skip_count]`
-//!   followed by `BitPacker4x` 128-doc delta blocks and LEB128 VInt tail deltas.
-//!   Skip entry `k` marks the end of block `(k + 1) * 32 - 1` (doc index `(k + 1) * 4096 - 1`):
-//!   `last_doc_id` is that doc id, and `byte_offset` is the byte offset of block `(k + 1) * 32`
-//!   relative to `blocks_start`. Jumping to skip span `k > 0` sets
-//!   `(pos = blocks_start + skip[k-1].byte_offset, prev = skip[k-1].last_doc_id, idx = k * 4096)`
-//!   and decodes at most 32 blocks (4,096 docs) to locate any target.
-//! - `1` (`ComplementBitPack4xSkip`):
-//!   Used when `doc_count > row_count / 2` and complement is smaller than `ChunkedBitset`.
-//!   Layout is identical to `0` (`doc_count` stores the COMPLEMENT count `row_count - matched`),
-//!   storing the absent doc ids `(0..row_count) \ doc_ids`.
-//! - `2` (`ChunkedBitset`):
-//!   `[u8 2][u32 row_count][u32 num_chunks][chunk_tags: u8 * num_chunks][raw 8KiB bitset payloads]`
-//!   where each 65,536-row chunk has tag `0 = empty`, `1 = all-ones`, `2 = raw bitset`
-//!   (size `ceil(chunk_rows / 8)` bytes, up to 8,192 bytes). Provides O(1) single-bit probe
-//!   with zero decompression and SIMD-friendly 64-bit word intersection.
-//! - `3` (`DenseAll`):
-//!   `[u8 3]` — every doc in `0..row_count` matches (1 byte).
+//! - `0` (`BitPack4xSkip`): `[u8 0][u32 doc_count][u32 skip_count][skip_entries: (u32 last_doc_id,
+//!   u32 byte_offset) * skip_count]` followed by `BitPacker4x` 128-doc delta blocks and LEB128 VInt
+//!   tail deltas. Skip entry `k` marks the end of block `(k + 1) * 32 - 1` (doc index `(k + 1) *
+//!   4096 - 1`): `last_doc_id` is that doc id, and `byte_offset` is the byte offset of block `(k +
+//!   1) * 32` relative to `blocks_start`. Jumping to skip span `k > 0` sets `(pos = blocks_start +
+//!   skip[k-1].byte_offset, prev = skip[k-1].last_doc_id, idx = k * 4096)` and decodes at most 32
+//!   blocks (4,096 docs) to locate any target.
+//! - `1` (`ComplementBitPack4xSkip`): Used when `doc_count > row_count / 2` and complement is
+//!   smaller than `ChunkedBitset`. Layout is identical to `0` (`doc_count` stores the COMPLEMENT
+//!   count `row_count - matched`), storing the absent doc ids `(0..row_count) \ doc_ids`.
+//! - `2` (`ChunkedBitset`): `[u8 2][u32 row_count][u32 num_chunks][chunk_tags: u8 * num_chunks][raw
+//!   8KiB bitset payloads]` where each 65,536-row chunk has tag `0 = empty`, `1 = all-ones`, `2 =
+//!   raw bitset` (size `ceil(chunk_rows / 8)` bytes, up to 8,192 bytes). Provides O(1) single-bit
+//!   probe with zero decompression and SIMD-friendly 64-bit word intersection.
+//! - `3` (`DenseAll`): `[u8 3]` — every doc in `0..row_count` matches (1 byte).
 
 use std::ops::Range;
 
@@ -158,7 +154,8 @@ fn span_slice<'a>(
     Ok(&data[lo..hi])
 }
 
-/// Encode inline small postings (3..=16 strictly ascending `u32` doc_ids) using compact LEB128 deltas.
+/// Encode inline small postings (3..=16 strictly ascending `u32` doc_ids) using compact LEB128
+/// deltas.
 pub fn encode_inline_deltas(doc_ids: &[u32], out: &mut Vec<u8>) {
     let mut prev = 0u32;
     for &id in doc_ids {
@@ -342,7 +339,9 @@ pub fn posting_v2_header_len(prefix: &[u8]) -> Result<usize> {
         POSTING_CODEC_DENSE_ALL => Ok(1),
         POSTING_CODEC_BITPACK_SKIP | POSTING_CODEC_COMPLEMENT_BITPACK_SKIP => {
             if prefix.len() < 9 {
-                return Err(VixError::Malformed("plist_v2 bitpack header truncated".into()));
+                return Err(VixError::Malformed(
+                    "plist_v2 bitpack header truncated".into(),
+                ));
             }
             let skip_count = u32::from_le_bytes(prefix[5..9].try_into().unwrap()) as usize;
             skip_count
@@ -352,14 +351,18 @@ pub fn posting_v2_header_len(prefix: &[u8]) -> Result<usize> {
         }
         POSTING_CODEC_CHUNKED_BITSET => {
             if prefix.len() < 9 {
-                return Err(VixError::Malformed("plist_v2 bitset header truncated".into()));
+                return Err(VixError::Malformed(
+                    "plist_v2 bitset header truncated".into(),
+                ));
             }
             let num_chunks = u32::from_le_bytes(prefix[5..9].try_into().unwrap()) as usize;
             num_chunks
                 .checked_add(9)
                 .ok_or_else(|| VixError::Malformed("plist_v2 num_chunks overflow".into()))
         }
-        other => Err(VixError::Malformed(format!("unknown plist_v2 codec {other}"))),
+        other => Err(VixError::Malformed(format!(
+            "unknown plist_v2 codec {other}"
+        ))),
     }
 }
 
@@ -372,7 +375,9 @@ pub fn parse_posting_v2_header(data: &[u8]) -> Result<PostingV2Header> {
         POSTING_CODEC_DENSE_ALL => Ok(PostingV2Header::DenseAll),
         POSTING_CODEC_BITPACK_SKIP | POSTING_CODEC_COMPLEMENT_BITPACK_SKIP => {
             if data.len() < 9 {
-                return Err(VixError::Malformed("plist_v2 bitpack header truncated".into()));
+                return Err(VixError::Malformed(
+                    "plist_v2 bitpack header truncated".into(),
+                ));
             }
             let list_count = u32::from_le_bytes(data[1..5].try_into().unwrap());
             let skip_count = u32::from_le_bytes(data[5..9].try_into().unwrap()) as usize;
@@ -400,7 +405,9 @@ pub fn parse_posting_v2_header(data: &[u8]) -> Result<PostingV2Header> {
         }
         POSTING_CODEC_CHUNKED_BITSET => {
             if data.len() < 9 {
-                return Err(VixError::Malformed("plist_v2 bitset header truncated".into()));
+                return Err(VixError::Malformed(
+                    "plist_v2 bitset header truncated".into(),
+                ));
             }
             let row_count = u32::from_le_bytes(data[1..5].try_into().unwrap());
             let num_chunks = u32::from_le_bytes(data[5..9].try_into().unwrap()) as usize;
@@ -429,9 +436,9 @@ pub fn parse_posting_v2_header(data: &[u8]) -> Result<PostingV2Header> {
                         chunk_offsets[c] = pos;
                         let chunk_rows =
                             BITSET_CHUNK_ROWS.min(total.saturating_sub(c * BITSET_CHUNK_ROWS));
-                        pos = pos
-                            .checked_add(chunk_rows.div_ceil(8))
-                            .ok_or_else(|| VixError::Malformed("plist_v2 bitset size overflow".into()))?;
+                        pos = pos.checked_add(chunk_rows.div_ceil(8)).ok_or_else(|| {
+                            VixError::Malformed("plist_v2 bitset size overflow".into())
+                        })?;
                     }
                 }
             }
@@ -442,7 +449,9 @@ pub fn parse_posting_v2_header(data: &[u8]) -> Result<PostingV2Header> {
                 total_bytes: pos,
             })
         }
-        other => Err(VixError::Malformed(format!("unknown plist_v2 codec {other}"))),
+        other => Err(VixError::Malformed(format!(
+            "unknown plist_v2 codec {other}"
+        ))),
     }
 }
 
@@ -610,7 +619,9 @@ pub fn decode_posting_v2_all(data: &[u8], row_count: u32) -> Result<Vec<u32>> {
             total_bytes,
         } => {
             if data.len() < total_bytes {
-                return Err(VixError::Malformed("plist_v2 bitset payload truncated".into()));
+                return Err(VixError::Malformed(
+                    "plist_v2 bitset payload truncated".into(),
+                ));
             }
             let effective_rows = hdr_rows.min(row_count) as usize;
             let mut out = Vec::new();
@@ -832,7 +843,9 @@ pub fn union_posting_v2_into_bitset(
 ) -> Result<()> {
     let n_rows = row_count as usize;
     if dst_bits.len() < n_rows.div_ceil(64) {
-        return Err(VixError::Malformed("plist_v2 target bitset too small".into()));
+        return Err(VixError::Malformed(
+            "plist_v2 target bitset too small".into(),
+        ));
     }
     let header = parse_posting_v2_header(data)?;
     match header {
@@ -881,7 +894,9 @@ pub fn union_posting_v2_into_bitset(
             total_bytes,
         } => {
             if data.len() < total_bytes {
-                return Err(VixError::Malformed("plist_v2 bitset payload truncated".into()));
+                return Err(VixError::Malformed(
+                    "plist_v2 bitset payload truncated".into(),
+                ));
             }
             let effective_rows = hdr_rows.min(row_count) as usize;
             for (c, &tag) in chunk_tags.iter().enumerate() {
@@ -931,7 +946,9 @@ pub fn intersect_posting_v2_into_bitset(
     let n_rows = row_count as usize;
     let used_words = n_rows.div_ceil(64);
     if cand_bits.len() < used_words {
-        return Err(VixError::Malformed("plist_v2 candidate bitset too small".into()));
+        return Err(VixError::Malformed(
+            "plist_v2 candidate bitset too small".into(),
+        ));
     }
     let header = parse_posting_v2_header(data)?;
     match header {
@@ -976,7 +993,9 @@ pub fn intersect_posting_v2_into_bitset(
             total_bytes,
         } => {
             if data.len() < total_bytes {
-                return Err(VixError::Malformed("plist_v2 bitset payload truncated".into()));
+                return Err(VixError::Malformed(
+                    "plist_v2 bitset payload truncated".into(),
+                ));
             }
             let effective_rows = hdr_rows.min(row_count) as usize;
             for (c, &tag) in chunk_tags.iter().enumerate() {
@@ -1197,7 +1216,9 @@ pub fn intersect_posting_v2_or_into_bitset(
             total_bytes,
         } => {
             if data.len() < total_bytes {
-                return Err(VixError::Malformed("plist_v2 bitset payload truncated".into()));
+                return Err(VixError::Malformed(
+                    "plist_v2 bitset payload truncated".into(),
+                ));
             }
             let effective_rows = hdr_rows.min(row_count) as usize;
             for (c, &tag) in chunk_tags.iter().enumerate() {
@@ -1212,7 +1233,9 @@ pub fn intersect_posting_v2_or_into_bitset(
                 let chunk_hi = chunk_lo + chunk_rows;
                 match tag {
                     BitsetChunkTag::Empty => {}
-                    BitsetChunkTag::All => or_masked_range(next_bits, cand_bits, chunk_lo, chunk_hi),
+                    BitsetChunkTag::All => {
+                        or_masked_range(next_bits, cand_bits, chunk_lo, chunk_hi)
+                    }
                     BitsetChunkTag::Raw => {
                         let off = chunk_offsets[c];
                         let nbytes = chunk_rows.div_ceil(8);
@@ -1301,7 +1324,9 @@ pub fn count_posting_v2_filtered(
             total_bytes,
         } => {
             if data.len() < total_bytes {
-                return Err(VixError::Malformed("plist_v2 bitset payload truncated".into()));
+                return Err(VixError::Malformed(
+                    "plist_v2 bitset payload truncated".into(),
+                ));
             }
             let lim = effective_len.min(hdr_rows as usize);
             let mut hits = 0u64;
@@ -1338,7 +1363,8 @@ pub fn count_posting_v2_filtered(
                         if rem_len > 0 {
                             let mask = (1u64 << rem_len) - 1;
                             let word = read_chunk_u64_le(bits, w);
-                            hits += u64::from(((chunks.remainder_bits() & word) & mask).count_ones());
+                            hits +=
+                                u64::from(((chunks.remainder_bits() & word) & mask).count_ones());
                         }
                     }
                 }
@@ -1351,8 +1377,8 @@ pub fn count_posting_v2_filtered(
 /// Fast intersection of sorted `candidates` against a full `plist_v2` payload using:
 /// - `DenseAll`: O(1) clone
 /// - `ChunkedBitset`: O(|candidates|) direct 1-instruction bit probe (ZERO full decode)
-/// - `BitPack4xSkip` / `ComplementBitPack4xSkip`: skip-table galloping decoding ONLY the
-///   4,096-doc skip spans actually touched by `candidates`.
+/// - `BitPack4xSkip` / `ComplementBitPack4xSkip`: skip-table galloping decoding ONLY the 4,096-doc
+///   skip spans actually touched by `candidates`.
 pub fn intersect_posting_v2_with_sorted(
     candidates: &[u32],
     data: &[u8],
@@ -1395,7 +1421,9 @@ fn probe_posting_v2_with_sorted(
             ..
         } => {
             if data.len() < total_bytes {
-                return Err(VixError::Malformed("plist_v2 bitset payload truncated".into()));
+                return Err(VixError::Malformed(
+                    "plist_v2 bitset payload truncated".into(),
+                ));
             }
             let mut out = Vec::with_capacity(candidates.len().min(4096));
             for &id in candidates {
@@ -1406,9 +1434,9 @@ fn probe_posting_v2_with_sorted(
                     BitsetChunkTag::All => true,
                     BitsetChunkTag::Raw => {
                         let local = (id as usize) % BITSET_CHUNK_ROWS;
-                        let byte = *data
-                            .get(chunk_offsets[c] + (local >> 3))
-                            .ok_or_else(|| VixError::Malformed("plist_v2 bitset byte OOB".into()))?;
+                        let byte = *data.get(chunk_offsets[c] + (local >> 3)).ok_or_else(|| {
+                            VixError::Malformed("plist_v2 bitset byte OOB".into())
+                        })?;
                         ((byte >> (local & 7)) & 1) != 0
                     }
                 };
@@ -1507,7 +1535,9 @@ pub fn rank_at_posting_v2(data: &[u8], row_count: u32, target: u32) -> Result<u6
             total_bytes,
         } => {
             if data.len() < total_bytes {
-                return Err(VixError::Malformed("plist_v2 bitset payload truncated".into()));
+                return Err(VixError::Malformed(
+                    "plist_v2 bitset payload truncated".into(),
+                ));
             }
             let lim = clamped.min(hdr_rows) as usize;
             let full_chunks = lim / BITSET_CHUNK_ROWS;
@@ -1534,7 +1564,10 @@ pub fn rank_at_posting_v2(data: &[u8], row_count: u32, target: u32) -> Result<u6
                     BitsetChunkTag::Raw => {
                         let off = chunk_offsets[c];
                         let nbytes = chunk_rows.div_ceil(8);
-                        sum += count_bitset_prefix(&data[off..off + nbytes], tail_bits.min(chunk_rows));
+                        sum += count_bitset_prefix(
+                            &data[off..off + nbytes],
+                            tail_bits.min(chunk_rows),
+                        );
                     }
                 }
             }
@@ -1587,6 +1620,10 @@ enum CursorState {
     Dense {
         cur: u32,
     },
+    Slice {
+        docs: Vec<u32>,
+        pos: usize,
+    },
     BitPack {
         complement: bool,
         list_count: u32,
@@ -1605,6 +1642,22 @@ enum CursorState {
 }
 
 impl<'a> PostingV2Cursor<'a> {
+    pub fn from_sorted_vec(docs: Vec<u32>, row_count: u32) -> Self {
+        Self {
+            data: &[],
+            row_count,
+            state: CursorState::Slice { docs, pos: 0 },
+        }
+    }
+
+    pub fn dense_all(row_count: u32) -> Self {
+        Self {
+            data: &[],
+            row_count,
+            state: CursorState::Dense { cur: 0 },
+        }
+    }
+
     pub fn from_plist(data: &'a [u8], row_count: u32) -> Result<Self> {
         let header = parse_posting_v2_header(data)?;
         let state = match header {
@@ -1631,7 +1684,9 @@ impl<'a> PostingV2Cursor<'a> {
                 ..
             } => {
                 if data.len() < total_bytes {
-                    return Err(VixError::Malformed("plist_v2 bitset payload truncated".into()));
+                    return Err(VixError::Malformed(
+                        "plist_v2 bitset payload truncated".into(),
+                    ));
                 }
                 CursorState::Bitset {
                     chunk_tags,
@@ -1661,6 +1716,25 @@ impl<'a> PostingV2Cursor<'a> {
                 } else {
                     *cur = v + 1;
                     Ok(Some(v))
+                }
+            }
+            CursorState::Slice { docs, pos } => {
+                if *pos >= docs.len() {
+                    return Ok(None);
+                }
+                if docs[*pos] < target {
+                    *pos += docs[*pos..].partition_point(|&x| x < target);
+                }
+                if *pos < docs.len() {
+                    let v = docs[*pos];
+                    if v >= self.row_count {
+                        *pos = docs.len();
+                        return Ok(None);
+                    }
+                    *pos += 1;
+                    Ok(Some(v))
+                } else {
+                    Ok(None)
                 }
             }
             CursorState::Bitset {
@@ -1814,6 +1888,170 @@ impl<'a> PostingV2Cursor<'a> {
             }
         }
     }
+}
+
+/// Take up to `limit` ascending doc IDs from `cursor` within `[start, end_excl)`.
+pub fn take_posting_v2_limit(
+    cursor: &mut PostingV2Cursor<'_>,
+    start: u32,
+    end_excl: u32,
+    limit: usize,
+) -> Result<Vec<u32>> {
+    let hi = end_excl.min(cursor.row_count);
+    if limit == 0 || start >= hi {
+        return Ok(Vec::new());
+    }
+    if let CursorState::Dense { cur } = &mut cursor.state {
+        let lo = (*cur).max(start);
+        if lo >= hi {
+            *cur = hi;
+            return Ok(Vec::new());
+        }
+        let take = u32::try_from(limit).unwrap_or(u32::MAX).min(hi - lo);
+        *cur = lo.saturating_add(take);
+        return Ok((lo..lo + take).collect());
+    }
+    let mut out = Vec::with_capacity(limit.min((hi - start) as usize).min(65_536));
+    let mut target = start;
+    while out.len() < limit {
+        let Some(v) = cursor.advance(target)? else {
+            break;
+        };
+        if v >= hi {
+            break;
+        }
+        out.push(v);
+        let Some(next) = v.checked_add(1) else {
+            break;
+        };
+        if next >= hi {
+            break;
+        }
+        target = next;
+    }
+    Ok(out)
+}
+
+/// Streaming N-way galloping intersection of `cursors` within `[start, end_excl)`,
+/// stopping immediately once `limit` matching doc IDs have been emitted.
+pub fn intersect_many_postings_v2(
+    cursors: &mut [PostingV2Cursor<'_>],
+    start: u32,
+    end_excl: u32,
+    limit: Option<usize>,
+) -> Result<Vec<u32>> {
+    intersect_many_postings_v2_ranges(cursors, &[start..end_excl], limit)
+}
+
+/// Streaming N-way galloping intersection across sorted, disjoint `[start, end)`
+/// `ranges`, preserving each cursor's current doc ID across range boundaries so
+/// a doc read past `ranges[r].end` is never dropped when entering `ranges[r + 1]`.
+pub fn intersect_many_postings_v2_ranges(
+    cursors: &mut [PostingV2Cursor<'_>],
+    ranges: &[std::ops::Range<u32>],
+    limit_per_range: Option<usize>,
+) -> Result<Vec<u32>> {
+    if cursors.is_empty() || ranges.is_empty() || limit_per_range == Some(0) {
+        return Ok(Vec::new());
+    }
+    if cursors.len() == 1 && ranges.len() == 1 {
+        let r = &ranges[0];
+        return take_posting_v2_limit(
+            &mut cursors[0],
+            r.start,
+            r.end,
+            limit_per_range.unwrap_or(usize::MAX),
+        );
+    }
+
+    let mut out = Vec::with_capacity(
+        ranges
+            .len()
+            .saturating_mul(limit_per_range.unwrap_or(256).min(1024))
+            .min(65_536),
+    );
+    let mut cur: Vec<Option<u32>> = vec![None; cursors.len()];
+
+    for r in ranges {
+        if r.start >= r.end {
+            continue;
+        }
+        let end_excl = r.end;
+        let mut target = r.start;
+        let mut range_emitted = 0usize;
+
+        // Prime or advance each cursor to at least `target`, keeping any
+        // already-loaded `cur[i] >= target` from a previous range.
+        let mut range_exhausted = false;
+        for (i, c) in cursors.iter_mut().enumerate() {
+            let v = match cur[i] {
+                Some(existing) if existing >= target => existing,
+                _ => match c.advance(target)? {
+                    Some(next) => {
+                        cur[i] = Some(next);
+                        next
+                    }
+                    None => return Ok(out),
+                },
+            };
+            if v > target {
+                target = v;
+            }
+            if target >= end_excl {
+                range_exhausted = true;
+                break;
+            }
+        }
+        if range_exhausted {
+            continue;
+        }
+
+        loop {
+            let mut all_equal = true;
+            let mut past_range = false;
+            for (i, c) in cursors.iter_mut().enumerate() {
+                let v = cur[i].unwrap();
+                if v < target {
+                    let Some(next) = c.advance(target)? else {
+                        return Ok(out);
+                    };
+                    cur[i] = Some(next);
+                    if next >= end_excl {
+                        past_range = true;
+                        break;
+                    }
+                    if next > target {
+                        target = next;
+                        all_equal = false;
+                    }
+                } else if v >= end_excl {
+                    past_range = true;
+                    break;
+                } else if v > target {
+                    target = v;
+                    all_equal = false;
+                }
+            }
+            if past_range {
+                break;
+            }
+            if all_equal {
+                out.push(target);
+                range_emitted += 1;
+                if limit_per_range.is_some_and(|lim| range_emitted >= lim) {
+                    break;
+                }
+                let Some(next) = target.checked_add(1) else {
+                    return Ok(out);
+                };
+                if next >= end_excl {
+                    break;
+                }
+                target = next;
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

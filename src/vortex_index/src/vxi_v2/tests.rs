@@ -49,9 +49,9 @@ impl VixRangeSource for CountingSource {
         self.fetches.fetch_add(1, Ordering::Relaxed);
         self.bytes
             .fetch_add((range.end - range.start) as usize, Ordering::Relaxed);
-        futures::future::ready(Ok(
-            self.data.slice(range.start as usize..range.end as usize)
-        ))
+        futures::future::ready(Ok(self
+            .data
+            .slice(range.start as usize..range.end as usize)))
         .boxed()
     }
     fn fetch_many_sparse(
@@ -188,7 +188,10 @@ fn vxi_v2_end_to_end_1rtt_open_in_slot_point_ranged_skip_and_bail() {
     assert_eq!(rdr.term_count(), 5_005);
 
     src.reset();
-    let ord = rdr.lookup_exact("trace_id", b"tid-002345-abc").unwrap().unwrap();
+    let ord = rdr
+        .lookup_exact("trace_id", b"tid-002345-abc")
+        .unwrap()
+        .unwrap();
     let docs = rdr.read_postings_for_ordinal(ord).unwrap();
     assert_eq!(docs, vec![2345 * 11]);
     assert!(
@@ -213,7 +216,13 @@ fn vxi_v2_end_to_end_1rtt_open_in_slot_point_ranged_skip_and_bail() {
         .eval_contains_with_bail("ns", b"kube", false, 0.25, 4)
         .unwrap();
     assert!(
-        matches!(bailed, ContainsEvalOutcome::BailedToDataScan { matched_terms: 1, .. }),
+        matches!(
+            bailed,
+            ContainsEvalOutcome::BailedToDataScan {
+                matched_terms: 1,
+                ..
+            }
+        ),
         "92% match must bail with 0 plist reads!"
     );
 
@@ -321,7 +330,12 @@ fn build_test_docs_batch(
         ("latency".into(), Arc::new(Int64Array::from(latency))),
         ("nullable".into(), Arc::new(nullable.finish())),
     ];
-    (schema, Int64Array::from(ts), cs_cols, StringArray::from(sources))
+    (
+        schema,
+        Int64Array::from(ts),
+        cs_cols,
+        StringArray::from(sources),
+    )
 }
 
 #[test]
@@ -376,7 +390,11 @@ fn vxi_v2_full_vix_reader_query_parity_vs_v1_mem_and_ranged() {
         true,
     )
     .unwrap();
-    assert_eq!(s2_data.fetches(), 0, "sidecar-first open must not touch data file");
+    assert_eq!(
+        s2_data.fetches(),
+        0,
+        "sidecar-first open must not touch data file"
+    );
     assert_eq!(r2_ranged.layout_gen(), 3);
     assert_eq!(r2_ranged.term_count(), r1_mem.term_count());
     assert_eq!(r2_ranged.row_count(), r1_mem.row_count());
@@ -391,7 +409,10 @@ fn vxi_v2_full_vix_reader_query_parity_vs_v1_mem_and_ranged() {
         probe2
             .probe(
                 "trace_id",
-                &[b"tid-001234-xyz".as_slice(), b"tid-nonexistent-999999".as_slice()],
+                &[
+                    b"tid-001234-xyz".as_slice(),
+                    b"tid-nonexistent-999999".as_slice()
+                ],
                 true
             )
             .unwrap(),
@@ -400,60 +421,250 @@ fn vxi_v2_full_vix_reader_query_parity_vs_v1_mem_and_ranged() {
 
     let num_tok = numeric_value_token(&canonical_i64_text(200));
     let queries: Vec<(&str, VixQuery)> = vec![
-        ("exact_single", VixQuery::Exact { field: "trace_id".into(), token: b"tid-004321-xyz".to_vec() }),
-        ("exact_pair", VixQuery::Exact { field: "pair_id".into(), token: b"pid-00500".to_vec() }),
-        ("exact_inline", VixQuery::Exact { field: "small_id".into(), token: b"sid-00123".to_vec() }),
-        ("exact_bitpack", VixQuery::Exact { field: "service".into(), token: b"gateway".to_vec() }),
-        ("exact_complement", VixQuery::Exact { field: "env".into(), token: b"prod".to_vec() }),
-        ("exact_bitset", VixQuery::Exact { field: "level".into(), token: b"INFO".to_vec() }),
-        ("exact_dense_all", VixQuery::Exact { field: "always".into(), token: b"constant-all".to_vec() }),
-        ("exact_miss", VixQuery::Exact { field: "trace_id".into(), token: b"tid-missing".to_vec() }),
-        ("exact_numeric", VixQuery::Exact { field: "latency".into(), token: num_tok }),
-        ("exact_empty_str", VixQuery::Exact { field: "nullable".into(), token: Vec::new() }),
-        ("prefix_named", VixQuery::Prefix { field: Some("trace_id".into()), prefix: b"tid-0012".to_vec() }),
-        ("prefix_unscoped", VixQuery::Prefix { field: None, prefix: b"sid-0001".to_vec() }),
-        ("contains_cs", VixQuery::Contains { field: Some("nullable".into()), needle: "中文-3".as_bytes().to_vec(), case_insensitive: false }),
-        ("contains_ci", VixQuery::Contains { field: Some("service".into()), needle: b"GATE".to_vec(), case_insensitive: true }),
-        ("contains_unscoped", VixQuery::Contains { field: None, needle: b"00432".to_vec(), case_insensitive: false }),
-        ("regex_named", VixQuery::Regex { field: Some("service".into()), pattern: "(api|auth)".into() }),
-        ("fuzzy_d1", VixQuery::Fuzzy { token: "gatewaz".into(), distance: 1 }),
-        ("token_any_field", VixQuery::TokenAnyField { token: b"timeout".to_vec() }),
-        ("fts_and", VixQuery::FullText {
-            fields: vec!["body".into()],
-            query: Box::new(VixQuery::And(vec![
-                VixQuery::TokenAnyField { token: b"502".to_vec() },
-                VixQuery::TokenAnyField { token: b"timeout".to_vec() },
-            ])),
-        }),
-        ("key_exists_partial", VixQuery::KeyExists { path: "nullable".into() }),
-        ("key_exists_miss", VixQuery::KeyExists { path: "no_such_col".into() }),
+        (
+            "exact_single",
+            VixQuery::Exact {
+                field: "trace_id".into(),
+                token: b"tid-004321-xyz".to_vec(),
+            },
+        ),
+        (
+            "exact_pair",
+            VixQuery::Exact {
+                field: "pair_id".into(),
+                token: b"pid-00500".to_vec(),
+            },
+        ),
+        (
+            "exact_inline",
+            VixQuery::Exact {
+                field: "small_id".into(),
+                token: b"sid-00123".to_vec(),
+            },
+        ),
+        (
+            "exact_bitpack",
+            VixQuery::Exact {
+                field: "service".into(),
+                token: b"gateway".to_vec(),
+            },
+        ),
+        (
+            "exact_complement",
+            VixQuery::Exact {
+                field: "env".into(),
+                token: b"prod".to_vec(),
+            },
+        ),
+        (
+            "exact_bitset",
+            VixQuery::Exact {
+                field: "level".into(),
+                token: b"INFO".to_vec(),
+            },
+        ),
+        (
+            "exact_dense_all",
+            VixQuery::Exact {
+                field: "always".into(),
+                token: b"constant-all".to_vec(),
+            },
+        ),
+        (
+            "exact_miss",
+            VixQuery::Exact {
+                field: "trace_id".into(),
+                token: b"tid-missing".to_vec(),
+            },
+        ),
+        (
+            "exact_numeric",
+            VixQuery::Exact {
+                field: "latency".into(),
+                token: num_tok,
+            },
+        ),
+        (
+            "exact_empty_str",
+            VixQuery::Exact {
+                field: "nullable".into(),
+                token: Vec::new(),
+            },
+        ),
+        (
+            "prefix_named",
+            VixQuery::Prefix {
+                field: Some("trace_id".into()),
+                prefix: b"tid-0012".to_vec(),
+            },
+        ),
+        (
+            "prefix_unscoped",
+            VixQuery::Prefix {
+                field: None,
+                prefix: b"sid-0001".to_vec(),
+            },
+        ),
+        (
+            "contains_cs",
+            VixQuery::Contains {
+                field: Some("nullable".into()),
+                needle: "中文-3".as_bytes().to_vec(),
+                case_insensitive: false,
+            },
+        ),
+        (
+            "contains_ci",
+            VixQuery::Contains {
+                field: Some("service".into()),
+                needle: b"GATE".to_vec(),
+                case_insensitive: true,
+            },
+        ),
+        (
+            "contains_unscoped",
+            VixQuery::Contains {
+                field: None,
+                needle: b"00432".to_vec(),
+                case_insensitive: false,
+            },
+        ),
+        (
+            "regex_named",
+            VixQuery::Regex {
+                field: Some("service".into()),
+                pattern: "(api|auth)".into(),
+            },
+        ),
+        (
+            "fuzzy_d1",
+            VixQuery::Fuzzy {
+                token: "gatewaz".into(),
+                distance: 1,
+            },
+        ),
+        (
+            "token_any_field",
+            VixQuery::TokenAnyField {
+                token: b"timeout".to_vec(),
+            },
+        ),
+        (
+            "fts_and",
+            VixQuery::FullText {
+                fields: vec!["body".into()],
+                query: Box::new(VixQuery::And(vec![
+                    VixQuery::TokenAnyField {
+                        token: b"502".to_vec(),
+                    },
+                    VixQuery::TokenAnyField {
+                        token: b"timeout".to_vec(),
+                    },
+                ])),
+            },
+        ),
+        (
+            "key_exists_partial",
+            VixQuery::KeyExists {
+                path: "nullable".into(),
+            },
+        ),
+        (
+            "key_exists_miss",
+            VixQuery::KeyExists {
+                path: "no_such_col".into(),
+            },
+        ),
         ("all", VixQuery::All),
         ("nothing", VixQuery::Nothing),
-        ("not_env", VixQuery::Not(Box::new(VixQuery::Exact { field: "env".into(), token: b"prod".to_vec() }))),
-        ("and_comp_rare", VixQuery::And(vec![
-            VixQuery::Exact { field: "env".into(), token: b"prod".to_vec() },
-            VixQuery::Exact { field: "small_id".into(), token: b"sid-00050".to_vec() },
-        ])),
-        ("and_3_terms", VixQuery::And(vec![
-            VixQuery::Exact { field: "env".into(), token: b"prod".to_vec() },
-            VixQuery::Exact { field: "level".into(), token: b"INFO".to_vec() },
-            VixQuery::Exact { field: "service".into(), token: b"api".to_vec() },
-        ])),
-        ("and_with_prefix", VixQuery::And(vec![
-            VixQuery::Exact { field: "level".into(), token: b"INFO".to_vec() },
-            VixQuery::Prefix { field: Some("trace_id".into()), prefix: b"tid-001".to_vec() },
-        ])),
-        ("or_in_list", VixQuery::Or(vec![
-            VixQuery::Exact { field: "trace_id".into(), token: b"tid-000001-xyz".to_vec() },
-            VixQuery::Exact { field: "trace_id".into(), token: b"tid-000500-xyz".to_vec() },
-            VixQuery::Exact { field: "trace_id".into(), token: b"tid-003333-xyz".to_vec() },
-            VixQuery::Exact { field: "small_id".into(), token: b"sid-00005".to_vec() },
-            VixQuery::Exact { field: "service".into(), token: b"auth".to_vec() },
-        ])),
-        ("or_with_dense_all", VixQuery::Or(vec![
-            VixQuery::Exact { field: "always".into(), token: b"constant-all".to_vec() },
-            VixQuery::Exact { field: "service".into(), token: b"api".to_vec() },
-        ])),
+        (
+            "not_env",
+            VixQuery::Not(Box::new(VixQuery::Exact {
+                field: "env".into(),
+                token: b"prod".to_vec(),
+            })),
+        ),
+        (
+            "and_comp_rare",
+            VixQuery::And(vec![
+                VixQuery::Exact {
+                    field: "env".into(),
+                    token: b"prod".to_vec(),
+                },
+                VixQuery::Exact {
+                    field: "small_id".into(),
+                    token: b"sid-00050".to_vec(),
+                },
+            ]),
+        ),
+        (
+            "and_3_terms",
+            VixQuery::And(vec![
+                VixQuery::Exact {
+                    field: "env".into(),
+                    token: b"prod".to_vec(),
+                },
+                VixQuery::Exact {
+                    field: "level".into(),
+                    token: b"INFO".to_vec(),
+                },
+                VixQuery::Exact {
+                    field: "service".into(),
+                    token: b"api".to_vec(),
+                },
+            ]),
+        ),
+        (
+            "and_with_prefix",
+            VixQuery::And(vec![
+                VixQuery::Exact {
+                    field: "level".into(),
+                    token: b"INFO".to_vec(),
+                },
+                VixQuery::Prefix {
+                    field: Some("trace_id".into()),
+                    prefix: b"tid-001".to_vec(),
+                },
+            ]),
+        ),
+        (
+            "or_in_list",
+            VixQuery::Or(vec![
+                VixQuery::Exact {
+                    field: "trace_id".into(),
+                    token: b"tid-000001-xyz".to_vec(),
+                },
+                VixQuery::Exact {
+                    field: "trace_id".into(),
+                    token: b"tid-000500-xyz".to_vec(),
+                },
+                VixQuery::Exact {
+                    field: "trace_id".into(),
+                    token: b"tid-003333-xyz".to_vec(),
+                },
+                VixQuery::Exact {
+                    field: "small_id".into(),
+                    token: b"sid-00005".to_vec(),
+                },
+                VixQuery::Exact {
+                    field: "service".into(),
+                    token: b"auth".to_vec(),
+                },
+            ]),
+        ),
+        (
+            "or_with_dense_all",
+            VixQuery::Or(vec![
+                VixQuery::Exact {
+                    field: "always".into(),
+                    token: b"constant-all".to_vec(),
+                },
+                VixQuery::Exact {
+                    field: "service".into(),
+                    token: b"api".to_vec(),
+                },
+            ]),
+        ),
     ];
 
     for (name, q) in &queries {
@@ -500,8 +711,12 @@ fn vxi_v2_full_vix_reader_query_parity_vs_v1_mem_and_ranged() {
         })
         .unwrap();
     assert_eq!(
-        r1_mem.field_value_counts_filtered("service", &filt, 100).unwrap(),
-        r2_ranged.field_value_counts_filtered("service", &filt, 100).unwrap()
+        r1_mem
+            .field_value_counts_filtered("service", &filt, 100)
+            .unwrap(),
+        r2_ranged
+            .field_value_counts_filtered("service", &filt, 100)
+            .unwrap()
     );
     assert_eq!(
         r1_mem.term_counts_by_field().unwrap().len(),
@@ -517,15 +732,32 @@ fn vxi_v2_full_vix_reader_query_parity_vs_v1_mem_and_ranged() {
             field: field.into(),
             token: tok.to_vec(),
         };
-        let c1 = r1_mem.single_term_plist_cursor(&q).unwrap().expect("v1 cursor");
-        let c2m = r2_mem.single_term_plist_cursor(&q).unwrap().expect("v2 mem cursor");
-        let c2r = r2_ranged.single_term_plist_cursor(&q).unwrap().expect("v2 ranged cursor");
+        let c1 = r1_mem
+            .single_term_plist_cursor(&q)
+            .unwrap()
+            .expect("v1 cursor");
+        let c2m = r2_mem
+            .single_term_plist_cursor(&q)
+            .unwrap()
+            .expect("v2 mem cursor");
+        let c2r = r2_ranged
+            .single_term_plist_cursor(&q)
+            .unwrap()
+            .expect("v2 ranged cursor");
         assert_eq!(c1.doc_count(), c2m.doc_count(), "{label} doc_count");
         assert_eq!(c1.doc_count(), c2r.doc_count(), "{label} ranged doc_count");
 
         let targets = [0u32, 1, 127, 128, 1500, 4096, 4097, 5999, 6000];
-        assert_eq!(c1.ranks(&targets).unwrap(), c2m.ranks(&targets).unwrap(), "{label} mem ranks");
-        assert_eq!(c1.ranks(&targets).unwrap(), c2r.ranks(&targets).unwrap(), "{label} ranged ranks");
+        assert_eq!(
+            c1.ranks(&targets).unwrap(),
+            c2m.ranks(&targets).unwrap(),
+            "{label} mem ranks"
+        );
+        assert_eq!(
+            c1.ranks(&targets).unwrap(),
+            c2r.ranks(&targets).unwrap(),
+            "{label} ranged ranks"
+        );
 
         let collect_range = |c: &crate::PlistCursor, lo: u32, hi: u32| -> Vec<u32> {
             let mut v = Vec::new();
@@ -536,8 +768,16 @@ fn vxi_v2_full_vix_reader_query_parity_vs_v1_mem_and_ranged() {
             .unwrap();
             v
         };
-        assert_eq!(collect_range(&c1, 300, 5200), collect_range(&c2m, 300, 5200), "{label} mem range");
-        assert_eq!(collect_range(&c1, 300, 5200), collect_range(&c2r, 300, 5200), "{label} ranged range");
+        assert_eq!(
+            collect_range(&c1, 300, 5200),
+            collect_range(&c2m, 300, 5200),
+            "{label} mem range"
+        );
+        assert_eq!(
+            collect_range(&c1, 300, 5200),
+            collect_range(&c2r, 300, 5200),
+            "{label} ranged range"
+        );
         assert_eq!(
             c1.take_first_n_in_range(100, 5500, 30, false).unwrap(),
             c2r.take_first_n_in_range(100, 5500, 30, false).unwrap(),
@@ -647,37 +887,44 @@ fn vxi_v2_compaction_merge_mixed_v1_v2_parallel_table_spilled_and_empty() {
     let (da_v1, ia_v1) = build_one(&ts_a, &cols_a, &src_a, false, None);
     let (db_v2, ib_v2) = build_one(&ts_b, &cols_b, &src_b, true, None);
     let tmp_spill = tempfile::tempdir().unwrap();
-    let (db_spilled, ib_spilled) =
-        build_one(&ts_b, &cols_b, &src_b, true, Some(tmp_spill.path().to_path_buf()));
+    let (db_spilled, ib_spilled) = build_one(
+        &ts_b,
+        &cols_b,
+        &src_b,
+        true,
+        Some(tmp_spill.path().to_path_buf()),
+    );
 
     let ra_v1 = VixReader::open_with_index(da_v1, Some(ia_v1)).unwrap();
     let rb_v2 = VixReader::open_with_index(db_v2, Some(ib_v2)).unwrap();
     let rb_spilled = VixReader::open_with_index(db_spilled, Some(ib_spilled)).unwrap();
-    assert_eq!(rb_v2.debug_all_terms().unwrap(), rb_spilled.debug_all_terms().unwrap());
+    assert_eq!(
+        rb_v2.debug_all_terms().unwrap(),
+        rb_spilled.debug_all_terms().unwrap()
+    );
 
-    let merge_pair = |in0: &VixReader,
-                      in1: &VixReader,
-                      maps: &[DocIdMap],
-                      out_vxi_v2: bool|
-     -> VixReader {
-        let opts = VixWriterOptions {
-            fts_field_names: vec!["body".into()],
-            bloom_field_names: vec!["trace_id".into()],
-            bloom_composite: true,
-            postings_plist_min_docs: 32,
-            sidecar_tail_zstd: true,
-            columns_complete: true,
-            merge_kway_threads: 4,
-            vxi_v2: out_vxi_v2,
-            ..Default::default()
+    let merge_pair =
+        |in0: &VixReader, in1: &VixReader, maps: &[DocIdMap], out_vxi_v2: bool| -> VixReader {
+            let opts = VixWriterOptions {
+                fts_field_names: vec!["body".into()],
+                bloom_field_names: vec!["trace_id".into()],
+                bloom_composite: true,
+                postings_plist_min_docs: 32,
+                sidecar_tail_zstd: true,
+                columns_complete: true,
+                merge_kway_threads: 4,
+                vxi_v2: out_vxi_v2,
+                ..Default::default()
+            };
+            let mut w = VixWriter::new(&schema, opts, false);
+            w.merge_input_indexes(&[in0, in1], maps, 3_000).unwrap();
+            w.push_docs_rows_unindexed(&ts_a, &cols_a, &src_a, None)
+                .unwrap();
+            w.push_docs_rows_unindexed(&ts_b, &cols_b, &src_b, None)
+                .unwrap();
+            let (data, index) = w.finish().unwrap();
+            VixReader::open_with_index(Bytes::from(data), index.map(Bytes::from)).unwrap()
         };
-        let mut w = VixWriter::new(&schema, opts, false);
-        w.merge_input_indexes(&[in0, in1], maps, 3_000).unwrap();
-        w.push_docs_rows_unindexed(&ts_a, &cols_a, &src_a, None).unwrap();
-        w.push_docs_rows_unindexed(&ts_b, &cols_b, &src_b, None).unwrap();
-        let (data, index) = w.finish().unwrap();
-        VixReader::open_with_index(Bytes::from(data), index.map(Bytes::from)).unwrap()
-    };
 
     let offset_maps = [DocIdMap::Offset(0), DocIdMap::Offset(1_500)];
     let merged_ref_v1 = merge_pair(&ra_v1, &rb_v2, &offset_maps, false);
@@ -708,11 +955,8 @@ fn vxi_v2_compaction_merge_mixed_v1_v2_parallel_table_spilled_and_empty() {
     };
     let empty_w = VixWriter::new(&schema, empty_opts, false);
     let (empty_data, empty_idx) = empty_w.finish().unwrap();
-    let empty_r = VixReader::open_with_index(
-        Bytes::from(empty_data),
-        empty_idx.map(Bytes::from),
-    )
-    .unwrap();
+    let empty_r =
+        VixReader::open_with_index(Bytes::from(empty_data), empty_idx.map(Bytes::from)).unwrap();
     assert_eq!(empty_r.row_count(), 0);
     assert_eq!(empty_r.term_count(), 0);
     assert_eq!(
@@ -760,10 +1004,7 @@ fn vxi_v2_corrupt_and_truncated_inputs_never_panic() {
 
     assert!(super::terms_v2::decode_doc_count_block(&[33u8; 64], 128).is_err());
     assert!(VxiV2Reader::open_mem(Bytes::from_static(b"tiny")).is_err());
-    assert!(
-        VxiV2Reader::open_ranged(CountingSource::new(Bytes::from_static(b"tiny")))
-            .is_err()
-    );
+    assert!(VxiV2Reader::open_ranged(CountingSource::new(Bytes::from_static(b"tiny"))).is_err());
 }
 
 #[test]
@@ -795,7 +1036,8 @@ fn vxi_v2_many_slot_blocks_over_cache_cap_and_large_multi_ordinal_and() {
         }
     }
     let fin = w.finish().unwrap();
-    let rdr = VxiV2Reader::open_ranged(CountingSource::new(Bytes::from(fin.sidecar_bytes))).unwrap();
+    let rdr =
+        VxiV2Reader::open_ranged(CountingSource::new(Bytes::from(fin.sidecar_bytes))).unwrap();
     assert!(rdr.terms_dir().slot_blocks.len() > 130);
 
     let counts = rdr.read_doc_counts(&leaf0_ords).unwrap();
@@ -909,7 +1151,11 @@ fn vxi_v2_streaming_postings_parity_all_codecs_and_non_aligned_row_counts() {
         let medium: Vec<u32> = (0..row_count).filter(|&i| (i % 5) < 2).collect();
 
         let cases: Vec<(&str, Vec<u32>, Vec<u8>)> = vec![
-            ("dense_all", all.clone(), encode_posting_v2(&all, row_count).unwrap()),
+            (
+                "dense_all",
+                all.clone(),
+                encode_posting_v2(&all, row_count).unwrap(),
+            ),
             (
                 "complement",
                 high_freq.clone(),
@@ -951,7 +1197,10 @@ fn vxi_v2_streaming_postings_parity_all_codecs_and_non_aligned_row_counts() {
                 .filter(|&i| (dst[i >> 6] & (1u64 << (i & 63))) != 0)
                 .map(|i| i as u32)
                 .collect();
-            assert_eq!(got, *expected_ids, "union mismatch for {label} rows={row_count}");
+            assert_eq!(
+                got, *expected_ids,
+                "union mismatch for {label} rows={row_count}"
+            );
 
             let mut merged = base_bits.clone();
             union_posting_v2_into_bitset(encoded, row_count, &mut merged).unwrap();
@@ -981,11 +1230,13 @@ fn vxi_v2_streaming_postings_parity_all_codecs_and_non_aligned_row_counts() {
                     expected_cnt += 1;
                 }
             }
-            assert_eq!(cnt, expected_cnt, "intersect count mismatch for {label} rows={row_count}");
+            assert_eq!(
+                cnt, expected_cnt,
+                "intersect count mismatch for {label} rows={row_count}"
+            );
 
             let mut next = vec![0u64; n_words];
-            intersect_posting_v2_or_into_bitset(encoded, row_count, &base_bits, &mut next)
-                .unwrap();
+            intersect_posting_v2_or_into_bitset(encoded, row_count, &base_bits, &mut next).unwrap();
             assert_eq!(
                 next, cand,
                 "or-intersect mismatch for {label} rows={row_count}"
@@ -1008,7 +1259,10 @@ fn vxi_v2_streaming_postings_parity_all_codecs_and_non_aligned_row_counts() {
                 let exp_absent: Vec<u32> = (0..row_count)
                     .filter(|d| expected_ids.binary_search(d).is_err())
                     .collect();
-                assert_eq!(absent, exp_absent, "complement absent mismatch rows={row_count}");
+                assert_eq!(
+                    absent, exp_absent,
+                    "complement absent mismatch rows={row_count}"
+                );
             }
         }
     }
@@ -1154,16 +1408,20 @@ fn vxi_v2_complement_x_complement_and_vpc_flow_query_shape_bounded_memory() {
     ]);
     let budget = TrackingBudget::new(usize::MAX);
     let budget_op: Arc<dyn VixReadOperation> = budget.clone();
-    let warm_bm = with_read_operation(Arc::clone(&budget_op), || reader.eval(&dense_only_query))
-        .unwrap();
+    let warm_bm =
+        with_read_operation(Arc::clone(&budget_op), || reader.eval(&dense_only_query)).unwrap();
     let retained_after_warm = reader.memory_size();
     budget.reset_peak();
-    let bm_dense = with_read_operation(Arc::clone(&budget_op), || reader.eval(&dense_only_query))
-        .unwrap();
+    let bm_dense =
+        with_read_operation(Arc::clone(&budget_op), || reader.eval(&dense_only_query)).unwrap();
     assert_eq!(bm_dense, warm_bm);
     for i in 0..ROWS {
         let exp = actions[i] == "ACCEPT" && srcports[i].is_some();
-        assert_eq!(bm_dense.value(i), exp, "Complement x Complement mismatch at {i}");
+        assert_eq!(
+            bm_dense.value(i),
+            exp,
+            "Complement x Complement mismatch at {i}"
+        );
     }
     let peak_delta = budget
         .peak
@@ -1287,7 +1545,11 @@ fn vxi_v2_complement_x_complement_and_vpc_flow_query_shape_bounded_memory() {
     for i in 0..ROWS {
         let in_70 = (i / 250) % 2 == 0 && (i % 250) < 70;
         let exp = actions[i] == "ACCEPT" && protocols[i] == "6" && in_70;
-        assert_eq!(bm_large.value(i), exp, "large >64-arm Or mismatch at row {i}");
+        assert_eq!(
+            bm_large.value(i),
+            exp,
+            "large >64-arm Or mismatch at row {i}"
+        );
     }
 }
 
@@ -1317,9 +1579,9 @@ fn vxi_v2_decode_permit_bounds_concurrency_and_never_wraps_io() {
             if THREAD_IN_DECODE.with(Cell::get) {
                 self.io_during_decode.fetch_add(1, Ordering::SeqCst);
             }
-            futures::future::ready(Ok(
-                self.data.slice(range.start as usize..range.end as usize)
-            ))
+            futures::future::ready(Ok(self
+                .data
+                .slice(range.start as usize..range.end as usize)))
             .boxed()
         }
         fn fetch_many_sparse(
@@ -1447,9 +1709,8 @@ fn vxi_v2_decode_permit_bounds_concurrency_and_never_wraps_io() {
                         assert_eq!(bm.count_set_bits(), sparse_len);
                     }
                     _ => {
-                        let (_, hits) = rdr
-                            .count_ordinals_filtered(&[0, 1, 2, 3], &filter)
-                            .unwrap();
+                        let (_, hits) =
+                            rdr.count_ordinals_filtered(&[0, 1, 2, 3], &filter).unwrap();
                         assert_eq!(hits[0], hf_a_len as u64);
                         assert_eq!(hits[3], sparse_len as u64);
                     }
@@ -1509,7 +1770,12 @@ fn vxi_v2_ranged_tail_accounting_straddling_drop_demote_and_shared_fields() {
         })
         .collect();
     let sources: Vec<String> = (0..n_rows)
-        .map(|i| format!("{{\"service\":\"{}\",\"trace_id\":\"{}\"}}", svcs[i], tids[i]))
+        .map(|i| {
+            format!(
+                "{{\"service\":\"{}\",\"trace_id\":\"{}\"}}",
+                svcs[i], tids[i]
+            )
+        })
         .collect();
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
@@ -1561,7 +1827,10 @@ fn vxi_v2_ranged_tail_accounting_straddling_drop_demote_and_shared_fields() {
     )
     .unwrap();
     let v2_a = rdr_a.vxi_v2().expect("vxi_v2 active");
-    assert!(v2_a.field_id("trace_id").is_some(), "shared FieldTable must resolve fields");
+    assert!(
+        v2_a.field_id("trace_id").is_some(),
+        "shared FieldTable must resolve fields"
+    );
     assert!(v2_a.field_id("nonexistent").is_none());
     let bm_a = rdr_a.eval(&needle_query).unwrap();
     assert_eq!(bm_a.count_set_bits(), 1);
@@ -1586,7 +1855,10 @@ fn vxi_v2_ranged_tail_accounting_straddling_drop_demote_and_shared_fields() {
     )
     .unwrap();
     let fetches_after_open = idx_src_b.fetches();
-    assert_eq!(fetches_after_open, 1, "whole-sidecar eager tail opens in 1 RTT");
+    assert_eq!(
+        fetches_after_open, 1,
+        "whole-sidecar eager tail opens in 1 RTT"
+    );
     let mem_b_hot_open = rdr_b.memory_size();
     assert!(
         mem_b_hot_open > mem_a_demoted + 64 * 1024,
@@ -1727,7 +1999,10 @@ fn vxi_v2_subtract_postings_all_4_codecs_sorted_and_bitset() {
                     word &= word - 1;
                 }
             }
-            assert_eq!(got_bitset, expected, "bitset subtract rows mismatch for {label}");
+            assert_eq!(
+                got_bitset, expected,
+                "bitset subtract rows mismatch for {label}"
+            );
         }
     }
 
@@ -1758,8 +2033,11 @@ fn vxi_v2_subtract_postings_all_4_codecs_sorted_and_bitset() {
 
 #[test]
 fn vxi_v2_and_v1_eval_and_point_not_parity_and_edge_cases() {
-    use arrow::array::{ArrayRef, Int64Array, StringArray, StringBuilder};
-    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::{
+        array::{ArrayRef, Int64Array, StringArray, StringBuilder},
+        datatypes::{DataType, Field, Schema},
+    };
+
     use crate::{VixQuery, VixReader, VixWriter, VixWriterOptions};
 
     let n: usize = 20_000;
@@ -1885,9 +2163,7 @@ fn vxi_v2_and_v1_eval_and_point_not_parity_and_edge_cases() {
         (
             "sparse AND NOT bitset(region=us)",
             VixQuery::And(vec![ex("sparse", "hit"), not_ex("region", "us")]),
-            Box::new(|i| {
-                i % 1_297 == 17 && (i.wrapping_mul(2_654_435_761) >> 24) % 3 != 0
-            }),
+            Box::new(|i| i % 1_297 == 17 && (i.wrapping_mul(2_654_435_761) >> 24) % 3 != 0),
         ),
         (
             "sparse AND NOT bitpack(tag=beta)",
@@ -1928,9 +2204,7 @@ fn vxi_v2_and_v1_eval_and_point_not_parity_and_edge_cases() {
             "sparse AND NOT KeyExists(opt) (IS NULL)",
             VixQuery::And(vec![
                 ex("sparse", "hit"),
-                VixQuery::Not(Box::new(VixQuery::KeyExists {
-                    path: "opt".into(),
-                })),
+                VixQuery::Not(Box::new(VixQuery::KeyExists { path: "opt".into() })),
             ]),
             Box::new(|i| i % 1_297 == 17 && i % 3 != 0),
         ),
@@ -1987,8 +2261,7 @@ fn vxi_v2_and_v1_eval_and_point_not_parity_and_edge_cases() {
                 not_ex("region", "us"),
             ]),
             Box::new(|i| {
-                (i % 1_297 == 17 || i == 17)
-                    && (i.wrapping_mul(2_654_435_761) >> 24) % 3 != 0
+                (i % 1_297 == 17 || i == 17) && (i.wrapping_mul(2_654_435_761) >> 24) % 3 != 0
             }),
         ),
         (
@@ -2038,8 +2311,11 @@ fn vxi_v2_and_v1_eval_and_point_not_parity_and_edge_cases() {
 
 #[test]
 fn vxi_v2_and_v1_eval_and_point_not_ranged_io_reduction() {
-    use arrow::array::{ArrayRef, Int64Array, StringArray, StringBuilder};
-    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::{
+        array::{ArrayRef, Int64Array, StringArray, StringBuilder},
+        datatypes::{DataType, Field, Schema},
+    };
+
     use crate::{VixQuery, VixReader, VixWriter, VixWriterOptions};
 
     let n: usize = 200_000;
@@ -2154,7 +2430,10 @@ fn vxi_v2_and_v1_eval_and_point_not_ranged_io_reduction() {
                 not_ex("dense_pat", "absent_val"),
             ]))
             .unwrap();
-        assert_eq!(bm_absent_not.set_indices().collect::<Vec<_>>(), vec![50, 150]);
+        assert_eq!(
+            bm_absent_not.set_indices().collect::<Vec<_>>(),
+            vec![50, 150]
+        );
         let bytes_absent_not = is_c.bytes();
 
         let (r_d, is_d) = open_fresh();
@@ -2249,8 +2528,8 @@ fn vxi_v2_and_v1_eval_and_point_not_ranged_io_reduction() {
     let check_ranged_codec =
         |term: &[u8], raw_len: usize, pred_present: &dyn Fn(u32) -> bool, cname: &str| {
             let src = CountingSource::new(sidecar_bytes.clone());
-            let rdr = VxiV2Reader::open_ranged(Arc::clone(&src) as Arc<dyn VixRangeSource>)
-                .unwrap();
+            let rdr =
+                VxiV2Reader::open_ranged(Arc::clone(&src) as Arc<dyn VixRangeSource>).unwrap();
             let ord = rdr.lookup_exact("f", term).unwrap().unwrap();
             src.reset();
             let got = rdr.subtract_ordinals_from_bitmap(&acc_bm, &[ord]).unwrap();
@@ -2294,7 +2573,11 @@ fn vxi_v2_and_v1_eval_and_point_not_ranged_io_reduction() {
     let nearly_all_docs: Vec<u32> = (0..big_rows).filter(|&x| x != 10 && x != 200).collect();
     let enc_nearly_all = encode_posting_v2(&nearly_all_docs, big_rows).unwrap();
     assert_eq!(enc_nearly_all[0], POSTING_CODEC_COMPLEMENT_BITPACK_SKIP);
-    assert!(enc_nearly_all.len() < 4 * 1024, "tiny complement={}", enc_nearly_all.len());
+    assert!(
+        enc_nearly_all.len() < 4 * 1024,
+        "tiny complement={}",
+        enc_nearly_all.len()
+    );
 
     let mut v2_trans_writer = VxiV2Writer::new(big_rows, VxiV2WriteOptions::default()).unwrap();
     v2_trans_writer
@@ -2303,7 +2586,9 @@ fn vxi_v2_and_v1_eval_and_point_not_ranged_io_reduction() {
             types: FieldTypeFlags::TERM,
         }])
         .unwrap();
-    v2_trans_writer.push_term(&ckey(0, b"cb"), &cb_docs).unwrap();
+    v2_trans_writer
+        .push_term(&ckey(0, b"cb"), &cb_docs)
+        .unwrap();
     v2_trans_writer
         .push_term(&ckey(0, b"nearly_all"), &nearly_all_docs)
         .unwrap();
@@ -2336,9 +2621,11 @@ fn vxi_v2_and_v1_eval_and_point_not_ranged_io_reduction() {
 
 #[test]
 fn vxi_v2_lazy_bloom_memory_accounting_matches_demote() {
-    use crate::bloom::{FileBloom, serialize_file_blooms};
-    use crate::reader::ReaderMemory;
-    use crate::sbbf::Sbbf;
+    use crate::{
+        bloom::{FileBloom, serialize_file_blooms},
+        reader::ReaderMemory,
+        sbbf::Sbbf,
+    };
 
     let mut sbbf = Sbbf::new_with_num_blocks(64);
     sbbf.insert(b"needle_present");
@@ -2395,4 +2682,90 @@ fn vxi_v2_lazy_bloom_memory_accounting_matches_demote() {
         "ReaderMemory after demote must equal post-demote retained_bytes()"
     );
     assert!(rdr.retained_bytes() > 0);
+}
+
+#[test]
+fn vxi_v2_streaming_limit_cursors_all_codecs_ranges_and_edge_cases() {
+    let row_count = 70_000u32;
+    let dense_docs: Vec<u32> = (0..row_count).collect();
+    let comp_docs: Vec<u32> = (0..row_count).filter(|d| d % 11 != 0).collect();
+    let bitset_docs: Vec<u32> = (0..row_count)
+        .filter(|d| (d.wrapping_mul(2_654_435_761) >> 24) % 3 == 0)
+        .collect();
+    let sparse_docs: Vec<u32> = (0..row_count).filter(|d| d % 13 == 5).collect();
+
+    let b_dense = encode_posting_v2(&dense_docs, row_count).unwrap();
+    let b_comp = encode_posting_v2(&comp_docs, row_count).unwrap();
+    let b_bitset = encode_posting_v2(&bitset_docs, row_count).unwrap();
+    let b_sparse = encode_posting_v2(&sparse_docs, row_count).unwrap();
+
+    assert_eq!(b_dense[0], POSTING_CODEC_DENSE_ALL);
+    assert_eq!(b_comp[0], POSTING_CODEC_COMPLEMENT_BITPACK_SKIP);
+    assert_eq!(b_bitset[0], POSTING_CODEC_CHUNKED_BITSET);
+    assert_eq!(b_sparse[0], POSTING_CODEC_BITPACK_SKIP);
+
+    assert!(
+        intersect_many_postings_v2(&mut [], 0, row_count, Some(10))
+            .unwrap()
+            .is_empty()
+    );
+    let mut c_dense = PostingV2Cursor::from_plist(&b_dense, row_count).unwrap();
+    assert!(
+        take_posting_v2_limit(&mut c_dense, 0, row_count, 0)
+            .unwrap()
+            .is_empty()
+    );
+    let all_sub = take_posting_v2_limit(&mut c_dense, 100, 115, usize::MAX).unwrap();
+    assert_eq!(all_sub, (100..115).collect::<Vec<u32>>());
+
+    let expected_all: Vec<u32> = (0..row_count)
+        .filter(|d| d % 11 != 0 && (d.wrapping_mul(2_654_435_761) >> 24) % 3 == 0 && d % 13 == 5)
+        .collect();
+    assert!(expected_all.len() > 200);
+
+    for lim in [1usize, 7, 50, expected_all.len() + 100] {
+        let mut cursors = vec![
+            PostingV2Cursor::from_plist(&b_sparse, row_count).unwrap(),
+            PostingV2Cursor::from_plist(&b_bitset, row_count).unwrap(),
+            PostingV2Cursor::from_plist(&b_comp, row_count).unwrap(),
+        ];
+        let got = intersect_many_postings_v2(&mut cursors, 0, row_count, Some(lim)).unwrap();
+        let want: Vec<u32> = expected_all.iter().copied().take(lim).collect();
+        assert_eq!(got, want, "3-way mismatch at limit={lim}");
+    }
+
+    // Range boundaries sit directly on matching docs to prove cursor lookahead
+    // past `ranges[k].end` is never dropped when entering `ranges[k + 1]`.
+    let cut1 = expected_all[5];
+    let cut2 = expected_all[40];
+    let cut3 = expected_all[100];
+    let ranges = vec![0..cut1, cut1..cut2, cut2..cut3, cut3..row_count];
+    let mut cursors = vec![
+        PostingV2Cursor::from_plist(&b_sparse, row_count).unwrap(),
+        PostingV2Cursor::from_plist(&b_bitset, row_count).unwrap(),
+        PostingV2Cursor::from_plist(&b_comp, row_count).unwrap(),
+        PostingV2Cursor::from_plist(&b_dense, row_count).unwrap(),
+    ];
+    let got_multi = intersect_many_postings_v2_ranges(&mut cursors, &ranges, Some(10)).unwrap();
+    let mut want_multi = Vec::new();
+    for r in &ranges {
+        want_multi.extend(
+            expected_all
+                .iter()
+                .copied()
+                .filter(|d| *d >= r.start && *d < r.end)
+                .take(10),
+        );
+    }
+    assert_eq!(got_multi, want_multi);
+
+    let slice_docs = vec![cut1 - 1, cut1, cut2, cut3 + 5];
+    let mut slice_cursors = vec![
+        PostingV2Cursor::from_sorted_vec(slice_docs.clone(), row_count),
+        PostingV2Cursor::from_plist(&b_comp, row_count).unwrap(),
+    ];
+    let got_slice =
+        intersect_many_postings_v2_ranges(&mut slice_cursors, &ranges, Some(5)).unwrap();
+    let want_slice: Vec<u32> = slice_docs.into_iter().filter(|d| d % 11 != 0).collect();
+    assert_eq!(got_slice, want_slice);
 }
