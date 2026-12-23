@@ -192,6 +192,9 @@ fn encode_payload_v1(
 }
 
 const V2_COALESCE_MAX_ROWS: usize = 8_192;
+/// Cap coalesced Arrow batch bytes so `concat_batches` cannot overflow `i32`
+/// string offsets or allocate oversized temporary buffers on wide/large frames.
+const V2_COALESCE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// One stream's frames while a version-2 object is assembled.
 struct RegionBuilder<'a> {
@@ -246,7 +249,8 @@ fn encode_payload_v2(
             let mut run_min_ts = first.min_ts;
             let mut run_max_ts = first.max_ts;
 
-            if can_coalesce {
+            if can_coalesce && run_end < pending.len() {
+                let mut run_bytes = first.batch.get_array_memory_size();
                 while run_end < pending.len() {
                     let (_, next) = pending[run_end];
                     let next_rows = next.batch.num_rows();
@@ -259,7 +263,12 @@ fn encode_payload_v2(
                     {
                         break;
                     }
+                    let next_bytes = next.batch.get_array_memory_size();
+                    if run_bytes.saturating_add(next_bytes) > V2_COALESCE_MAX_BYTES {
+                        break;
+                    }
                     run_rows += next_rows;
+                    run_bytes += next_bytes;
                     run_min_ts = run_min_ts.min(next.min_ts);
                     run_max_ts = run_max_ts.max(next.max_ts);
                     run_end += 1;
@@ -2525,5 +2534,36 @@ mod tests {
         assert_eq!((decoded[2].min_ts, decoded[2].max_ts), (31, 40));
         assert_eq!(decoded[3].batch.num_rows(), 100);
         assert_eq!((decoded[3].min_ts, decoded[3].max_ts), (41, 50));
+    }
+
+    #[test]
+    fn v2_coalesce_respects_byte_cap_and_keeps_oversized_frame_intact() {
+        let h = header();
+        let mk_mb = |mb: usize, tag: u8| {
+            let payload = vec![tag; mb * 1024 * 1024];
+            let s = String::from_utf8(payload).unwrap();
+            batch_utf8("v", &[s.as_str()])
+        };
+        // 10 MiB + 10 MiB > 16 MiB cap -> must stay separate;
+        // 6 MiB + 6 MiB <= 16 MiB cap -> coalesces into 1 frame (2 rows);
+        // 18 MiB single frame > 16 MiB cap -> kept intact alone.
+        let frames = vec![
+            frame("o", StreamType::Logs, "s", 1, 2, mk_mb(10, b'a')),
+            frame("o", StreamType::Logs, "s", 3, 4, mk_mb(10, b'b')),
+            frame("o", StreamType::Logs, "s", 5, 6, mk_mb(6, b'c')),
+            frame("o", StreamType::Logs, "s", 7, 8, mk_mb(6, b'd')),
+            frame("o", StreamType::Logs, "s", 9, 10, mk_mb(18, b'e')),
+        ];
+        let encoded = encode_segment_version(&h, &frames, SEGMENT_VERSION_V2).unwrap();
+        let (_, decoded) = decode_segment(&encoded).unwrap();
+        assert_eq!(decoded.len(), 4);
+        assert_eq!(decoded[0].batch.num_rows(), 1);
+        assert_eq!((decoded[0].min_ts, decoded[0].max_ts), (1, 2));
+        assert_eq!(decoded[1].batch.num_rows(), 1);
+        assert_eq!((decoded[1].min_ts, decoded[1].max_ts), (3, 4));
+        assert_eq!(decoded[2].batch.num_rows(), 2);
+        assert_eq!((decoded[2].min_ts, decoded[2].max_ts), (5, 8));
+        assert_eq!(decoded[3].batch.num_rows(), 1);
+        assert_eq!((decoded[3].min_ts, decoded[3].max_ts), (9, 10));
     }
 }

@@ -1032,18 +1032,27 @@ enum TypedBuilder {
     Other(Box<dyn ArrayBuilder>),
 }
 
+/// Initial byte-buffer capacity for `Utf8`/`LargeUtf8`/`Binary` builders.
+///
+/// `GenericByteBuilder::finish` retains its allocated buffer capacity without
+/// shrinking, and `RecordBatch::size` bills `buffer.capacity()` to
+/// `SegmentBuffer`. Scaling this by `records_len` inflates memory accounting
+/// ~3x–5x on wide sparse ingest streams; a small 64B-aligned starting capacity
+/// avoids sparse inflation while dense columns double cleanly on demand.
+const INITIAL_BYTE_BUILDER_DATA_CAP: usize = 128;
+
 impl TypedBuilder {
     #[inline]
     fn new(data_type: &DataType, records_len: usize) -> Self {
         match data_type {
             DataType::Utf8 => Self::Utf8(StringBuilder::with_capacity(
                 records_len,
-                records_len.saturating_mul(24).max(1024),
+                INITIAL_BYTE_BUILDER_DATA_CAP,
             )),
             DataType::Utf8View => Self::Utf8View(StringViewBuilder::with_capacity(records_len)),
             DataType::LargeUtf8 => Self::LargeUtf8(LargeStringBuilder::with_capacity(
                 records_len,
-                records_len.saturating_mul(24).max(1024),
+                INITIAL_BYTE_BUILDER_DATA_CAP,
             )),
             DataType::Int64 => Self::Int64(Int64Builder::with_capacity(records_len)),
             DataType::UInt64 => Self::UInt64(UInt64Builder::with_capacity(records_len)),
@@ -1051,7 +1060,7 @@ impl TypedBuilder {
             DataType::Boolean => Self::Boolean(BooleanBuilder::with_capacity(records_len)),
             DataType::Binary => Self::Binary(BinaryBuilder::with_capacity(
                 records_len,
-                records_len.saturating_mul(16).max(1024),
+                INITIAL_BYTE_BUILDER_DATA_CAP,
             )),
             DataType::Null => Self::Null(NullBuilder::new()),
             other => Self::Other(make_builder(other, records_len)),
@@ -1080,30 +1089,18 @@ impl TypedBuilder {
             return;
         }
         match self {
-            Self::Utf8(b) => {
-                for _ in 0..n {
-                    b.append_null();
-                }
-            }
+            Self::Utf8(b) => b.append_nulls(n),
             Self::Utf8View(b) => {
                 for _ in 0..n {
                     b.append_null();
                 }
             }
-            Self::LargeUtf8(b) => {
-                for _ in 0..n {
-                    b.append_null();
-                }
-            }
+            Self::LargeUtf8(b) => b.append_nulls(n),
             Self::Int64(b) => b.append_nulls(n),
             Self::UInt64(b) => b.append_nulls(n),
             Self::Float64(b) => b.append_nulls(n),
             Self::Boolean(b) => b.append_nulls(n),
-            Self::Binary(b) => {
-                for _ in 0..n {
-                    b.append_null();
-                }
-            }
+            Self::Binary(b) => b.append_nulls(n),
             Self::Null(b) => b.append_nulls(n),
             Self::Other(_) => {}
         }
@@ -1282,13 +1279,19 @@ impl TypedBuilder {
     }
 }
 
+struct PresentColumns {
+    slot_of_field: Vec<u32>,
+    slots: Vec<usize>,
+    built: Vec<ArrayRef>,
+}
+
 /// Single-pass JSON-to-Arrow builder driver shared by both full-width and
-/// narrow-present conversions. Returns `(slot_of_field, slots, built_arrays)`.
+/// narrow-present conversions.
 fn build_present_columns_single_pass(
     schema: &Schema,
     field_indices: &FieldIndexMap,
     data: &[Arc<serde_json::Value>],
-) -> Result<(Vec<u32>, Vec<usize>, Vec<ArrayRef>), ArrowError> {
+) -> Result<PresentColumns, ArrowError> {
     let records_len = data.len();
     let num_fields = schema.fields().len();
     let mut slot_of_field: Vec<u32> = vec![u32::MAX; num_fields];
@@ -1326,7 +1329,11 @@ fn build_present_columns_single_pass(
     }
 
     let built: Vec<ArrayRef> = builders.into_iter().map(TypedBuilder::finish).collect();
-    Ok((slot_of_field, slots, built))
+    Ok(PresentColumns {
+        slot_of_field,
+        slots,
+        built,
+    })
 }
 
 pub fn convert_json_to_record_batch(
@@ -1339,7 +1346,11 @@ pub fn convert_json_to_record_batch(
 
     let records_len = data.len();
     let num_fields = schema.fields().len();
-    let (slot_of_field, _slots, built) = with_schema_field_index(schema, |field_indices, _| {
+    let PresentColumns {
+        slot_of_field,
+        built,
+        ..
+    } = with_schema_field_index(schema, |field_indices, _| {
         build_present_columns_single_pass(schema, field_indices, data)
     })?;
 
@@ -1381,11 +1392,17 @@ pub fn convert_json_to_record_batch_present(
     }
 
     let records_len = data.len();
-    let (slot_of_field, slots, built, ts_idx) =
-        with_schema_field_index(schema, |field_indices, ts_idx| {
-            let (sof, sl, b) = build_present_columns_single_pass(schema, field_indices, data)?;
-            Ok::<_, ArrowError>((sof, sl, b, ts_idx))
-        })?;
+    let (
+        PresentColumns {
+            slot_of_field,
+            slots,
+            built,
+        },
+        ts_idx,
+    ) = with_schema_field_index(schema, |field_indices, ts_idx| {
+        let cols = build_present_columns_single_pass(schema, field_indices, data)?;
+        Ok::<_, ArrowError>((cols, ts_idx))
+    })?;
 
     let mut ordered: Vec<(usize, Option<usize>)> = Vec::with_capacity(slots.len() + 1);
     for (slot, &schema_idx) in slots.iter().enumerate() {
@@ -3641,6 +3658,152 @@ mod test {
         assert_eq!(
             col.as_any().downcast_ref::<StringArray>().unwrap().value(0),
             "hello"
+        );
+    }
+
+    #[test]
+    fn test_convert_json_wide_sparse_does_not_inflate_batch_size() {
+        let rows = 1_000usize;
+        let dense_utf8 = 10usize;
+        let sparse_utf8 = 240usize;
+        let mut fields = Vec::with_capacity(1_501);
+        fields.push(Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false));
+        for i in 0..1_500 {
+            fields.push(Field::new(format!("col_{i:04}"), DataType::Utf8, true));
+        }
+        let schema = Arc::new(Schema::new(fields));
+
+        let mut data = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let mut m = serde_json::Map::new();
+            m.insert(
+                TIMESTAMP_COL_NAME.to_string(),
+                serde_json::Value::Number((1_700_000_000_000_000_i64 + r as i64).into()),
+            );
+            for c in 0..dense_utf8 {
+                m.insert(
+                    format!("col_{c:04}"),
+                    serde_json::Value::String(format!("service-prod-us-east-1-val-{c}-row-{r}")),
+                );
+            }
+            for k in 0..3 {
+                let sc = dense_utf8 + ((r * 7 + k * 31) % sparse_utf8);
+                m.insert(
+                    format!("col_{sc:04}"),
+                    serde_json::Value::String(format!("tag-{sc}-v{}", r % 13)),
+                );
+            }
+            data.push(Arc::new(serde_json::Value::Object(m)));
+        }
+
+        let narrow = convert_json_to_record_batch_present(&schema, &data).unwrap();
+        assert_eq!(narrow.num_rows(), rows);
+        assert_eq!(narrow.num_columns(), 1 + dense_utf8 + sparse_utf8);
+
+        // Regression guard: scaling StringBuilder data capacity by records_len*24
+        // inflated this exact batch to ~7.3 MB (~4.2x) because GenericByteBuilder::finish
+        // retains unshrunk capacity and RecordBatch::size() bills buffer.capacity().
+        // With INITIAL_BYTE_BUILDER_DATA_CAP = 128, batch.size() stays below 1.95 MB
+        // (smaller even than arrow::array::make_builder's 1024B default).
+        let sz = narrow.size();
+        assert!(
+            sz < 1_950_000,
+            "wide sparse batch.size() inflated to {sz} bytes (expected < 1_950_000)"
+        );
+
+        let wide = convert_json_to_record_batch(&schema, &data).unwrap();
+        assert_eq!(wide.num_rows(), rows);
+        assert_eq!(wide.num_columns(), 1_501);
+        for field in narrow.schema().fields() {
+            assert_eq!(
+                narrow.column_by_name(field.name()).unwrap(),
+                wide.column_by_name(field.name()).unwrap(),
+                "present column {} mismatch between narrow and wide",
+                field.name()
+            );
+        }
+    }
+
+    #[test]
+    fn test_convert_json_late_appearing_byte_columns_leading_nulls() {
+        use arrow::array::BinaryArray;
+
+        let rows = 1_000usize;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
+            Field::new("s_utf8", DataType::Utf8, true),
+            Field::new("s_large", DataType::LargeUtf8, true),
+            Field::new("s_bin", DataType::Binary, true),
+        ]));
+        let mut data = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let mut m = serde_json::Map::new();
+            m.insert(
+                TIMESTAMP_COL_NAME.to_string(),
+                serde_json::Value::Number((r as i64).into()),
+            );
+            if r == 500 {
+                m.insert("s_utf8".into(), serde_json::Value::String("mid".into()));
+                m.insert("s_large".into(), serde_json::Value::String("lmid".into()));
+                m.insert("s_bin".into(), serde_json::Value::String("deadbeef".into()));
+            } else if r == 999 {
+                m.insert("s_utf8".into(), serde_json::Value::String("end".into()));
+                m.insert("s_large".into(), serde_json::Value::String("lend".into()));
+                m.insert("s_bin".into(), serde_json::Value::String("cafe".into()));
+            }
+            data.push(Arc::new(serde_json::Value::Object(m)));
+        }
+
+        let batch = convert_json_to_record_batch_present(&schema, &data).unwrap();
+        assert_eq!(batch.num_rows(), rows);
+        assert_eq!(batch.num_columns(), 4);
+
+        let u = batch
+            .column_by_name("s_utf8")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(u.null_count(), rows - 2);
+        assert!(u.is_null(0) && u.is_null(499) && u.is_null(501) && u.is_null(998));
+        assert_eq!(u.value(500), "mid");
+        assert_eq!(u.value(999), "end");
+        assert!(
+            u.get_array_memory_size() < 8_192,
+            "sparse Utf8 column inflated: {} B",
+            u.get_array_memory_size()
+        );
+
+        let l = batch
+            .column_by_name("s_large")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<LargeStringArray>()
+            .unwrap();
+        assert_eq!(l.null_count(), rows - 2);
+        assert!(l.is_null(0) && l.is_null(499) && l.is_null(501) && l.is_null(998));
+        assert_eq!(l.value(500), "lmid");
+        assert_eq!(l.value(999), "lend");
+        assert!(
+            l.get_array_memory_size() < 12_288,
+            "sparse LargeUtf8 column inflated: {} B",
+            l.get_array_memory_size()
+        );
+
+        let b = batch
+            .column_by_name("s_bin")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .unwrap();
+        assert_eq!(b.null_count(), rows - 2);
+        assert!(b.is_null(0) && b.is_null(499) && b.is_null(501) && b.is_null(998));
+        assert_eq!(b.value(500), &[0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(b.value(999), &[0xca, 0xfe]);
+        assert!(
+            b.get_array_memory_size() < 8_192,
+            "sparse Binary column inflated: {} B",
+            b.get_array_memory_size()
         );
     }
 }
