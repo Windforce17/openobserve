@@ -265,13 +265,6 @@ impl LateSourcePredicate {
         &self.expr
     }
 
-    /// Build a late-source predicate from `expr`, extracting any supported
-    /// top-level `AND` conjuncts that do not touch `_source`/`_original`.
-    ///
-    /// Conjuncts are ordered by `(unique_columns, node_count)` ascending so
-    /// cheap single-column filters run before wide disjunctions (such as
-    /// expanded `match_all` `OR` chains) and fit under `MAX_EXPRESSION_NODES`
-    /// even when an expression mixes supported and unsupported conjuncts.
     pub(super) fn try_new(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Result<Option<Self>> {
         let mut conjuncts = Vec::new();
         flatten_and(expr, &mut conjuncts);
@@ -324,9 +317,6 @@ impl LateSourcePredicate {
         if candidates.is_empty() {
             return Ok(None);
         }
-        // Prefer narrow, small conjuncts first: DataFusion evaluates `A AND B`
-        // left-to-right on filtered batches, and greedy packing preserves cheap
-        // filters even when another conjunct is huge.
         candidates.sort_by_key(|c| (c.col_indices.len(), c.nodes));
 
         let mut indices: Vec<usize> = Vec::new();
@@ -378,10 +368,6 @@ impl LateSourcePredicate {
         }))
     }
 
-    /// Prepare a page-level projection plan for v4 wave-native filtering
-    /// (`VixV4PageFilter`). Returns `Ok(None)` when this file requires
-    /// streaming fallback (`TypeChange` outside the string family or a missing
-    /// column on an incomplete file that may hide in `_source`).
     pub(super) fn prepare_v4_filter(
         &self,
         docs: &VixDocs,
@@ -407,12 +393,6 @@ impl LateSourcePredicate {
         Ok(Some(plan))
     }
 
-    /// Evaluate this predicate on one v4 narrow page batch.
-    ///
-    /// Returns `Ok(Some(kept_row_indices))` when evaluated, or `Ok(None)` if
-    /// the DataFusion memory pool refused the temporary evaluation reservation
-    /// (in which case the caller fails open and keeps all rows of the page for
-    /// the authoritative `FilterExec`).
     pub(super) fn eval_page_batch(
         &self,
         plan: &LogicalProjectionPlan,
@@ -646,10 +626,6 @@ fn flatten_and<'a>(expr: &'a Arc<dyn PhysicalExpr>, out: &mut Vec<&'a Arc<dyn Ph
     out.push(expr);
 }
 
-/// Filtered copies of the projected rows the evaluator can hold at once.
-/// An AND chain is evaluated flat over one filtered batch and, while it is
-/// narrowed again, the batch it replaces; an OR evaluates its right side on
-/// one filtered batch after the left side releases its own filtered batch.
 fn filtered_copies(expr: &Arc<dyn PhysicalExpr>, in_and: bool) -> usize {
     let children = |in_and: bool| {
         expr.children()
@@ -937,7 +913,6 @@ mod expression_visit_tests {
                 Arc::new(LikeExpr::new(false, true, body(), lit(format!("%t{i}%")))),
             ))
         };
-        // Simulate an 84-term left-deep OR chain like expanded `match_all` across 7 columns.
         let mut left_deep_leaves =
             Arc::new(LikeExpr::new(false, true, body(), lit("%t0%"))) as Arc<dyn PhysicalExpr>;
         let mut left_deep_ands = like_arm(0);
@@ -984,7 +959,6 @@ mod expression_visit_tests {
             ))
         };
 
-        // 12 terms x 7 columns = 84 `str_match_ignore_case` arms (~335 nodes, > old 128 cap)
         let mut big_or: Option<Arc<dyn PhysicalExpr>> = None;
         for t in 0..12 {
             for c in 0..7 {
@@ -1005,7 +979,6 @@ mod expression_visit_tests {
         assert!(pred_big.folds_case);
         assert_eq!(pred_big.filtered_copies, 1);
 
-        // Mixed top-level AND: big_or AND unsupported(contains) AND _source IS NOT NULL AND app = 'pay'
         let unsupported = call(
             &datafusion::functions::string::contains(),
             vec![col("app", &schema)?, lit("x")],
@@ -1024,10 +997,8 @@ mod expression_visit_tests {
         ));
         let pred_mixed = LateSourcePredicate::try_new(&mixed, &schema)?
             .expect("supported conjuncts must be extracted from mixed AND");
-        // `_source` must be absent from the extracted schema.
         assert!(pred_mixed.schema.field_with_name(SOURCE_COL_NAME).is_err());
         assert!(pred_mixed.schema.field_with_name("app").is_ok());
-        // Cheapest single-column conjunct (`app = 'pay'`) must be placed on the LEFT of the AND.
         let top_and = pred_mixed
             .expr
             .downcast_ref::<BinaryExpr>()
@@ -1037,7 +1008,6 @@ mod expression_visit_tests {
         assert_eq!(left_cols.len(), 1);
         assert_eq!(left_cols.iter().next().unwrap().name(), "app");
 
-        // Oversized conjunct (> 2048 nodes) AND cheap conjunct -> keeps cheap conjunct!
         let mut oversized: Arc<dyn PhysicalExpr> =
             Arc::new(IsNotNullExpr::new(col("c0", &schema)?));
         for _ in 0..MAX_EXPRESSION_NODES {

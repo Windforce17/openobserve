@@ -1,29 +1,6 @@
 // Copyright 2026 OpenObserve Inc.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Native Format Version 4 page-level Partial Aggregation engine.
-//!
-//! Eliminates DataFusion's row-at-a-time string hashing (`time_calculating_group_ids`),
-//! `StringViewArray` materialization, `CAST(duration AS Float64)` allocations,
-//! `CASE WHEN span_status = 'ERROR'` per-row string comparisons, and 2-pass `Gather`
-//! scatter-gather overhead by aggregating directly over v4's `Constant`, `DictUtf8`,
-//! `AllNull`, and primitive numeric pages:
-//! - `Constant` key page (or 0-key global agg): 1 group lookup per 8,192 rows + tight
-//!   contiguous slice accumulation (O(1) on `Constant` value pages!).
-//! - `DictUtf8` key page (1-key or 2-key dict pairs): resolves each distinct dictionary
-//!   entry to its partition-global `group_id` ONCE per 8,192-row page, then aggregates
-//!   into tiny L1-resident local accumulators indexed by `u32` dict code!
-//! - `SumCaseEqStr` (`SUM(CASE WHEN col = 'X' THEN 1 ELSE 0 END)`): skips entire `AllNull`,
-//!   non-matching `Constant`, and non-matching `DictUtf8` pages in O(1) without scanning rows!
-//! - `CollectF64` (`__oo_shared_percentiles` / TDigest): scatters decoded numeric values per
-//!   active dict slot and emits one batched `push_slice` per group per page (cutting dynamic
-//!   virtual dispatch by ~1,000x!).
-//! - Selective filters (`column_bounds` / `str_predicates`): two-phase late materialization
-//!   with `v4_coalesce_gap_bytes()` coalescing gap, reusing bound-decoded arrays and fetching
-//!   key/agg columns only for pages with surviving rows!
-//! - High-cardinality safety: exposes `estimated_bytes()`, `clear()`, and per-wave flush hook
-//!   so callers can enforce DataFusion `MemoryPool` bounds and early-emit partial batches.
-
 use std::{
     collections::HashMap,
     ops::Range,
@@ -69,7 +46,6 @@ pub enum V4GroupKeyKind {
     Bool,
 }
 
-/// Grouping key column specification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct V4GroupKeySpec {
     pub column: String,
@@ -88,24 +64,16 @@ pub enum V4ScalarKind {
     Utf8,
 }
 
-/// One partial aggregate expression executed inside `VixDocsV4::partial_aggregate_into`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum V4AggExprSpec {
-    /// `COUNT(*)` / `COUNT(1)` / `COUNT(non-null literal)`.
     CountAll,
-    /// `COUNT(col)` (counts non-null values).
     CountCol { col: String },
-    /// `SUM(col)` accumulating into signed 64-bit integer (`Option<i64>`).
     SumI64 { col: String },
-    /// `SUM(col)` accumulating into unsigned 64-bit integer (`Option<u64>`).
     SumU64 { col: String },
-    /// `SUM(col)` accumulating into 64-bit float (`Option<f64>`).
     SumF64 { col: String },
     /// `AVG(col)` producing DataFusion's `(count: u64, sum: f64)` partial state.
     AvgF64 { col: String },
-    /// `MIN(col)` for primitive or UTF-8 columns.
     Min { col: String, kind: V4ScalarKind },
-    /// `MAX(col)` for primitive or UTF-8 columns.
     Max { col: String, kind: V4ScalarKind },
     /// `SUM(CASE WHEN col = lit THEN then_val [ELSE else_val] END)`.
     SumCaseEqStr {
@@ -135,7 +103,6 @@ impl V4AggExprSpec {
     }
 }
 
-/// Parameters for one `.vix v4` file's partial aggregation.
 pub struct V4AggQuery<'a> {
     pub keys: &'a [V4GroupKeySpec],
     pub aggs: &'a [V4AggExprSpec],
@@ -146,7 +113,6 @@ pub struct V4AggQuery<'a> {
     pub selection: Option<&'a [u64]>,
 }
 
-/// Outcome of attempting native v4 partial aggregation on one file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum V4AggOutcome {
     /// File was aggregated cleanly into `V4AggTable` (including 0-row pruned files).
@@ -156,7 +122,6 @@ pub enum V4AggOutcome {
     Fallback,
 }
 
-/// Group key value stored inside `V4AggTable`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum V4KeyVal {
     Null,
@@ -176,7 +141,6 @@ impl V4KeyVal {
     }
 }
 
-/// Column-major accumulator storage for one aggregate slot across all groups in a partition.
 #[derive(Debug, Clone)]
 pub enum V4AggColState {
     Count(Vec<u64>),
@@ -303,7 +267,6 @@ pub trait V4F64Sink {
     }
 }
 
-/// Zero-overhead sink for queries without `CollectF64`.
 #[cfg(test)]
 #[derive(Debug, Default)]
 pub struct NoopF64Sink;
@@ -313,22 +276,17 @@ impl V4F64Sink for NoopF64Sink {
     fn push_value(&mut self, _agg_idx: usize, _group_id: usize, _value: f64) {}
 }
 
-/// Partition-scoped hash table + column-major accumulator arrays shared across all v4 files
-/// in a DataFusion partition.
 #[derive(Debug)]
 pub struct V4AggTable {
     key_count: usize,
     key0_gid: Option<usize>,
-    /// Zero-allocation `&str` lookup for 1-key UTF-8 grouping (hottest path: `service_name`, `action`).
     str1_non_null: HashMap<Arc<str>, usize, GlobalState>,
     str1_null_gid: Option<usize>,
     gen1_map: HashMap<V4KeyVal, usize, GlobalState>,
     gen2_map: HashMap<(V4KeyVal, V4KeyVal), usize, GlobalState>,
-    /// Running estimate of heap bytes held by string group keys.
     key_heap_bytes: usize,
     /// Column-major group key vectors (`key_cols[k][group_id]`).
     pub key_cols: Vec<Vec<V4KeyVal>>,
-    /// Column-major aggregate state vectors (`agg_cols[agg_idx]`).
     pub agg_cols: Vec<V4AggColState>,
     pub num_groups: usize,
 }
@@ -375,7 +333,6 @@ impl V4AggTable {
         self.num_groups = 0;
     }
 
-    /// Approximate heap bytes currently owned by this aggregation table (for `MemoryPool` accounting).
     pub fn estimated_bytes(&self) -> usize {
         let map_bytes = self.str1_non_null.capacity()
             * (std::mem::size_of::<(Arc<str>, usize)>() + 8)
@@ -597,7 +554,6 @@ impl V4AggTable {
     }
 }
 
-/// Decoded physical column representation for one 8,192-row page (shared across keys & aggs).
 enum DecodedColPage {
     AllNull,
     ConstUtf8 {
@@ -673,7 +629,6 @@ impl DecodedColPage {
     }
 }
 
-/// Grouping layout resolved ONCE per 8,192-row page (borrows reusable scratch buffers).
 enum PageGrouping<'a> {
     Single {
         gid: usize,
@@ -729,7 +684,6 @@ fn check_agg_dtype_compat(dtype: ColDType, spec: &V4AggExprSpec) -> bool {
     }
 }
 
-/// Fetch ranges in byte-bounded chunks (`<= cap`) using the configured `v4_coalesce_gap_bytes()`.
 fn fetch_ranges_bounded(
     storage: &super::reader::V4Storage,
     ranges: Vec<Range<u64>>,
@@ -764,7 +718,6 @@ fn fetch_ranges_bounded(
 }
 
 impl VixDocsV4 {
-    /// Execute native page-level partial aggregation directly into `table` + `f64_sink`.
     #[cfg(test)]
     pub fn partial_aggregate_into(
         &self,
@@ -809,9 +762,6 @@ impl VixDocsV4 {
             return Ok(V4AggOutcome::Completed);
         }
 
-        // 1. Validate EVERY referenced column's presence and physical dtype BEFORE touching state.
-        // Assign dense local column slots `0..needed_col_indices.len()` so per-page decode uses
-        // a tiny stack/reused `Vec<Option<DecodedColPage>>` instead of a fresh `HashMap`!
         let mut needed_col_indices: Vec<usize> = Vec::new();
         let mut add_needed = |cidx: usize| -> usize {
             if let Some(pos) = needed_col_indices.iter().position(|&x| x == cidx) {
@@ -870,7 +820,6 @@ impl VixDocsV4 {
             }
         }
 
-        // Validate filter columns (`column_bounds` and `str_predicates`).
         let mut bound_col_indices: Vec<(usize, usize, &ColumnBound)> = Vec::new();
         for b in query.column_bounds {
             match meta.find_column(&b.column) {
@@ -931,7 +880,6 @@ impl VixDocsV4 {
         }
         let has_selective_filters = !bound_col_indices.is_empty() || !str_pred_indices.is_empty();
 
-        // 2. File-level pruning (0 data IO).
         if self.can_prune_file(query.timestamp_filter, query.column_bounds, &[]) {
             return Ok(V4AggOutcome::Completed);
         }
@@ -951,14 +899,12 @@ impl VixDocsV4 {
         let _active_guard = ActiveScanGuard::enter();
         check_read_cancelled()?;
 
-        // 3. Batch-fetch all needed v2 column page tables in ONE single S3 RTT!
         self.preload_page_tables(&needed_col_indices)?;
         let mut page_tables: Vec<Arc<Vec<PageMeta>>> = Vec::with_capacity(n_slots);
         for &cidx in &needed_col_indices {
             page_tables.push(self.get_page_table(cidx)?);
         }
 
-        // 4. Bucket optional `selection` by page (with sort + dedup!) and prune pages.
         let mut sel_by_page: HashMap<usize, Vec<u32>> = HashMap::new();
         let candidate_pages: Vec<usize> = if let Some(sel) = query.selection {
             for &doc_id in sel {
@@ -1016,8 +962,6 @@ impl VixDocsV4 {
             return Ok(V4AggOutcome::Completed);
         }
 
-        // 5. Compressed-byte-bounded wave sizing (excluding skipped `_timestamp` pages and,
-        // when selective filters exist, sizing Phase 1 on filter columns only!).
         let ts_is_bound = ts_col_slot.is_some_and(|(_, s)| slot_is_filter[s]);
         let ts_is_key_or_agg = ts_col_slot.is_some_and(|(_, s)| slot_is_key_or_agg[s]);
         let mut total_wave_bytes = 0u64;
@@ -1070,7 +1014,6 @@ impl VixDocsV4 {
         let mut slot_f64_bufs: Vec<Vec<f64>> = Vec::new();
         let cols_base = self.shared.cols_blob_range.start;
 
-        // Reusable per-page scratch buffers (zero heap churn across 100k+ pages!).
         let mut local_counts: Vec<u64> = Vec::new();
         let mut local_to_global: Vec<usize> = Vec::new();
         let mut gids_scratch: Vec<usize> = Vec::new();
@@ -1080,16 +1023,12 @@ impl VixDocsV4 {
         let mut local_valid: Vec<u64> = Vec::new();
         let mut decoded_cols: Vec<Option<DecodedColPage>> = (0..n_slots).map(|_| None).collect();
 
-        // 6. Stream waves with two-phase late materialization when selective filters exist!
         for wave in active_pages.chunks(wave_pages) {
             check_read_cancelled()?;
             let wave_len = wave.len();
-            // Dense wave-local storage: `wave_raw[wi * n_slots + slot]` (zero HashMap per wave!).
             let mut wave_raw: Vec<Option<Bytes>> = vec![None; wave_len * n_slots];
             let mut wave_predecoded: Vec<Option<ArrayRef>> = vec![None; wave_len * n_slots];
 
-            // Phase 6a: Fetch Phase 1 columns (all needed cols when `!has_selective_filters`;
-            // ONLY filter columns when `has_selective_filters`!).
             let mut phase1_keys: Vec<(usize, usize)> = Vec::new();
             let mut phase1_ranges: Vec<Range<u64>> = Vec::new();
             for (wi, &p) in wave.iter().enumerate() {
@@ -1135,7 +1074,6 @@ impl VixDocsV4 {
                 }
             }
 
-            // Phase 6b: Evaluate row-level filters per page to determine surviving pages & rows!
             let mut surviving: Vec<(usize, usize, Option<Vec<u32>>)> =
                 Vec::with_capacity(wave_len);
             for (wi, &p) in wave.iter().enumerate() {
@@ -1147,7 +1085,6 @@ impl VixDocsV4 {
                 let mut mask: Option<Vec<bool>> = None;
                 let mut active_sel: Option<Vec<u32>> = sel_by_page.remove(&p);
 
-                // Straddling timestamp filter
                 if let (Some((_, slot)), Some((ts_lo, ts_hi))) = (ts_col_slot, query.timestamp_filter)
                 {
                     let z = meta.zones[p];
@@ -1183,7 +1120,6 @@ impl VixDocsV4 {
                     }
                 }
 
-                // Column bounds on non-fully-contained pages (reuse decoded array if col is key/agg!)
                 for &(cidx, slot, bound) in &bound_col_indices {
                     let pm = &page_tables[slot][p];
                     if page_fully_satisfies_bound(pm, row_count, bound) {
@@ -1192,7 +1128,6 @@ impl VixDocsV4 {
                     let raw = wave_raw[wi * n_slots + slot].as_deref().unwrap_or(&[]);
                     let codec = PageCodec::from_u8(pm.codec)?;
                     let m = mask.get_or_insert_with(|| init_mask(row_count, active_sel.as_deref()));
-                    // Keep array for non-dict/const key/agg columns so Phase 6d never decodes twice.
                     let want_arr = slot_is_key_or_agg[slot]
                         && !(meta.columns[cidx].dtype == ColDType::Utf8
                             && matches!(codec, PageCodec::DictUtf8 | PageCodec::Constant));
@@ -1213,7 +1148,6 @@ impl VixDocsV4 {
                     }
                 }
 
-                // String predicates (SIMD memmem / regex)
                 for &(_, slot, sp) in &str_pred_indices {
                     let pm = &page_tables[slot][p];
                     let raw = wave_raw[wi * n_slots + slot].as_deref().unwrap_or(&[]);
@@ -1281,7 +1215,6 @@ impl VixDocsV4 {
                 continue;
             }
 
-            // Phase 6c: Two-phase late fetch for non-filter key/agg columns ONLY on surviving pages!
             if has_selective_filters {
                 let mut phase2_keys: Vec<(usize, usize)> = Vec::new();
                 let mut phase2_ranges: Vec<Range<u64>> = Vec::new();
@@ -1311,7 +1244,6 @@ impl VixDocsV4 {
                 }
             }
 
-            // Phase 6d: Decode each surviving page's key/agg columns ONCE & aggregate!
             for (wi, p, active_sel) in surviving {
                 check_read_cancelled()?;
                 let row_count = meta.zones[p].row_count as usize;
@@ -1400,7 +1332,6 @@ impl VixDocsV4 {
                     )?;
                 }
 
-                // Release decoded page arrays before calling flush hook so peak memory stays tight.
                 for slot in 0..n_slots {
                     decoded_cols[slot] = None;
                 }
@@ -1428,7 +1359,6 @@ fn init_mask(row_count: usize, sel: Option<&[u32]>) -> Vec<bool> {
     }
 }
 
-/// Extract a constant key value if the entire page has ONE identical value across all rows.
 fn try_single_page_key(col_page: Option<&DecodedColPage>, row_count: usize) -> Option<V4KeyVal> {
     match col_page {
         None | Some(DecodedColPage::AllNull) => Some(V4KeyVal::Null),
@@ -1522,7 +1452,6 @@ fn resolve_page_grouping<'a>(
                     local_counts: local_counts_buf.as_slice(),
                 };
             }
-            // General 1-key (Zstd1Utf8, ConstUtf8 with nulls, Int64/Int32/UInt64/UInt32/Bool)
             let p0 = col_page.unwrap();
             gids_buf.clear();
             gids_buf.reserve(surviving_rows as usize);
@@ -1584,7 +1513,6 @@ fn resolve_page_grouping<'a>(
             gids_buf.clear();
             gids_buf.reserve(surviving_rows as usize);
 
-            // Fast path: 2-key DictUtf8 × DictUtf8 (zero per-row hashing!)
             if let (Some(DecodedColPage::DictUtf8(v0)), Some(DecodedColPage::DictUtf8(v1))) =
                 (p0, p1)
             {
@@ -1640,7 +1568,6 @@ fn resolve_page_grouping<'a>(
                     };
                 }
             }
-            // Fast path: 1 side Constant + other side DictUtf8
             if let (Some(DecodedColPage::DictUtf8(v0)), Some(const1)) = (p0, c1.as_ref()) {
                 let d0 = v0.dict_len();
                 local_to_global_buf.clear();
@@ -1718,7 +1645,6 @@ fn resolve_page_grouping<'a>(
                 };
             }
 
-            // General 2-key fallback
             let mut push_row = |r: usize| {
                 let k0 = p0.map_or(V4KeyVal::Null, |p| p.key_val_at(r, keys[0].kind));
                 let k1 = p1.map_or(V4KeyVal::Null, |p| p.key_val_at(r, keys[1].kind));
@@ -2554,8 +2480,6 @@ fn accumulate_numeric_as_f64(
     }
 }
 
-/// Stream decoded numeric values straight into `V4F64Sink` using page-local per-slot batching
-/// on `Dict1` (emitting one `push_slice` per active dict entry instead of 8,192 dyn calls!).
 #[allow(clippy::too_many_arguments)]
 fn stream_numeric_to_f64_sink(
     agg_idx: usize,

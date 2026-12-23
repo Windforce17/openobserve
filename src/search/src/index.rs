@@ -323,10 +323,6 @@ impl IndexCondition {
         };
         for (idx, condition) in self.conditions.iter().enumerate() {
             if !conjunct_safe(idx) {
-                // A positive `Condition::Or` may have failed whole-conjunct
-                // checks solely because of an absent arm or scalar-looking
-                // literal that per-arm conversion handles safely (with
-                // `arm_safe` verifying every surviving arm).
                 if let Some((query, verdict)) = try_positive_or(condition)? {
                     queries.push(query);
                     exact.push(verdict);
@@ -397,9 +393,6 @@ impl IndexCondition {
                 continue;
             }
             if let Some((missing, why)) = unservable {
-                // Positive multi-field OR containing a token-indexed arm
-                // (e.g. `id = 'x' OR str_match(body, 'x')`): fall through to
-                // per-arm conversion instead of skipping the whole OR.
                 if let Some((query, verdict)) = try_positive_or(condition)? {
                     queries.push(query);
                     exact.push(verdict);
@@ -441,9 +434,6 @@ impl IndexCondition {
             match condition.to_vix_query(tokenize) {
                 Ok(query) => {
                     queries.push(query);
-                    // the index form of a multi-word match_all is the token
-                    // AND: a superset of the substring predicate; LIKE
-                    // supersets are always supersets even on raw term indexes.
                     exact.push(if condition.contains_superset_like() {
                         ConjunctVerdict::Superset
                     } else if condition.can_remove_filter() {
@@ -596,8 +586,6 @@ pub enum Condition {
     StrMatch(String, String, bool),
     // field, decoded literal prefix (case-sensitive LIKE; filter retained)
     Prefix(String, String),
-    // field, raw SQL LIKE pattern with '_' or interior '%' (case-sensitive,
-    // non-negated; index evaluates a literal-segment superset, filter ALWAYS retained)
     Like(String, String),
     // field, values, negated
     In(String, Vec<String>, bool),
@@ -983,11 +971,6 @@ impl Condition {
             Condition::Like(field, pattern) => {
                 let mut segments = pruning::like_literal_segments(pattern)
                     .ok_or_else(|| anyhow::anyhow!("LIKE pattern has no indexable literal segments"))?;
-                // On a raw-term dictionary, each `Contains` walks the field's
-                // dictionary. Because Condition::Like is always a superset
-                // (DataFusion re-applies LikeExpr), probing the single longest
-                // literal segment avoids redundant full-dictionary scans while
-                // preserving 100% superset soundness and maximum selectivity.
                 let best = segments
                     .drain(..)
                     .max_by_key(|seg| seg.len())
@@ -1107,7 +1090,6 @@ impl Condition {
         })
     }
 
-    /// Whether this condition contains a superset-only [`Condition::Like`] arm.
     fn contains_superset_like(&self) -> bool {
         match self {
             Condition::Like(..) => true,
@@ -1229,12 +1211,6 @@ impl Condition {
             Condition::Like(f, pattern) if f == field => {
                 let segments = pruning::like_literal_segments(pattern)?;
                 let min_len = min_token_len();
-                // Flatten decomposed token leaves across all literal segments:
-                // keep EVERY O(log D) TokenAnyField / Prefix leaf (cheap and
-                // short-circuits eval_and immediately on non-matching files),
-                // and keep at most ONE `Contains` leaf (the longest needle) so
-                // patterns like `%sub_1UcJYQ...%` or `%invoice_submission_failed%`
-                // never pay 2-3x redundant O(D) full-dictionary scans.
                 let mut fast_leaves: Vec<VixQuery> = Vec::new();
                 let mut best_contains: Option<VixQuery> = None;
                 let mut best_contains_len: usize = 0;
@@ -1682,11 +1658,6 @@ pub(crate) fn index_like_prefix(
     pruning::like_prefix(pruning::string_literal(literal.value())?)
 }
 
-/// Extract a superset-only indexable `LIKE` predicate for case-sensitive,
-/// non-negated patterns containing `_`, `\` escapes, or interior `%` that
-/// still contain at least one indexable literal segment (e.g. `%sub_1UcJ...%`,
-/// `%invoice_submission_failed%`, `%ipcheck-ufkf7d5t%scheduled%`).
-/// The DataFusion `LikeExpr` is ALWAYS re-applied (`can_remove_filter() == false`).
 pub(crate) fn index_like_superset(
     expr: &LikeExpr,
     index_fields: &HashMap<String, DataType>,
@@ -1742,8 +1713,6 @@ fn is_physical_value(expr: &Arc<dyn PhysicalExpr>) -> bool {
     expr.downcast_ref::<Literal>().is_some()
 }
 
-/// If `values` contains only `"true"` (or only `"false"`), return its boolean
-/// complement. Multi-value or empty sets return `None`.
 fn flip_single_bool_value(values: &[String]) -> Option<&'static str> {
     if values.is_empty() {
         return None;
@@ -1757,10 +1726,6 @@ fn flip_single_bool_value(values: &[String]) -> Option<&'static str> {
     }
 }
 
-/// Normalize negated single-value boolean comparisons into their exact positive
-/// counterpart (`ok != true` / `ok NOT IN (true)` -> `ok = false`, and
-/// symmetrically for `false`). Under `json_get_bool`, uncoercible drift values
-/// project to `NULL`, so SQL 3VL makes `col != true` identical to `col = false`.
 fn normalize_numeric_cmp(
     field: String,
     values: Vec<String>,
@@ -1931,22 +1896,6 @@ fn integral_int_text(value: f64) -> Option<String> {
     }
 }
 
-/// The dictionary tokens one normalized [`Condition::NumericCmp`] value
-/// probes: every canonical form the same JSON value can take (int and float
-/// spellings are distinct terms), each as the TAGGED numeric term and as the
-/// raw string term — string-stored rows in canonical spelling coerce to the
-/// same value under the scan's `json_get_*` projection, so they must match
-/// too. `Int` deliberately probes no float form (`json_get_int` maps
-/// float-stored rows to NULL).
-/// Build a superset of dictionary tokens covering a string literal that could
-/// match a numeric or boolean value after DataFusion's `CAST(col AS VARCHAR)`.
-///
-/// Returns `None` for non-finite float spellings (`NaN`, `inf`, `-inf`,
-/// `Infinity`) which carry no tagged value term in `.vxi` (caller fails open).
-/// Returns `Some((tokens, is_superset))`: for non-scalar strings this is just
-/// the single raw string token (`is_superset = false`); for finite numbers or
-/// booleans it includes both the raw string and every canonical tagged numeric/
-/// bool token (`is_superset = true`, so DataFusion re-applies the exact filter).
 fn string_or_scalar_probe_tokens(value: &str) -> Option<(Vec<Vec<u8>>, bool)> {
     if !pruning::may_match_scalar_text(value, false) {
         return Some((vec![value.as_bytes().to_vec()], false));
@@ -2003,9 +1952,6 @@ fn is_internal_or_field(field: &str) -> bool {
 
 const MAX_PER_ARM_OR_ARMS: usize = 1024;
 
-/// Iteratively flatten nested `Condition::Or` trees without recursion (deep
-/// left-skewed OR chains must never overflow the stack). Returns `false` if the
-/// flattened arm count exceeds `max_arms`.
 fn flatten_positive_or_arms<'a>(
     cond: &'a Condition,
     max_arms: usize,
@@ -2042,7 +1988,6 @@ fn convert_single_or_arm(
         other => other,
     };
 
-    // Positive single-field predicate shapes safe to evaluate independently in a WHERE OR.
     let field = match inner {
         Condition::Equal(f, _) => f,
         Condition::In(f, values, false) if !values.is_empty() => f,
@@ -2156,9 +2101,6 @@ fn convert_single_or_arm(
     })
 }
 
-/// Convert a top-level positive `Condition::Or` arm-by-arm.
-/// Returns `None` if the shape is unsupported or any arm is `Unservable`,
-/// preserving full fail-open soundness.
 fn convert_positive_or_per_arm(
     condition: &Condition,
     field_cap: &dyn Fn(&str) -> FieldCap,
@@ -2234,6 +2176,13 @@ fn string_literal_for_field(
     }
 }
 
+/// The dictionary tokens one normalized [`Condition::NumericCmp`] value
+/// probes: every canonical form the same JSON value can take (int and float
+/// spellings are distinct terms), each as the TAGGED numeric term and as the
+/// raw string term — string-stored rows in canonical spelling coerce to the
+/// same value under the scan's `json_get_*` projection, so they must match
+/// too. `Int` deliberately probes no float form (`json_get_int` maps
+/// float-stored rows to NULL).
 fn numeric_probe_tokens(kind: NumericKind, value: &str) -> Vec<Vec<u8>> {
     let mut texts: Vec<String> = vec![value.to_string()];
     match kind {
@@ -4023,8 +3972,6 @@ mod tests {
     /// on another.
     #[test]
     fn test_to_vix_query_tokens_field_superset_is_single_field() {
-        // Positive multi-field OR combining a token-indexed arm with a
-        // term-indexed arm is evaluated arm-by-arm as a Superset OR.
         let mut cond = IndexCondition::new();
         cond.add_condition(Condition::Or(vec![
             body_str_match("deploy"),
@@ -4039,14 +3986,11 @@ mod tests {
         );
         assert_eq!(verdicts, vec![ConjunctVerdict::Superset]);
 
-        // A nested AND over two fields still skips whole.
         assert_token_skip(Condition::And(vec![
             body_str_match("deploy"),
             Condition::Equal("svc".into(), "x".into()),
         ]));
 
-        // Two token-indexed fields: positive OR evaluates per arm as Superset,
-        // while a nested AND over two token-indexed fields still skips.
         let both_tokens = |name: &str| match name {
             "body" | "message" => FieldCap::Tokens,
             _ => FieldCap::Term,
@@ -4099,7 +4043,6 @@ mod tests {
 
     #[test]
     fn test_flatten_positive_or_arms_iterative_handles_deep_chain_and_cap() {
-        // 5,000-deep left-skewed nested OR must not overflow the stack.
         let mut deep = Condition::Equal("a".into(), "0".into());
         for i in 1..5000 {
             deep = Condition::Or(vec![deep, Condition::Equal("a".into(), i.to_string())]);
@@ -4107,7 +4050,6 @@ mod tests {
         let mut out = Vec::new();
         assert!(!flatten_positive_or_arms(&deep, MAX_PER_ARM_OR_ARMS, &mut out));
         assert_eq!(out.len(), MAX_PER_ARM_OR_ARMS);
-        // Iterative drop so debug test thread doesn't recurse on Drop.
         let mut stack = vec![deep];
         while let Some(c) = stack.pop() {
             if let Condition::Or(items) = c {
@@ -4725,7 +4667,6 @@ mod tests {
         let expected_true =
             Condition::NumericCmp("ok".into(), vec!["true".into()], false, NumericKind::Bool);
 
-        // DataFusion's simplification of `ok = false` (`NotExpr(Column)`)
         let not_ok: Arc<dyn PhysicalExpr> = Arc::new(NotExpr::new(Arc::clone(&ok_col)));
         let cond = Condition::from_physical_expr(&not_ok, &fields);
         assert_eq!(cond, expected_false);
@@ -4749,7 +4690,6 @@ mod tests {
             ])
         );
 
-        // `ok != true`, `ok != false`, `ok NOT IN (true)`, `ok NOT IN (false)`, duplicates
         assert_eq!(
             Condition::from_physical_expr(&bin(Operator::NotEq, true), &fields),
             expected_false
@@ -4771,7 +4711,6 @@ mod tests {
             expected_true
         );
 
-        // Explicit `NOT (ok = true)`, `NOT (ok = false)`, `NOT (ok != true)`, `NOT NOT ok`
         let not_expr = |arg: Arc<dyn PhysicalExpr>| -> Arc<dyn PhysicalExpr> {
             Arc::new(NotExpr::new(arg))
         };
@@ -4792,7 +4731,6 @@ mod tests {
             expected_true
         );
 
-        // Multi-value negated bool (`ok NOT IN (true, false)`) stays negated
         let both_neg = Condition::from_physical_expr(&in_list(&[true, false], true), &fields);
         assert_eq!(
             both_neg,
@@ -4805,7 +4743,6 @@ mod tests {
         );
         assert!(!both_neg.can_remove_filter());
 
-        // `NotExpr` over `CastExpr(Column)` does not normalize blindly
         let cast_ok: Arc<dyn PhysicalExpr> =
             Arc::new(CastExpr::new(Arc::clone(&ok_col), DataType::Boolean, None));
         let not_cast: Arc<dyn PhysicalExpr> = Arc::new(NotExpr::new(cast_ok));
@@ -4814,7 +4751,6 @@ mod tests {
             Condition::Not(_)
         ));
 
-        // Non-boolean `!=` keeps negated NumericCmp / NotEqual semantics
         let code_neq: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
             Arc::new(Column::new("code", 1)),
             Operator::NotEq,
@@ -4940,8 +4876,8 @@ mod tests {
         let arr = col_val.into_array(batch.num_rows()).unwrap();
         let flags = arr.as_any().downcast_ref::<BooleanArray>().unwrap();
         assert_eq!(flags.len(), 3);
-        assert!(flags.value(0)); // matched in native_view
-        assert!(flags.value(1)); // matched in legacy_utf8
-        assert!(!flags.value(2)); // neither matched
+        assert!(flags.value(0));
+        assert!(flags.value(1));
+        assert!(!flags.value(2));
     }
 }

@@ -1,29 +1,6 @@
 // Copyright 2026 OpenObserve Inc.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Compact binary metadata (`meta_v4`) for `.vix` Format Version 4.
-//!
-//! Supports two backward-compatible metadata revisions inside `version = "4"` Puffin files:
-//!
-//! - **`META_VERSION_V1` (1)**: inline `SourceDir` + single zstd-compressed `page_tables_blob`.
-//!   Reader decodes `source_blocks` zero-copy on demand (21-byte fixed stride over `Bytes`) and
-//!   defers `page_tables_blob` zstd decompression until a column page table is actually needed.
-//!
-//! - **`META_VERSION_V2` (2)**:
-//!   - Physical Puffin blob order:
-//!     `[cols_v4][source_v4][optional original_v4][page_tables_v4][optional original_dir_v4][source_dir_v4][meta_v4][Footer]`
-//!   - `meta_v4` header (16B) + zstd-1 compressed body containing `StripeTable`, delta-coded
-//!     `ZoneTable`, sorted `ColDirectory` (file-level stats + per-column pointers into
-//!     `page_tables_v4`), and an inlined sparse page table for `_timestamp` (~1–3 KiB).
-//!     Even on a 3,000-column wide file, `meta_v4` is ~25–60 KiB.
-//!   - `source_dir_v4` sits IMMEDIATELY before `meta_v4` with per-stripe zstd-1 compressed chunks
-//!     stored in REVERSE stripe order (`N-1 ..= 0`) so Stripe 0 (newest rows for
-//!     `SELECT * ORDER BY _timestamp DESC LIMIT N`) is literally adjacent to `meta_v4` and
-//!     guaranteed to land in the initial 768 KiB fat-tail read with 0 extra RTTs.
-//!   - `page_tables_v4` stores each column's page table independently with sparse non-null bitmap
-//!     coding (eliminating 95%+ `AllNull` pages on wide schemas), delta byte offsets, varints,
-//!     and per-column zstd-1 compression.
-
 use std::{
     collections::HashSet,
     sync::{Arc, OnceLock},
@@ -52,10 +29,8 @@ const FLAG_META_BODY_ZSTD: u16 = 1 << 3;
 pub const PT_FLAG_SPARSE: u8 = 1 << 0;
 pub const PT_FLAG_ZSTD: u8 = 1 << 1;
 
-/// Fixed serialized size of one `SourceBlockMeta` record in `META_VERSION_V1`.
 pub const V1_SOURCE_BLOCK_STRIDE: usize = 21;
 
-/// Supported column primitive/string types in `cols_v4`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ColDType {
@@ -92,9 +67,6 @@ impl ColDType {
             Self::UInt64 => DataType::UInt64,
             Self::Float64 => DataType::Float64,
             Self::Boolean => DataType::Boolean,
-            // Native Arrow StringViewArray (`Utf8View`) aligns directly with OpenObserve's
-            // DataFusion logical schema (`utf8_view_enabled`) and enables zero-copy
-            // dictionary-buffer sharing on `DictUtf8` / `Constant` / `Zstd1Utf8` pages.
             Self::Utf8 => DataType::Utf8View,
             Self::Int32 => DataType::Int32,
             Self::UInt32 => DataType::UInt32,
@@ -119,15 +91,12 @@ impl ColDType {
     }
 }
 
-/// Compact scalar bound stored in file-level and 8,192-row page-level min/max metadata.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StatScalar {
     I64(i64),
     U64(u64),
     F64(f64),
     Bool(bool),
-    /// Prefix-truncated UTF-8 bound (max 32 bytes; max bound is prefix-incremented
-    /// so comparisons remain strictly conservative for pruning).
     Str(String),
 }
 
@@ -168,8 +137,6 @@ impl StatScalar {
         }
     }
 
-    /// Returns `true` if a page/file with `[min, max]` and `non_null` present rows
-    /// can be PROVABLY SKIPPED under `bound`. Conservative: returns `false` on any ambiguity.
     pub fn can_prune(
         non_null: u64,
         min: Option<&Self>,
@@ -229,7 +196,6 @@ pub(super) fn compare_stat_vs_bound(
     }
 }
 
-/// Truncate a string for a conservative MIN bound (plain prefix is always `<=` full string).
 pub fn truncate_min_str(s: &str) -> String {
     const MAX_BYTES: usize = 32;
     if s.len() <= MAX_BYTES {
@@ -242,7 +208,6 @@ pub fn truncate_min_str(s: &str) -> String {
     s[..end].to_string()
 }
 
-/// Truncate a string for a conservative MAX bound (increment last char so bound stays `>=` full string).
 pub fn truncate_max_str(s: &str) -> Option<String> {
     const MAX_BYTES: usize = 32;
     if s.len() <= MAX_BYTES {
@@ -263,33 +228,25 @@ pub fn truncate_max_str(s: &str) -> Option<String> {
     None
 }
 
-/// Physical metadata of one Stripe inside `.vix` v4.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StripeMeta {
     pub row_start: u64,
     pub row_count: u64,
     pub page_start: u32,
     pub page_count: u32,
-    /// Byte range inside `cols_v4` blob.
     pub cols_byte_start: u64,
     pub cols_byte_len: u64,
-    /// Byte range inside `source_v4` blob (excluding dict).
     pub source_byte_start: u64,
     pub source_byte_len: u64,
-    /// Trained zstd dictionary range inside `source_v4` blob (len == 0 means no dict).
     pub source_dict_offset: u64,
     pub source_dict_len: u32,
-    /// Optional trained zstd dictionary range inside `original_v4` blob.
     pub original_dict_offset: u64,
     pub original_dict_len: u32,
-    /// `META_VERSION_V2`: byte range of this stripe's compressed micro-block directory inside
-    /// `source_dir_v4` (0 for v1).
     pub source_dir_offset: u64,
     pub source_dir_comp_len: u32,
     pub source_dir_raw_len: u32,
     pub source_block_start: u32,
     pub source_block_count: u32,
-    /// `META_VERSION_V2`: optional `_original` byte range inside `original_dir_v4`.
     pub original_dir_offset: u64,
     pub original_dir_comp_len: u32,
     pub original_dir_raw_len: u32,
@@ -297,7 +254,6 @@ pub struct StripeMeta {
     pub original_block_count: u32,
 }
 
-/// Per-8,192-row-page timestamp zone entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ZonePage {
     pub row_count: u32,
@@ -305,7 +261,6 @@ pub struct ZonePage {
     pub ts_max: i64,
 }
 
-/// Physical metadata of one micro-block in `source_v4` / `original_v4`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SourceBlockMeta {
     pub byte_offset: u64,
@@ -313,17 +268,9 @@ pub struct SourceBlockMeta {
     pub raw_len: u32,
     pub stripe_id: u16,
     pub row_count: u16,
-    /// Codec: 0 = raw, 1 = zstd-1 (plain), 2 = zstd-1 + stripe dict.
     pub codec: u8,
 }
 
-/// Lazy backing store for `source_blocks` / `original_blocks`.
-///
-/// - `Eager`: used by in-memory writers/tests.
-/// - `V1Raw`: zero-copy slice of the 21-byte fixed-stride records from `META_VERSION_V1`,
-///   avoiding 2–8.6 MB `Vec<SourceBlockMeta>` allocations on non-`_source` queries.
-/// - `V2External`: micro-block directories live in the stripe-chunked `source_dir_v4` blob
-///   and are decoded lazily per touched stripe (~10 KiB/stripe).
 #[derive(Debug, Clone)]
 pub enum SourceBlocksStore {
     Eager(Vec<SourceBlockMeta>),
@@ -394,21 +341,14 @@ impl SourceBlocksStore {
     }
 }
 
-/// Lazy backing store for column page tables inside `MetaV4`.
 #[derive(Debug, Clone)]
 pub enum PageTablesStore {
-    /// Uncompressed inline v1 page tables.
     V1Raw(Bytes),
-    /// Zstd-compressed inline v1 page tables — decompressed lazily ONLY when a column's
-    /// page table is actually accessed (0 decompression on file-pruned / schema-only opens!).
     V1Zstd {
         comp: Bytes,
         raw_len: usize,
         decoded: Arc<OnceLock<Arc<Vec<u8>>>>,
     },
-    /// `META_VERSION_V2`: per-column sparse/compressed page tables live in `page_tables_v4`;
-    /// `_timestamp`'s tiny page table is inlined directly here so `SELECT *` never touches
-    /// `page_tables_v4`.
     V2External {
         inline_ts: Option<Arc<Vec<PageMeta>>>,
     },
@@ -431,10 +371,8 @@ impl PageTablesStore {
     }
 }
 
-/// Physical metadata of one 8,192-row column page in `cols_v4`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageMeta {
-    /// Byte offset inside `cols_v4` blob.
     pub byte_offset: u64,
     pub comp_len: u32,
     pub raw_len: u32,
@@ -452,11 +390,6 @@ impl PageMeta {
     }
 }
 
-/// Directory entry for one column in `meta_v4` (sorted by `name`).
-/// Process-wide column-name interner for `MetaV4` directories.
-/// Wide streams such as `logs/default` (25,446 columns × 1,500+ files/querier) share the same
-/// column names across thousands of files; interning turns 38M duplicate heap `String`s into
-/// one shared `Arc<str>` per distinct column name (~1.5 MB process-wide).
 const MAX_INTERNED_NAMES: usize = 262_144;
 
 #[inline]
@@ -483,8 +416,6 @@ pub fn intern_col_name(name: &str) -> Arc<str> {
     arc
 }
 
-/// Insert any cold-missed column names into the process-wide interner under a single write lock
-/// after the file's directory read loop has released its shared read lock.
 fn commit_missed_col_names(columns: &mut [ColDirEntry], missed: Vec<usize>) {
     if missed.is_empty() {
         return;
@@ -500,23 +431,15 @@ fn commit_missed_col_names(columns: &mut [ColDirEntry], missed: Vec<usize>) {
     }
 }
 
-/// Directory entry for one column in `meta_v4` (sorted by `name`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColDirEntry {
     pub name: Arc<str>,
     pub dtype: ColDType,
     pub non_null_count: u64,
-    /// Boxed `(min, max)` stats — `None` on all-null/statless columns (8 B instead of 64 B inline,
-    /// cutting 25k-column wide-schema directory footprint by ~1.4 MB/file).
     pub stats: Option<Box<(Option<StatScalar>, Option<StatScalar>)>>,
-    /// Offset and byte length of this column's encoded `Vec<PageMeta>`.
-    /// - In v1: byte offset & raw length inside `page_tables_blob`.
-    /// - In v2: byte offset & compressed length inside `page_tables_v4` blob.
     pub page_table_offset: u64,
     pub page_table_len: u32,
-    /// `META_VERSION_V2`: uncompressed length of this column's page table (`0` in v1).
     pub page_table_raw_len: u32,
-    /// `META_VERSION_V2`: bitflags (`PT_FLAG_SPARSE`, `PT_FLAG_ZSTD`; `0` in v1).
     pub page_table_flags: u8,
 }
 
@@ -544,7 +467,6 @@ impl ColDirEntry {
     }
 }
 
-/// Parsed top-level `meta_v4` directory.
 #[derive(Debug, Clone)]
 pub struct MetaV4 {
     pub meta_version: u16,
@@ -581,14 +503,11 @@ impl MetaV4 {
         }
     }
 
-    /// Approximate heap bytes retained by this `MetaV4` instance (for cache budgeting).
     pub fn retained_bytes(&self) -> usize {
         let cols_bytes: usize = self
             .columns
             .iter()
             .map(|c| {
-                // Column names are interned process-wide (`Arc<str>`), so per-file retention
-                // charges the fixed `ColDirEntry` slot plus any boxed stats, not duplicate names.
                 let stats_bytes = c.stats.as_deref().map_or(0, |(lo, hi)| {
                     std::mem::size_of::<(Option<StatScalar>, Option<StatScalar>)>()
                         + lo.as_ref().map_or(0, StatScalar::heap_bytes)
@@ -613,9 +532,6 @@ impl MetaV4 {
             + self.page_tables.retained_bytes()
     }
 
-    /// Decode one column's per-page table from inline v1 storage (or inline `_timestamp` on v2).
-    /// For non-`_timestamp` columns in `META_VERSION_V2`, callers should use
-    /// `VixDocsV4::get_page_table` which fetches from `page_tables_v4`.
     pub fn decode_page_table(&self, col: &ColDirEntry) -> Result<Vec<PageMeta>> {
         match &self.page_tables {
             PageTablesStore::V1Raw(blob) => decode_v1_page_table_slice(blob, col),
@@ -671,7 +587,6 @@ impl MetaV4 {
         Arc::new(Schema::new(fields))
     }
 
-    /// Encode in legacy `META_VERSION_V1` format (100% compatible with older readers).
     pub fn encode(&self) -> Result<Vec<u8>> {
         let source_blocks_vec = self.source_blocks.to_vec();
         let orig_blocks_vec = if self.has_original {
@@ -733,7 +648,6 @@ impl MetaV4 {
         out.extend_from_slice(&self.source_block_rows.to_le_bytes());
         out.extend_from_slice(&self.zstd_level.to_le_bytes());
 
-        // Stripes
         out.extend_from_slice(&(self.stripes.len() as u32).to_le_bytes());
         for s in &self.stripes {
             out.extend_from_slice(&s.row_start.to_le_bytes());
@@ -750,7 +664,6 @@ impl MetaV4 {
             out.extend_from_slice(&s.original_dict_len.to_le_bytes());
         }
 
-        // Zones
         out.extend_from_slice(&(self.zones.len() as u32).to_le_bytes());
         for z in &self.zones {
             out.extend_from_slice(&z.row_count.to_le_bytes());
@@ -758,13 +671,11 @@ impl MetaV4 {
             out.extend_from_slice(&z.ts_max.to_le_bytes());
         }
 
-        // Source blocks
         encode_source_blocks_v1(&source_blocks_vec, &mut out);
         if self.has_original {
             encode_source_blocks_v1(&orig_blocks_vec, &mut out);
         }
 
-        // Column directory
         out.extend_from_slice(&(self.columns.len() as u32).to_le_bytes());
         for c in &self.columns {
             write_str(&c.name, &mut out);
@@ -776,7 +687,6 @@ impl MetaV4 {
             out.extend_from_slice(&c.page_table_len.to_le_bytes());
         }
 
-        // Page tables blob
         if pt_compressed {
             let c = pt_payload.as_ref().unwrap();
             out.extend_from_slice(&(raw_pt_bytes.len() as u32).to_le_bytes());
@@ -789,10 +699,6 @@ impl MetaV4 {
         Ok(out)
     }
 
-    /// Encode the compact `META_VERSION_V2` header+directory blob (zstd-1 compressed).
-    /// Expects `self.stripes` to already carry `source_dir_*` pointers and `self.columns`
-    /// to carry per-column `page_tables_v4` pointers; `inline_ts_pages` (when present) is
-    /// inlined directly inside `meta_v4` so `SELECT *` never touches `page_tables_v4`.
     pub fn encode_v2(&self, inline_ts_pages: Option<&[PageMeta]>) -> Result<Vec<u8>> {
         let mut body = Vec::with_capacity(
             64 + self.stripes.len() * 112 + self.zones.len() * 12 + self.columns.len() * 48,
@@ -802,7 +708,6 @@ impl MetaV4 {
         body.extend_from_slice(&self.source_block_rows.to_le_bytes());
         body.extend_from_slice(&self.zstd_level.to_le_bytes());
 
-        // Stripes
         write_var_u32(self.stripes.len() as u32, &mut body);
         for s in &self.stripes {
             body.extend_from_slice(&s.row_start.to_le_bytes());
@@ -831,7 +736,6 @@ impl MetaV4 {
             }
         }
 
-        // Zones (delta-encoded timestamps for high compression)
         write_var_u32(self.zones.len() as u32, &mut body);
         if !self.zones.is_empty() {
             for z in &self.zones {
@@ -848,7 +752,6 @@ impl MetaV4 {
             }
         }
 
-        // Column directory
         write_var_u32(self.columns.len() as u32, &mut body);
         for c in &self.columns {
             write_str(&c.name, &mut body);
@@ -862,7 +765,6 @@ impl MetaV4 {
             body.push(c.page_table_flags);
         }
 
-        // Optional inline `_timestamp` sparse page table (raw — compressed with meta_v4 body!)
         if let Some(ts_pages) = inline_ts_pages {
             let mut ts_buf = Vec::new();
             encode_sparse_page_table_raw(ts_pages, &mut ts_buf);
@@ -905,11 +807,6 @@ impl MetaV4 {
         Ok(out)
     }
 
-    /// Zero-copy decode from owned `Bytes`:
-    /// - For `META_VERSION_V1`: keeps `source_blocks` as a zero-copy 21B-stride slice and
-    ///   keeps zstd-compressed `page_tables_blob` deferred until first column page table access.
-    /// - For `META_VERSION_V2`: decompresses only the tiny (~25–60 KiB) top-level directory and
-    ///   inlined `_timestamp` page table; `source_dir_v4` and `page_tables_v4` remain lazy!
     pub fn decode_bytes(bytes: Bytes) -> Result<Self> {
         let mut c = Cursor::new(&bytes);
         let magic = c.read_exact(4)?;
@@ -928,7 +825,7 @@ impl MetaV4 {
 
     fn decode_v1_bytes(bytes: Bytes) -> Result<Self> {
         let mut c = Cursor::new(&bytes);
-        c.pos = 6; // skip magic + version
+        c.pos = 6;
         let flags = c.read_u16()?;
         let has_original = flags & FLAG_HAS_ORIGINAL != 0;
         let columns_complete = flags & FLAG_COLUMNS_COMPLETE != 0;
@@ -982,7 +879,6 @@ impl MetaV4 {
             });
         }
 
-        // Zero-copy slice for v1 source_blocks!
         let sb_count = c.read_u32()? as usize;
         let sb_bytes_len = sb_count
             .checked_mul(V1_SOURCE_BLOCK_STRIDE)
@@ -1015,8 +911,6 @@ impl MetaV4 {
         let mut columns = Vec::with_capacity(col_count);
         let mut missed = Vec::new();
         {
-            // Acquire the interner read lock ONCE for the entire column directory instead of
-            // 25k+ atomic lock/unlock round-trips per file (eliminates multi-core contention).
             let guard = col_interner().read();
             for idx in 0..col_count {
                 let (name, is_miss) = read_interned_str_locked(&mut c, &guard)?;
@@ -1043,7 +937,6 @@ impl MetaV4 {
         }
         commit_missed_col_names(&mut columns, missed);
 
-        // Defer page_tables_blob decompression until first `decode_page_table` call!
         let page_tables = if page_tables_zstd {
             let raw_len = c.read_u32()? as usize;
             let comp_len = c.read_u32()? as usize;
@@ -1080,7 +973,7 @@ impl MetaV4 {
 
     fn decode_v2_bytes(bytes: &[u8]) -> Result<Self> {
         let mut hdr = Cursor::new(bytes);
-        hdr.pos = 6; // skip magic + version
+        hdr.pos = 6;
         let flags = hdr.read_u16()?;
         let has_original = flags & FLAG_HAS_ORIGINAL != 0;
         let columns_complete = flags & FLAG_COLUMNS_COMPLETE != 0;
@@ -1262,8 +1155,6 @@ impl MetaV4 {
     }
 }
 
-// ─── v1 Page Table codec ────────────────────────────────────────────────────
-
 pub fn encode_page_table(pages: &[PageMeta], out: &mut Vec<u8>) {
     out.extend_from_slice(&(pages.len() as u32).to_le_bytes());
     for p in pages {
@@ -1309,10 +1200,6 @@ fn decode_v1_page_table_slice(blob: &[u8], col: &ColDirEntry) -> Result<Vec<Page
     Ok(pages)
 }
 
-// ─── v2 Sparse Per-Column Page Table codec ──────────────────────────────────
-
-/// Encode a single column's `PageMeta` list using v2 sparse non-null bitmap + delta offsets,
-/// optionally zstd-1 compressed. Returns `(bytes, raw_len, flags)`.
 pub fn encode_sparse_page_table_v2(pages: &[PageMeta], zstd_level: i32) -> (Vec<u8>, u32, u8) {
     let mut raw = Vec::with_capacity(8 + pages.len().div_ceil(8) + 64);
     encode_sparse_page_table_raw(pages, &mut raw);
@@ -1418,13 +1305,6 @@ fn decode_sparse_page_table_raw(bytes: &[u8]) -> Result<Vec<PageMeta>> {
     Ok(pages)
 }
 
-// ─── v2 Per-Stripe Source Micro-Block Directory codec ───────────────────────
-
-/// Encode one stripe's `SourceBlockMeta` entries relative to `stripe_source_byte_start`.
-/// Because offsets are relative to the stripe's start in `source_v4`, the encoded chunk is
-/// 100% invariant under zero-decode passthrough merges!
-///
-/// Returns `(chunk_bytes, raw_len)` where `chunk_bytes[0]` is `0 = raw` or `1 = zstd-1`.
 pub fn encode_stripe_source_dir_v2(
     blocks: &[SourceBlockMeta],
     stripe_source_byte_start: u64,
@@ -1439,13 +1319,11 @@ pub fn encode_stripe_source_dir_v2(
         return (out, raw.len() as u32);
     }
 
-    // Modal `row_count` is almost always `blocks[0].row_count` (64 or adaptive 256).
     let default_rc = blocks[0].row_count;
     raw.extend_from_slice(&default_rc.to_le_bytes());
     let first_rel_off = blocks[0].byte_offset.wrapping_sub(stripe_source_byte_start);
     write_var_i64(first_rel_off as i64, &mut raw);
 
-    // Check whether blocks are strictly contiguous (almost always true: 1 flag bit saves all offsets!).
     let mut contiguous = true;
     let mut expected_off = blocks[0].byte_offset;
     for b in blocks {
@@ -1457,7 +1335,6 @@ pub fn encode_stripe_source_dir_v2(
     }
     raw.push(u8::from(contiguous));
 
-    // Columnar layout for high zstd-1 ratio:
     for b in blocks {
         write_var_u32(b.comp_len, &mut raw);
     }
@@ -1476,7 +1353,6 @@ pub fn encode_stripe_source_dir_v2(
         }
     }
 
-    // Row count exceptions (normally 0 or 1 for the stripe's tail micro-block).
     let mut exceptions: Vec<(u32, u16)> = Vec::new();
     for (i, b) in blocks.iter().enumerate() {
         if b.row_count != default_rc {
@@ -1505,8 +1381,6 @@ pub fn encode_stripe_source_dir_v2(
     (out, raw_len)
 }
 
-/// Decode one stripe's `source_dir_v4` chunk into `SourceBlockMeta` entries with absolute
-/// offsets in `source_v4` (anchored at `stripe_source_byte_start`) and `stripe_id`.
 pub fn decode_stripe_source_dir_v2(
     chunk: &[u8],
     raw_len: u32,
@@ -1593,8 +1467,6 @@ pub fn decode_stripe_source_dir_v2(
     Ok(blocks)
 }
 
-// ─── v1 Source Blocks encoder ───────────────────────────────────────────────
-
 fn encode_source_blocks_v1(blocks: &[SourceBlockMeta], out: &mut Vec<u8>) {
     out.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
     for b in blocks {
@@ -1606,8 +1478,6 @@ fn encode_source_blocks_v1(blocks: &[SourceBlockMeta], out: &mut Vec<u8>) {
         out.push(b.codec);
     }
 }
-
-// ─── Varint / Scalar helpers ────────────────────────────────────────────────
 
 #[inline]
 fn write_var_u32(mut v: u32, out: &mut Vec<u8>) {

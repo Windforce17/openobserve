@@ -376,7 +376,6 @@ fn absent_or_metadata_and_shape_guards() {
     ] {
         assert!(simplify(&reader, &condition(arms), true).is_none());
     }
-    // Exact flattened names, never case folding or replacing dots with underscores.
     for field in ["A", "a.child", "a_child"] {
         let original = condition(vec![eq("a", "x"), eq(field, "x")]);
         assert_eq!(
@@ -490,7 +489,6 @@ async fn absent_or_scalar_type_widening_keeps_scan() {
             scan(&data, &format!("a = '{literal}' OR ghost = 'x'")).await,
             b"[4]"
         );
-        // A raw string lookup cannot stand in for the cast performed by scan.
         let RawVixResult::Bitmap { bitmap, .. } = eval(
             &reader,
             &IndexCondition {
@@ -634,8 +632,6 @@ async fn mixed_or_with_str_match_body_and_numeric_ids_prunes_and_matches_correct
         VixReader::open_with_index(Bytes::from(data), index.map(Bytes::from)).unwrap()
     };
 
-    // Exact prod Top-4 SQL shape:
-    // service_name AND (numeric user_id OR email OR customer_id OR str_match(body, numeric_id))
     let prod_like_cond = IndexCondition {
         conditions: vec![
             eq("service_name", "billing-service"),
@@ -648,7 +644,6 @@ async fn mixed_or_with_str_match_body_and_numeric_ids_prunes_and_matches_correct
         ],
     };
 
-    // Case 1: All 3 metadata fields are Absent, body does NOT contain needle -> pruned to 0 rows!
     let miss_reader = build_file(
         vec![
             (1, "billing-service", None, "regular billing log"),
@@ -680,7 +675,6 @@ async fn mixed_or_with_str_match_body_and_numeric_ids_prunes_and_matches_correct
     assert_eq!(bitmap.count_set_bits(), 0, "miss file must be eliminated");
     assert!(has_skipped, "str_match on Tokens field stays a superset");
 
-    // Case 2: All 3 metadata fields Absent, body contains needle as substring -> matches row 1!
     let body_hit_reader = build_file(
         vec![
             (1, "billing-service", None, "unrelated"),
@@ -714,7 +708,6 @@ async fn mixed_or_with_str_match_body_and_numeric_ids_prunes_and_matches_correct
     assert_eq!(bitmap.count_set_bits(), 1);
     assert!(bitmap.value(1));
 
-    // Case 3: subscription.metadata.user_id IS present as Utf8 string -> matches row 0!
     let str_uid_reader = build_file(
         vec![
             (1, "billing-service", Some("100000000000000001"), "webhook ok"),
@@ -742,8 +735,6 @@ async fn mixed_or_with_str_match_body_and_numeric_ids_prunes_and_matches_correct
     assert_eq!(bitmap.count_set_bits(), 1);
     assert!(bitmap.value(0));
 
-    // Case 4: subscription.metadata.user_id IS present as Int64 (schema drift!) ->
-    // tagged numeric superset probe MUST still match row 0, never drop it!
     let int_uid_reader = build_file(
         vec![
             (1, "billing-service", None, "webhook ok"),
@@ -776,7 +767,6 @@ async fn mixed_or_with_str_match_body_and_numeric_ids_prunes_and_matches_correct
     assert_eq!(bitmap.count_set_bits(), 1);
     assert!(bitmap.value(0));
 
-    // Case 5: Mixed Term + Tokens OR with NO absent fields works even when absent-OR pruning is off!
     let term_plus_tokens = IndexCondition {
         conditions: vec![Condition::Or(vec![
             eq("service_name", "billing-service"),
@@ -836,7 +826,6 @@ fn per_arm_or_fails_open_on_oversize_skips_and_non_finite_scalar_literals() {
     let oversize_reader = VixReader::open_with_index(oversize, Some(no_echo)).unwrap();
     assert_eq!(oversize_reader.field_oversize_skips("a"), 1);
 
-    // All-Term OR with oversize skips on one arm must fail open.
     let all_term_or = condition(vec![eq("a", "x"), eq("b", "x")]);
     let err = evaluate_vix_index_with_flags(
         "oversize-all-term-or",
@@ -854,7 +843,6 @@ fn per_arm_or_fails_open_on_oversize_skips_and_non_finite_scalar_literals() {
     .unwrap_err();
     assert!(err.is::<crate::index::AllConditionsSkipped>(), "{err:#}");
 
-    // Mixed Absent + oversize-skipped Term OR must also fail open.
     let absent_plus_oversize = condition(vec![eq("a", "x"), eq("ghost", "x")]);
     let err = evaluate_vix_index_with_flags(
         "oversize-absent-or",
@@ -872,7 +860,6 @@ fn per_arm_or_fails_open_on_oversize_skips_and_non_finite_scalar_literals() {
     .unwrap_err();
     assert!(err.is::<crate::index::AllConditionsSkipped>(), "{err:#}");
 
-    // Non-finite scalar literal ("NaN", "inf") on a Term arm paired with an Absent arm must fail open.
     let clean_reader = VixReader::open_with_index(data, Some(index)).unwrap();
     for lit in ["NaN", "inf", "-inf", "Infinity"] {
         let cond = condition(vec![eq("a", lit), eq("ghost", "x")]);
@@ -899,7 +886,6 @@ fn per_arm_or_fails_open_on_oversize_skips_and_non_finite_scalar_literals() {
 
 #[test]
 fn per_arm_or_guards_tokens_like_scalar_drift_supports_numeric_cmp_and_deep_chain() {
-    // Build a file with an FTS `body` column and an Int64 `uid` column.
     let schema = Arc::new(Schema::new(vec![
         Field::new("_timestamp", DataType::Int64, false),
         Field::new("uid", DataType::Int64, true),
@@ -931,7 +917,6 @@ fn per_arm_or_guards_tokens_like_scalar_drift_supports_numeric_cmp_and_deep_chai
     let (data, index) = writer.finish().unwrap();
     let reader = VixReader::open_with_index(Bytes::from(data), index.map(Bytes::from)).unwrap();
 
-    // 1. `LIKE '%123%'` on a Tokens field inside OR must fail open just like standalone LIKE.
     let scalar_like_or = condition(vec![
         eq("ghost", "x"),
         Condition::Like("body".into(), "%123%".into()),
@@ -952,7 +937,6 @@ fn per_arm_or_guards_tokens_like_scalar_drift_supports_numeric_cmp_and_deep_chai
     .unwrap_err();
     assert!(err.is::<crate::index::AllConditionsSkipped>(), "{err:#}");
 
-    // 2. Positive NumericCmp inside OR matches present Int64 arm and drops absent arm.
     let num_or = condition(vec![
         Condition::NumericCmp(
             "uid".into(),
@@ -994,7 +978,6 @@ fn per_arm_or_guards_tokens_like_scalar_drift_supports_numeric_cmp_and_deep_chai
     assert!(bitmap.value(0));
     assert!(bitmap.value(1));
 
-    // 3. Wide OR exceeding MAX_PER_ARM_OR_ARMS (1024) fails open to AllConditionsSkipped.
     let wide_arms: Vec<Condition> = (0..1025)
         .map(|i| eq(&format!("ghost_{i}"), "x"))
         .chain(std::iter::once(Condition::StrMatch(

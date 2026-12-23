@@ -81,13 +81,11 @@ fn ckey(fid: u16, token: &[u8]) -> Vec<u8> {
 fn vxi_v2_postings_all_4_codecs_roundtrip_skip_gallop_and_limit() {
     let row_count = 100_000u32;
 
-    // 1. DenseAll
     let all: Vec<u32> = (0..row_count).collect();
     let enc_all = encode_posting_v2(&all, row_count).unwrap();
     assert_eq!(enc_all, vec![POSTING_CODEC_DENSE_ALL]);
     assert_eq!(decode_posting_v2_all(&enc_all, row_count).unwrap(), all);
 
-    // 2. ComplementBitPack4xSkip (92% density -> complement is only 8,000 docs!)
     let high_freq: Vec<u32> = (0..row_count).filter(|x| x % 13 != 0).collect();
     let enc_hf = encode_posting_v2(&high_freq, row_count).unwrap();
     assert_eq!(
@@ -99,13 +97,11 @@ fn vxi_v2_postings_all_4_codecs_roundtrip_skip_gallop_and_limit() {
         high_freq
     );
 
-    // 3. BitPack4xSkip (5% density = 5,000 docs -> skip table active!)
     let sparse: Vec<u32> = (0..row_count).filter(|x| x % 20 == 7).collect();
     let enc_sp = encode_posting_v2(&sparse, row_count).unwrap();
     assert_eq!(enc_sp[0], POSTING_CODEC_BITPACK_SKIP);
     assert_eq!(decode_posting_v2_all(&enc_sp, row_count).unwrap(), sparse);
 
-    // 4. Medium pseudo-random ~33% density (non-constant deltas) -> ChunkedBitset
     let med: Vec<u32> = (0..row_count)
         .filter(|x| (x.wrapping_mul(2_654_435_761) >> 24) % 3 == 0)
         .collect();
@@ -113,7 +109,6 @@ fn vxi_v2_postings_all_4_codecs_roundtrip_skip_gallop_and_limit() {
     assert_eq!(enc_med[0], POSTING_CODEC_CHUNKED_BITSET);
     assert_eq!(decode_posting_v2_all(&enc_med, row_count).unwrap(), med);
 
-    // 5. Exact intersection across every codec combination!
     let rare = vec![7u32, 27, 47, 13007, 55007, 99987];
     let got_hf = intersect_posting_v2_with_sorted(&rare, &enc_hf, row_count).unwrap();
     let exp_hf: Vec<u32> = rare.iter().copied().filter(|x| x % 13 != 0).collect();
@@ -127,7 +122,6 @@ fn vxi_v2_postings_all_4_codecs_roundtrip_skip_gallop_and_limit() {
         .collect();
     assert_eq!(got_med, exp_med);
 
-    // 6. Streaming cursor galloping AND with LIMIT 10!
     let mut ca = PostingV2Cursor::from_plist(&enc_hf, row_count).unwrap();
     let mut cb = PostingV2Cursor::from_plist(&enc_sp, row_count).unwrap();
     let top10 = intersect_two_postings_v2(&mut ca, &mut cb, Some(10)).unwrap();
@@ -167,15 +161,11 @@ fn vxi_v2_end_to_end_1rtt_open_in_slot_point_ranged_skip_and_bail() {
     ])
     .unwrap();
 
-    // Sorted composite keys by (fid, token):
-    // fid 0 ("ns"): "kube-system" (92% -> ComplementBitPack4xSkip), "obs" (8% -> BitPack4xSkip)
     let kube_docs: Vec<u32> = (0..row_count).filter(|x| x % 13 != 0).collect();
     let obs_docs: Vec<u32> = (0..row_count).filter(|x| x % 13 == 0).collect();
     w.push_term(&ckey(0, b"kube-system"), &kube_docs).unwrap();
     w.push_term(&ckey(0, b"obs"), &obs_docs).unwrap();
 
-    // fid 1 ("pod"): "pod-inline" (5 docs -> inline pool), "pod-pair" (2 docs -> 8B pair slot),
-    // "pod-rare" (50 docs -> BitPack4xSkip)
     let pod_inline = vec![10u32, 200, 3000, 40000, 59999];
     let pod_pair = vec![13u32, 50000];
     let pod_rare: Vec<u32> = (0..50).map(|i| i * 1199 + 5).collect();
@@ -183,7 +173,6 @@ fn vxi_v2_end_to_end_1rtt_open_in_slot_point_ranged_skip_and_bail() {
     w.push_term(&ckey(1, b"pod-pair"), &pod_pair).unwrap();
     w.push_term(&ckey(1, b"pod-rare"), &pod_rare).unwrap();
 
-    // fid 2 ("trace_id"): 5,000 unique single-doc traces (8B in-slot Single!)
     for i in 0..5_000u32 {
         let tid = format!("tid-{i:06}-abc");
         w.push_term(&ckey(2, tid.as_bytes()), &[i * 11]).unwrap();
@@ -193,13 +182,11 @@ fn vxi_v2_end_to_end_1rtt_open_in_slot_point_ranged_skip_and_bail() {
     let bytes = Bytes::from(fin.sidecar_bytes);
     let src = CountingSource::new(bytes.clone());
 
-    // 1. Verify 1-RTT fat-tail open!
     let rdr = VxiV2Reader::open_ranged(Arc::clone(&src) as Arc<dyn VixRangeSource>).unwrap();
     assert_eq!(src.fetches(), 1, "vxi_v2 open_ranged must finish in 1 RTT!");
     assert_eq!(rdr.row_count(), row_count);
     assert_eq!(rdr.term_count(), 5_005);
 
-    // 2. Single-doc point lookup (`trace_id`): zero plist reads!
     src.reset();
     let ord = rdr.lookup_exact("trace_id", b"tid-002345-abc").unwrap().unwrap();
     let docs = rdr.read_postings_for_ordinal(ord).unwrap();
@@ -209,20 +196,17 @@ fn vxi_v2_end_to_end_1rtt_open_in_slot_point_ranged_skip_and_bail() {
         "at most 1 dict block + 1 slot block (0 plist reads; 0 if covered by fat-tail!)"
     );
 
-    // 3. Pair & Inline point lookups
     let ord_pair = rdr.lookup_exact("pod", b"pod-pair").unwrap().unwrap();
     assert_eq!(rdr.read_postings_for_ordinal(ord_pair).unwrap(), pod_pair);
     let ord_in = rdr.lookup_exact("pod", b"pod-inline").unwrap().unwrap();
     assert_eq!(rdr.read_postings_for_ordinal(ord_in).unwrap(), pod_inline);
 
-    // 4. High-freq (92% complement) AND rare (50 docs) intersection!
     let and_res = rdr
         .intersect_exact_terms(&[("ns", b"kube-system"), ("pod", b"pod-rare")], None)
         .unwrap();
     let exp_and: Vec<u32> = pod_rare.iter().copied().filter(|x| x % 13 != 0).collect();
     assert_eq!(and_res, exp_and);
 
-    // 5. Parallel dict walk + 0-plist bail-out on dense match vs exact match on rare match!
     rdr.clear_caches();
     src.reset();
     let bailed = rdr
@@ -621,7 +605,6 @@ fn vxi_v2_full_vix_reader_query_parity_vs_v1_mem_and_ranged() {
             })
             .unwrap()
     );
-    // Second demote cycle after re-populating caches must converge identically without drift.
     let _ = r2_demotable.demote();
     assert_eq!(
         r2_demotable.memory_size(),
@@ -785,9 +768,6 @@ fn vxi_v2_corrupt_and_truncated_inputs_never_panic() {
 
 #[test]
 fn vxi_v2_many_slot_blocks_over_cache_cap_and_large_multi_ordinal_and() {
-    // 550,000 terms = 135 slot blocks (> SLOT_CACHE_CAP = 128)!
-    // Proves `load_doc_counts_and_slots_batched` never self-evicts blocks in the same batch,
-    // AND multi-ordinal AND across thousands of terms completes in milliseconds via O(1) bitset!
     let row_count = 40_000u32;
     let total_terms = 550_000u32;
     let mut w = VxiV2Writer::new(row_count, VxiV2WriteOptions::default()).unwrap();
@@ -803,7 +783,6 @@ fn vxi_v2_many_slot_blocks_over_cache_cap_and_large_multi_ordinal_and() {
         let d0 = i % row_count;
         let d1 = (i + 7) % row_count;
         if i % 200 == 0 {
-            // ~2,750 terms spread across ALL 135 slot blocks!
             let (a, b) = if d0 < d1 { (d0, d1) } else { (d1, d0) };
             w.push_term(&ckey(0, tok.as_bytes()), &[a, b]).unwrap();
             leaf0_ords.push(u64::from(i));
@@ -819,12 +798,10 @@ fn vxi_v2_many_slot_blocks_over_cache_cap_and_large_multi_ordinal_and() {
     let rdr = VxiV2Reader::open_ranged(CountingSource::new(Bytes::from(fin.sidecar_bytes))).unwrap();
     assert!(rdr.terms_dir().slot_blocks.len() > 130);
 
-    // 1. Must NOT fail with "slot block missing" when touching all 135 slot blocks at once!
     let counts = rdr.read_doc_counts(&leaf0_ords).unwrap();
     assert_eq!(counts.len(), leaf0_ords.len());
     assert!(counts.iter().all(|&c| c == 2));
 
-    // 2. Multi-ordinal AND across 2,750 x 2,750 terms across all 135 slot blocks must be fast & exact!
     let t0 = std::time::Instant::now();
     let bm = rdr
         .intersect_ordinal_leaves(&[&leaf0_ords, &leaf1_ords])
@@ -843,9 +820,6 @@ fn vxi_v2_many_slot_blocks_over_cache_cap_and_large_multi_ordinal_and() {
 
 #[test]
 fn vxi_v2_multi_leaf_and_batches_small_external_plists_into_single_rtt() {
-    // Mimic `P2`: AND(service_name='svc-auth' [1 external plist],
-    // match_all('error') [3 external plists across FTS fields]).
-    // Both leaves' external plists must be fetched in ONE single `plist_v2` RTT!
     let row_count = 200_000u32;
     let mut w = VxiV2Writer::new(row_count, VxiV2WriteOptions::default()).unwrap();
     w.set_fields(&[
@@ -867,8 +841,6 @@ fn vxi_v2_multi_leaf_and_batches_small_external_plists_into_single_rtt() {
         },
     ])
     .unwrap();
-    // Each term gets >= 1,000 docs so its posting goes to `ExternalPlist` (not Inline).
-    // Large enough to exceed the eager tail so `plist_v2` is strictly fetched via `fetch_many`.
     let svc_docs: Vec<u32> = (0..row_count).step_by(5).collect();
     let err_body: Vec<u32> = (0..row_count).step_by(4).collect();
     let err_level: Vec<u32> = (0..row_count).step_by(7).collect();
@@ -879,7 +851,6 @@ fn vxi_v2_multi_leaf_and_batches_small_external_plists_into_single_rtt() {
         (ckey(2, b"error"), 2, err_level),
         (ckey(3, b"error"), 3, err_msg),
     ];
-    // Push enough extra padding terms so the sidecar exceeds 512 KiB and `plist_v2` is outside tail.
     for i in 0..2000u32 {
         let pad_docs: Vec<u32> = (i..row_count).step_by(500).collect();
         items.push((ckey(0, format!("zpad-{i:04}").as_bytes()), 9, pad_docs));
@@ -900,7 +871,6 @@ fn vxi_v2_multi_leaf_and_batches_small_external_plists_into_single_rtt() {
 
     let src = CountingSource::new(Bytes::from(fin.sidecar_bytes));
     let rdr = VxiV2Reader::open_ranged(Arc::clone(&src) as Arc<dyn VixRangeSource>).unwrap();
-    // Warm terms_v2 so we isolate strictly the `plist_v2` RTT count during `intersect_ordinal_leaves`.
     let mut warm_ords = vec![svc_ord];
     warm_ords.extend_from_slice(&err_ords);
     let _ = rdr.read_doc_counts(&warm_ords).unwrap();
@@ -915,7 +885,6 @@ fn vxi_v2_multi_leaf_and_batches_small_external_plists_into_single_rtt() {
         plist_rtts <= 2,
         "expected 1 slot-block RTT + 1 batched plist RTT (<= 2 total), got {plist_rtts}"
     );
-    // Verify exact intersection parity
     let bm_svc = rdr.postings_union_into(&[svc_ord], true).unwrap();
     let bm_err = rdr.postings_union_into(&err_ords, true).unwrap();
     assert_eq!(bm, &bm_svc & &bm_err);
@@ -958,7 +927,6 @@ fn vxi_v2_streaming_postings_parity_all_codecs_and_non_aligned_row_counts() {
             ),
         ];
 
-        // Build a deterministic filter with a non-zero bit offset to exercise `BitChunks` alignment.
         let padded_len = n + 13;
         let mut fbuf = MutableBuffer::from_len_zeroed(padded_len.div_ceil(8));
         for i in 0..padded_len {
@@ -969,7 +937,6 @@ fn vxi_v2_streaming_postings_parity_all_codecs_and_non_aligned_row_counts() {
         let filter_full = BooleanBuffer::new(Buffer::from(fbuf), 0, padded_len);
         let filter = filter_full.slice(13, n);
 
-        // Initial candidate bitset for in-place intersection & multi-ordinal OR-intersection.
         let mut base_bits = vec![0u64; n_words];
         for i in 0..n {
             if (i % 3) != 1 {
@@ -978,7 +945,6 @@ fn vxi_v2_streaming_postings_parity_all_codecs_and_non_aligned_row_counts() {
         }
 
         for (label, expected_ids, encoded) in &cases {
-            // 1. union_posting_v2_into_bitset (into empty AND into pre-populated bitset)
             let mut dst = vec![0u64; n_words];
             union_posting_v2_into_bitset(encoded, row_count, &mut dst).unwrap();
             let got: Vec<u32> = (0..n)
@@ -1000,7 +966,6 @@ fn vxi_v2_streaming_postings_parity_all_codecs_and_non_aligned_row_counts() {
                 );
             }
 
-            // 2. intersect_posting_v2_into_bitset (in-place)
             let mut cand = base_bits.clone();
             let cnt = intersect_posting_v2_into_bitset(encoded, row_count, &mut cand).unwrap();
             let mut expected_cnt = 0usize;
@@ -1018,7 +983,6 @@ fn vxi_v2_streaming_postings_parity_all_codecs_and_non_aligned_row_counts() {
             }
             assert_eq!(cnt, expected_cnt, "intersect count mismatch for {label} rows={row_count}");
 
-            // 3. intersect_posting_v2_or_into_bitset
             let mut next = vec![0u64; n_words];
             intersect_posting_v2_or_into_bitset(encoded, row_count, &base_bits, &mut next)
                 .unwrap();
@@ -1027,7 +991,6 @@ fn vxi_v2_streaming_postings_parity_all_codecs_and_non_aligned_row_counts() {
                 "or-intersect mismatch for {label} rows={row_count}"
             );
 
-            // 4. count_posting_v2_filtered (non-zero slice offset!)
             let got_hits = count_posting_v2_filtered(encoded, row_count, &filter).unwrap();
             let exp_hits = expected_ids
                 .iter()
@@ -1038,7 +1001,6 @@ fn vxi_v2_streaming_postings_parity_all_codecs_and_non_aligned_row_counts() {
                 "filtered count mismatch for {label} rows={row_count}"
             );
 
-            // 5. decode_posting_v2_complement when complement-encoded
             if encoded[0] == POSTING_CODEC_COMPLEMENT_BITPACK_SKIP {
                 let absent = decode_posting_v2_complement(encoded, row_count, n)
                     .unwrap()
@@ -1095,11 +1057,6 @@ fn vxi_v2_complement_x_complement_and_vpc_flow_query_shape_bounded_memory() {
         }
     }
 
-    // Reproduce the prod `aws_vpc_flow_logs` query shape at 120,000 rows:
-    // - `action`: 99.95% "ACCEPT" (ComplementBitPack4xSkip)
-    // - `srcport`: present on 99.97% rows, omitted (NULL) on 0.03% (KeyExists -> ComplementBitPack4xSkip)
-    // - `protocol`: 60% "6" (ChunkedBitset), 40% "17"
-    // - `dstaddr`, `interface_id`, `dstport`: sparse BitPack4xSkip
     const ROWS: usize = 120_000;
     let schema = Arc::new(Schema::new(vec![
         Field::new("_timestamp", DataType::Int64, false),
@@ -1189,8 +1146,6 @@ fn vxi_v2_complement_x_complement_and_vpc_flow_query_shape_bounded_memory() {
         token: v.as_bytes().to_vec(),
     };
 
-    // 1. Worst-case Complement ∩ Complement (no selective IN leaf):
-    //    Must NOT expand either 99.95% posting into a `Vec<u32>` (which would be 480 KiB x 2)!
     let dense_only_query = VixQuery::And(vec![
         exact("action", "ACCEPT"),
         VixQuery::KeyExists {
@@ -1199,7 +1154,6 @@ fn vxi_v2_complement_x_complement_and_vpc_flow_query_shape_bounded_memory() {
     ]);
     let budget = TrackingBudget::new(usize::MAX);
     let budget_op: Arc<dyn VixReadOperation> = budget.clone();
-    // Warm metadata caches once before measuring query delta.
     let warm_bm = with_read_operation(Arc::clone(&budget_op), || reader.eval(&dense_only_query))
         .unwrap();
     let retained_after_warm = reader.memory_size();
@@ -1215,13 +1169,12 @@ fn vxi_v2_complement_x_complement_and_vpc_flow_query_shape_bounded_memory() {
         .peak
         .load(Ordering::SeqCst)
         .saturating_sub(retained_after_warm);
-    let full_vec_u32_bytes = ROWS * std::mem::size_of::<u32>(); // 480 KiB
+    let full_vec_u32_bytes = ROWS * std::mem::size_of::<u32>();
     assert!(
         peak_delta < full_vec_u32_bytes / 4,
         "Complement x Complement delta {peak_delta} bytes should stay well below a single Vec<u32> ({full_vec_u32_bytes} bytes)"
     );
 
-    // 1b. Tight `ZO_VIX_EVAL_MAX_BYTES`-style budget MUST refuse `vxi_v2` evaluation cleanly!
     budget
         .limit
         .store(retained_after_warm + 1024, Ordering::SeqCst);
@@ -1232,7 +1185,6 @@ fn vxi_v2_complement_x_complement_and_vpc_flow_query_shape_bounded_memory() {
     );
     budget.limit.store(usize::MAX, Ordering::SeqCst);
 
-    // 2. Full VPC flow query shape (with `eval_and` pure-point `Or` lifting + `NOT IN`):
     let vpc_query = VixQuery::And(vec![
         exact("action", "ACCEPT"),
         VixQuery::KeyExists {
@@ -1270,7 +1222,6 @@ fn vxi_v2_complement_x_complement_and_vpc_flow_query_shape_bounded_memory() {
         assert_eq!(bm_vpc.value(i), exp, "VPC flow query mismatch at row {i}");
     }
 
-    // 3. Pure-point `Or` missing all arms short-circuits in dictionary wave (ZERO postings IO!).
     let missing_in = VixQuery::And(vec![
         exact("action", "ACCEPT"),
         VixQuery::KeyExists {
@@ -1281,8 +1232,6 @@ fn vxi_v2_complement_x_complement_and_vpc_flow_query_shape_bounded_memory() {
             exact("dstaddr", "192.0.2.2"),
         ]),
     ]);
-    // Open a fresh ranged reader so caches are cold, then verify `missing_in` reads <= 2 fetches
-    // (dict wave only — never touches terms_v2 or plist_v2!).
     let fresh_idx = CountingSource::new(Bytes::clone(&index_src.data));
     let fresh_reader = VixReader::open_ranged_with_index_sidecar_first(
         Arc::clone(&data_src) as Arc<dyn VixRangeSource>,
@@ -1299,7 +1248,6 @@ fn vxi_v2_complement_x_complement_and_vpc_flow_query_shape_bounded_memory() {
         fresh_idx.fetches()
     );
 
-    // 4. Preserve exact `FieldNotIndexed` semantics when an `Or` references an unindexed field:
     let absent_point_with_unindexed_or = VixQuery::And(vec![
         exact("dstaddr", "192.0.2.99"),
         VixQuery::Or(vec![
@@ -1327,7 +1275,6 @@ fn vxi_v2_complement_x_complement_and_vpc_flow_query_shape_bounded_memory() {
         "unindexed field in Or must still fail when preceding Exact points match"
     );
 
-    // 5. Large Or (> 64 arms) stays in composites and produces exact parity.
     let large_or_arms: Vec<VixQuery> = (0..70)
         .map(|k| exact("dstaddr", &format!("10.0.0.{k}")))
         .collect();
@@ -1432,7 +1379,6 @@ fn vxi_v2_decode_permit_bounds_concurrency_and_never_wraps_io() {
             self.0.acquisitions.fetch_add(1, Ordering::SeqCst);
             drop(used);
             THREAD_IN_DECODE.with(|c| c.set(true));
-            // Brief hold to ensure multiple contending threads actually overlap on the gate.
             std::thread::sleep(Duration::from_millis(2));
             Ok(Some(Box::new(Permit {
                 op: Arc::clone(&self.0),
@@ -1455,7 +1401,6 @@ fn vxi_v2_decode_permit_bounds_concurrency_and_never_wraps_io() {
     w.push_term(&ckey(0, b"b_hf"), &hf_b).unwrap();
     w.push_term(&ckey(0, b"c_med"), &med).unwrap();
     w.push_term(&ckey(0, b"d_sp"), &sparse).unwrap();
-    // Add padding so plist_v2 sits outside the eager tail and triggers ranged fetches.
     for i in 0..1500u32 {
         let p: Vec<u32> = (i..row_count).step_by(600).collect();
         w.push_term(&ckey(0, format!("zpad-{i:04}").as_bytes()), &p)
@@ -1537,8 +1482,6 @@ fn vxi_v2_ranged_tail_accounting_straddling_drop_demote_and_shared_fields() {
         datatypes::{DataType, Field, Schema},
     };
 
-    // Build a v4 data object + vxi_v2 sidecar (>200 KiB so we can test BOTH a straddling
-    // eager tail and a whole-sidecar eager tail!) with binary `SidecarMeta` (`FieldTable::Flat`).
     let n_rows = 6_000usize;
     let schema = Arc::new(Schema::new(vec![
         Field::new("_timestamp", DataType::Int64, false),
@@ -1547,7 +1490,6 @@ fn vxi_v2_ranged_tail_accounting_straddling_drop_demote_and_shared_fields() {
     ]));
     let ts: Vec<i64> = (0..n_rows).map(|i| 1_700_000_000_000 - i as i64).collect();
     let svcs: Vec<String> = (0..n_rows).map(|i| format!("svc-{:02}", i % 16)).collect();
-    // High-entropy tokens so zstd-compressed `dict_blocks_v2` + `terms_v2` exceed 200 KiB.
     let mut rng = 0x9e37_79b9_7f4a_7c15u64;
     let mut next_u64 = || {
         rng ^= rng << 13;
@@ -1608,8 +1550,6 @@ fn vxi_v2_ranged_tail_accounting_straddling_drop_demote_and_shared_fields() {
         token: tids[1_234].as_bytes().to_vec(),
     };
 
-    // (A) Straddling eager tail (half the sidecar): partial `TailRangeSource` must be dropped
-    //     immediately inside `VxiV2Reader::from_container_blobs`, keeping `memory_size()` lean.
     let half_tail = (idx_bytes.len() / 2) as u64;
     let data_src_a = CountingSource::new(data_bytes.clone());
     let idx_src_a = CountingSource::new(idx_bytes.clone());
@@ -1623,7 +1563,6 @@ fn vxi_v2_ranged_tail_accounting_straddling_drop_demote_and_shared_fields() {
     let v2_a = rdr_a.vxi_v2().expect("vxi_v2 active");
     assert!(v2_a.field_id("trace_id").is_some(), "shared FieldTable must resolve fields");
     assert!(v2_a.field_id("nonexistent").is_none());
-    // Exact point query works after dropping partial straddling tail:
     let bm_a = rdr_a.eval(&needle_query).unwrap();
     assert_eq!(bm_a.count_set_bits(), 1);
     assert!(bm_a.value(1_234));
@@ -1636,9 +1575,6 @@ fn vxi_v2_ranged_tail_accounting_straddling_drop_demote_and_shared_fields() {
     );
     let mem_a_demoted = rdr_a.memory_size();
 
-    // (B) Whole-sidecar eager tail (small file landed fully in 768 KiB+ tail):
-    //     hot reads pay 0 extra index fetches; `memory_size()` accounts for retained tails;
-    //     `demote()` releases all tail copies with exact accounting; post-demote queries still work.
     let full_tail = (idx_bytes.len() + 65_536) as u64;
     let data_src_b = CountingSource::new(data_bytes);
     let idx_src_b = CountingSource::new(idx_bytes.clone());
@@ -1657,7 +1593,6 @@ fn vxi_v2_ranged_tail_accounting_straddling_drop_demote_and_shared_fields() {
         "full-in-tail v2 blobs must be accounted in memory_size(): hot={mem_b_hot_open}, demoted_ref={mem_a_demoted}"
     );
 
-    // Hot query hits retained full-blob tail with 0 extra index fetches:
     let bm_b_hot = rdr_b.eval(&needle_query).unwrap();
     assert_eq!(bm_b_hot.count_set_bits(), 1);
     assert!(bm_b_hot.value(1_234));
@@ -1667,7 +1602,6 @@ fn vxi_v2_ranged_tail_accounting_straddling_drop_demote_and_shared_fields() {
         "hot full-in-tail v2 query must pay 0 extra index fetches"
     );
 
-    // Demote releases BOTH block caches AND the full-in-tail BlobRegion copies!
     let mem_b_before_demote = rdr_b.memory_size();
     let released_b = rdr_b.demote();
     let mem_b_after_demote = rdr_b.memory_size();
@@ -1685,7 +1619,6 @@ fn vxi_v2_ranged_tail_accounting_straddling_drop_demote_and_shared_fields() {
         "both readers must converge to the exact same demoted metadata size"
     );
 
-    // Querying after demote transparently falls back to raw ranged source and returns exact rows:
     let bm_b_cold = rdr_b.eval(&needle_query).unwrap();
     assert_eq!(bm_b_cold.count_set_bits(), 1);
     assert!(bm_b_cold.value(1_234));
@@ -1697,8 +1630,6 @@ fn vxi_v2_ranged_tail_accounting_straddling_drop_demote_and_shared_fields() {
 
 #[test]
 fn vxi_v2_subtract_postings_all_4_codecs_sorted_and_bitset() {
-    // Non-64-aligned row_count spanning 3 bitset chunks (65,536 * 2 + 35 = 131,107)
-    // so trailing tail-word masking and chunk boundaries (0, 4095/4096, 65535/65536, last) are hit.
     let row_count = 131_107u32;
     let n_rows = row_count as usize;
     let n_words = n_rows.div_ceil(64);
@@ -1711,24 +1642,20 @@ fn vxi_v2_subtract_postings_all_4_codecs_sorted_and_bitset() {
     let enc_empty = encode_posting_v2(&empty, row_count).unwrap();
     assert_eq!(enc_empty[0], POSTING_CODEC_BITPACK_SKIP);
 
-    // ~92% density -> ComplementBitPack4xSkip with multiple skip spans
     let high_freq: Vec<u32> = (0..row_count).filter(|x| x % 13 != 0).collect();
     let enc_hf = encode_posting_v2(&high_freq, row_count).unwrap();
     assert_eq!(enc_hf[0], POSTING_CODEC_COMPLEMENT_BITPACK_SKIP);
 
-    // ~5% density -> BitPack4xSkip with >1 skip span (>4,096 docs)
     let sparse: Vec<u32> = (0..row_count).filter(|x| x % 20 == 7).collect();
     let enc_sp = encode_posting_v2(&sparse, row_count).unwrap();
     assert_eq!(enc_sp[0], POSTING_CODEC_BITPACK_SKIP);
 
-    // ChunkedBitset with tag=0 (chunk 0 empty), tag=1 (chunk 1 all-ones), tag=2 (chunk 2 partial)
     let mut mixed_bitset_docs: Vec<u32> = (65_536..131_072).collect();
     for x in 131_072..row_count {
         if x % 3 == 0 {
             mixed_bitset_docs.push(x);
         }
     }
-    // Also a ~33% pseudo-random ChunkedBitset across all chunks
     let med: Vec<u32> = (0..row_count)
         .filter(|x| (x.wrapping_mul(2_654_435_761) >> 24) % 3 == 0)
         .collect();
@@ -1777,11 +1704,9 @@ fn vxi_v2_subtract_postings_all_4_codecs_sorted_and_bitset() {
                 .filter(|&d| !posting_bits[d as usize])
                 .collect();
 
-            // 1. Sorted subtraction
             let got_sorted = subtract_posting_v2_from_sorted(cands, encoded, row_count).unwrap();
             assert_eq!(got_sorted, expected, "sorted subtract mismatch for {label}");
 
-            // 2. In-place bitset subtraction
             let mut bits = vec![0u64; n_words];
             for &d in cands {
                 let i = d as usize;
@@ -1806,7 +1731,6 @@ fn vxi_v2_subtract_postings_all_4_codecs_sorted_and_bitset() {
         }
     }
 
-    // Verify `boolean_buffer_to_bitset` handles both offset == 0 and non-zero bit offset.
     let mut builder = arrow::array::BooleanBufferBuilder::new(200);
     for i in 0..200 {
         builder.append(i % 7 == 0 || i == 199);
@@ -1861,17 +1785,14 @@ fn vxi_v2_and_v1_eval_and_point_not_parity_and_edge_cases() {
     let mut opt_b = StringBuilder::new();
     let mut sources = Vec::with_capacity(n);
     for i in 0..n {
-        let sp = if i % 1_297 == 17 { "hit" } else { "miss" }; // ~16 rows (prime stride -> overlaps i % 13 == 0)
-        let grp = if i % 2 == 0 { "even" } else { "odd" }; // 50% (dense acc)
-        // ~92% "ok" -> ComplementBitPack4xSkip in v2
+        let sp = if i % 1_297 == 17 { "hit" } else { "miss" };
+        let grp = if i % 2 == 0 { "even" } else { "odd" };
         let st = if i % 13 != 0 { "ok" } else { "cancelled" };
-        // ~33% "us" -> ChunkedBitset in v2
         let reg = match (i.wrapping_mul(2_654_435_761) >> 24) % 3 {
             0 => "us",
             1 => "eu",
             _ => "ap",
         };
-        // ~5% "beta" -> BitPack4xSkip in v2
         let tg = if i % 20 == 7 { "beta" } else { "prod" };
         let inl = if i == 17 {
             "one"
@@ -2110,7 +2031,6 @@ fn vxi_v2_and_v1_eval_and_point_not_parity_and_edge_cases() {
         }
     }
 
-    // Unknown field error parity: `Not(Exact(unknown))` must return Err on both v1 and v2.
     let bad_q = VixQuery::And(vec![ex("sparse", "hit"), not_ex("no_such_field", "x")]);
     assert!(r1_mem.eval(&bad_q).is_err());
     assert!(r2_mem.eval(&bad_q).is_err());
@@ -2122,8 +2042,6 @@ fn vxi_v2_and_v1_eval_and_point_not_ranged_io_reduction() {
     use arrow::datatypes::{DataType, Field, Schema};
     use crate::{VixQuery, VixReader, VixWriter, VixWriterOptions};
 
-    // 200,000 rows so external postings are large enough to trigger v1 skip-group reads
-    // and show clear I/O separation between standalone NOT, absent NOT, DenseAll NOT, and zero-hit.
     let n: usize = 200_000;
     let schema = Schema::new(vec![
         Field::new("_timestamp", DataType::Int64, false),
@@ -2144,7 +2062,6 @@ fn vxi_v2_and_v1_eval_and_point_not_ranged_io_reduction() {
         } else {
             "other"
         };
-        // ~80% dense posting (`common`) and ~9% sparse posting (`bp_hit`) with irregular gaps.
         let dp = if (i.wrapping_mul(2_654_435_761) >> 24) % 5 != 0 {
             "common"
         } else {
@@ -2196,7 +2113,6 @@ fn vxi_v2_and_v1_eval_and_point_not_ranged_io_reduction() {
     for (label, vxi_v2) in [("v1", false), ("v2", true)] {
         let (data_b, idx_b) = build(vxi_v2);
 
-        // 1. Zero-hit Wave 1 must NOT read any dict/plist bytes for `Not(Exact)`.
         let open_fresh = || {
             let ds = CountingSource::new(data_b.clone());
             let is = CountingSource::new(idx_b.clone());
@@ -2231,7 +2147,6 @@ fn vxi_v2_and_v1_eval_and_point_not_ranged_io_reduction() {
             "{label}: zero-hit Wave 1 must incur 0 extra I/O for Not conjuncts"
         );
 
-        // 2. Absent negated term must pay 0 postings bytes (and keep both rows).
         let (r_c, is_c) = open_fresh();
         let bm_absent_not = r_c
             .eval(&VixQuery::And(vec![
@@ -2242,7 +2157,6 @@ fn vxi_v2_and_v1_eval_and_point_not_ranged_io_reduction() {
         assert_eq!(bm_absent_not.set_indices().collect::<Vec<_>>(), vec![50, 150]);
         let bytes_absent_not = is_c.bytes();
 
-        // 3. DenseAll negated term must short-circuit to empty with 0 plist reads.
         let (r_d, is_d) = open_fresh();
         let bm_dense_not = r_d
             .eval(&VixQuery::And(vec![
@@ -2252,15 +2166,12 @@ fn vxi_v2_and_v1_eval_and_point_not_ranged_io_reduction() {
             .unwrap();
         assert_eq!(bm_dense_not.count_set_bits(), 0);
 
-        // 4. Compare standalone full `Not(dense_pat = common)` vs narrowed `needle AND NOT dense_pat`.
         let (r_full, is_full) = open_fresh();
         let _ = r_full.eval(&not_ex("dense_pat", "common")).unwrap();
         let bytes_standalone_not = is_full.bytes();
 
         let (mut r_narrow, is_narrow) = open_fresh();
         if label == "v1" {
-            // Lower partial_record_min_bytes so the 150k-row v1 posting exercises Wave A/B
-            // skip-group ranged subtraction rather than whole-record fallback.
             r_narrow.set_partial_record_min_bytes(4_096);
         }
         let bm_narrow = r_narrow
@@ -2278,7 +2189,6 @@ fn vxi_v2_and_v1_eval_and_point_not_ranged_io_reduction() {
             expected_narrow,
             "{label}: narrowed NOT result mismatch"
         );
-        // Absent negated term reads strictly less than standalone full-posting evaluation.
         assert!(
             bytes_absent_not < bytes_standalone_not,
             "{label}: absent negated term ({bytes_absent_not}) should read less than full posting ({bytes_standalone_not})"
@@ -2297,10 +2207,6 @@ fn vxi_v2_and_v1_eval_and_point_not_ranged_io_reduction() {
         }
     }
 
-    // 5. Direct ranged probe I/O proof on > 64 KiB vxi_v2 BitPack4xSkip,
-    //    ComplementBitPack4xSkip, AND ChunkedBitset postings (total > 400 KiB so plist_v2
-    //    sits outside the 128 KiB eager tail): probing 2 candidates in chunk 0 / span 0 must
-    //    read strictly < 50% of each posting's encoded bytes!
     let big_rows = 1_600_000u32;
     let bp_docs: Vec<u32> = (0..big_rows)
         .filter(|x| (x.wrapping_mul(1_103_515_245).wrapping_add(12345) >> 16) % 13 == 0)
@@ -2334,7 +2240,6 @@ fn vxi_v2_and_v1_eval_and_point_not_ranged_io_reduction() {
     let finished = v2_writer.finish().unwrap();
     let sidecar_bytes = Bytes::from(finished.sidecar_bytes);
 
-    // Build a 2-row sparse acc at rows [10, 200] (both in chunk 0 / span 0).
     let mut acc_builder = arrow::array::BooleanBufferBuilder::new(big_rows as usize);
     acc_builder.append_n(big_rows as usize, false);
     acc_builder.set_bit(10, true);
@@ -2386,11 +2291,6 @@ fn vxi_v2_and_v1_eval_and_point_not_ranged_io_reduction() {
         "ChunkedBitset",
     );
 
-    // 6. Dense-to-sparse transition inside `subtract_ordinals_from_bitmap`:
-    //    Start from a 100%-dense `acc`, subtract a tiny compact `ComplementBitPack4xSkip` term
-    //    (`nearly_all`, absent only at rows [10, 200]) plus the > 190 KiB `ChunkedBitset` (`cb`).
-    //    The compact complement runs first, shrinks `remaining` to 2 (<= sparse_cap), and hands
-    //    `cb` off to ranged chunk probing (< 50% of `enc_cb.len()` bytes read)!
     let nearly_all_docs: Vec<u32> = (0..big_rows).filter(|&x| x != 10 && x != 200).collect();
     let enc_nearly_all = encode_posting_v2(&nearly_all_docs, big_rows).unwrap();
     assert_eq!(enc_nearly_all[0], POSTING_CODEC_COMPLEMENT_BITPACK_SKIP);
@@ -2440,8 +2340,6 @@ fn vxi_v2_lazy_bloom_memory_accounting_matches_demote() {
     use crate::reader::ReaderMemory;
     use crate::sbbf::Sbbf;
 
-    // Build a minimal vxi_v2 sidecar with a legacy whole-blob `bloom` (no `bloom_sections` prop)
-    // so `bloom_may_contain` takes the lazy whole-blob parse path into `self.blooms`.
     let mut sbbf = Sbbf::new_with_num_blocks(64);
     sbbf.insert(b"needle_present");
     let bloom_blob = serialize_file_blooms(&[FileBloom {
@@ -2474,7 +2372,6 @@ fn vxi_v2_lazy_bloom_memory_accounting_matches_demote() {
     rdr.track_memory(Arc::clone(&mem));
     assert_eq!(mem.size() - mem_base, baseline_retained);
 
-    // Trigger lazy bloom load: must report presence accurately AND charge `ReaderMemory`.
     assert!(rdr.bloom_may_contain("msg", b"needle_present").unwrap());
     let loaded_retained = rdr.retained_bytes();
     assert!(
@@ -2487,12 +2384,9 @@ fn vxi_v2_lazy_bloom_memory_accounting_matches_demote() {
         "bloom_may_contain must charge lazy blooms map to ReaderMemory"
     );
 
-    // Repeated lookup must not double-charge.
     let _ = rdr.bloom_may_contain("msg", b"needle_absent").unwrap();
     assert_eq!(mem.size() - mem_base, loaded_retained);
 
-    // Demote releases `blooms` + caches + retained tails; subtracting `released` from `mem`
-    // must land on the exact post-demote `retained_bytes()` without underflow/under-counting.
     let released = rdr.demote();
     mem.subtract(released);
     assert_eq!(

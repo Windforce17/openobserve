@@ -53,14 +53,12 @@ pub static CLIENT_DDL: Lazy<Pool<Postgres>> = Lazy::new(|| {
 });
 static INDICES: OnceCell<HashSet<DBIndex>> = OnceCell::const_new();
 
-/// Whether `CLIENT_RO` points to a distinct read-only DSN rather than sharing `CLIENT`.
 pub fn has_dedicated_ro_pool() -> bool {
     let cfg = config::get_config();
     !cfg.common.meta_postgres_ro_dsn.is_empty()
         && cfg.common.meta_postgres_ro_dsn != cfg.common.meta_postgres_dsn
 }
 
-/// Whether `CLIENT_DDL` points to a distinct DDL DSN rather than sharing `CLIENT`.
 pub fn has_dedicated_ddl_pool() -> bool {
     let cfg = config::get_config();
     !cfg.common.meta_ddl_dsn.is_empty() && cfg.common.meta_ddl_dsn != cfg.common.meta_postgres_dsn
@@ -181,8 +179,6 @@ async fn cache_indices() -> HashSet<DBIndex> {
 }
 
 pub async fn shutdown_ddl_pool() -> Result<()> {
-    // Only close CLIENT_DDL when it owns a dedicated connection pool; when
-    // ZO_META_DDL_DSN is unset or matches the primary DSN it aliases CLIENT.
     if has_dedicated_ddl_pool() {
         CLIENT_DDL.close().await;
     }
@@ -261,9 +257,6 @@ impl super::Db for PostgresDb {
         let val_str = String::from_utf8(value.to_vec()).unwrap_or_default();
         DB_QUERY_NUMS.with_label_values(&["insert", "meta"]).inc();
         let start = std::time::Instant::now();
-        // Single-statement atomic upsert: avoids the legacy two-transaction
-        // (INSERT ON CONFLICT DO NOTHING + UPDATE) pattern and skips heap/TOAST
-        // rewrites when the stored value is already identical.
         sqlx::query(
             r#"INSERT INTO meta (module, key1, key2, start_dt, value)
                VALUES ($1, $2, $3, $4, $5)

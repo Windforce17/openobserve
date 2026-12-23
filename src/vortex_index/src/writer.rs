@@ -1048,12 +1048,7 @@ pub struct VixWriter {
     /// share a schema, so the by-name resolution runs once instead of once
     /// per field per batch.
     term_field_columns: Option<(SchemaRef, Arc<[Option<usize>]>)>,
-    /// Cached non-internal `(batch_col_index, field_name)` list for key-presence
-    /// indexing while consecutive batches share the schema.
     key_term_columns: Option<(SchemaRef, Arc<[(usize, String)]>)>,
-    /// Precomputed per-`field_id` index policy flags (`TERM_FLAG_*`) so hot
-    /// batch indexing replaces 3 `HashSet<String>` probes per column with one
-    /// O(1) byte load.
     term_field_flags: Vec<u8>,
     /// Term-indexed fields that also emit full-text tokens.
     fts_fields: FastHashSet<String>,
@@ -1266,8 +1261,6 @@ const TERM_FLAG_SKIP: u8 = 1 << 0;
 const TERM_FLAG_FTS: u8 = 1 << 1;
 const TERM_FLAG_BLOOM_ONLY: u8 = 1 << 2;
 
-/// Minimum estimated cell-work units before spawning scoped worker threads for
-/// `index_batch_terms`. Keeps tiny batches strictly single-threaded.
 const PARALLEL_INDEX_MIN_WORK: usize = 16_384;
 
 impl RawValueIncidence {
@@ -3431,8 +3424,6 @@ impl VixWriter {
         columns
     }
 
-    /// Cached non-internal `(batch_col_index, field_name)` pairs for
-    /// key-presence indexing while consecutive batches share `schema`.
     fn key_term_columns(&mut self, schema: &SchemaRef) -> Arc<[(usize, String)]> {
         if let Some((cached, columns)) = &self.key_term_columns
             && Arc::ptr_eq(cached, schema)
@@ -3456,14 +3447,6 @@ impl VixWriter {
         columns
     }
 
-    /// Emit value terms (FTS tokens, raw strings, bloom-only hashes, tagged
-    /// canonical numerics) and key-presence terms for `batch`.
-    ///
-    /// Because `TermAccumulator` already shards value terms by `field_id` and
-    /// stores key-presence terms in a disjoint map, wide batches with multiple
-    /// active columns run in parallel across up to `encode_threads` scoped
-    /// workers with zero locking, zero cross-thread map merges, and bit-exact
-    /// parity with single-threaded indexing.
     fn index_batch_terms(&mut self, batch: &RecordBatch, first_doc: u64) {
         let num_rows = batch.num_rows();
         let columns = self.term_field_columns(batch.schema_ref());
@@ -3565,15 +3548,6 @@ impl VixWriter {
             return;
         }
 
-        // Cache-friendly two-tier partitioning across `workers` buckets:
-        // 1. Pre-credit bucket 0 with `index_key_terms_into`'s estimated weight
-        //    so key-presence indexing is balanced into the schedule instead of
-        //    stacked on top of an already-full bucket.
-        // 2. Heavy columns (> 1/4 of a bucket target) are assigned via greedy LPT.
-        // 3. Remaining sparse/light columns stay in ascending `field_id` order
-        //    and fill each bucket in contiguous `field_id` runs, eliminating
-        //    cross-core false sharing on adjacent `field_maps` and `last_docs`
-        //    cache lines.
         let key_bucket = 0usize;
         let key_weight = (total_weight / 5).max(1);
         let total_scheduled = total_weight.saturating_add(key_weight);
@@ -3604,8 +3578,6 @@ impl VixWriter {
             bucket_loads[lightest] = bucket_loads[lightest].saturating_add(weight);
             bucket_of[field_id] = Some((lightest, col_idx));
         }
-        // Fill contiguous `field_id` runs into buckets in order, giving each
-        // bucket its remaining headroom up to `target_per_bucket`.
         let mut cur_bucket = 0usize;
         while cur_bucket + 1 < workers && bucket_loads[cur_bucket] >= target_per_bucket {
             cur_bucket += 1;
@@ -4467,8 +4439,6 @@ impl VixWriter {
                             BlobPart::Mem(v2.dict_blocks_v2),
                         ));
                     }
-                    // `terms_v2`, `dict_v3`, `terms_dir_v2` go AFTER `bloom_slot` so
-                    // `dict_v3` and `terms_dir_v2` sit right beside the Puffin footer!
                     if !v2.terms_v2.is_empty() {
                         v2_tail_blobs.push((
                             crate::vxi_v2::BLOB_TYPE_TERMS_V2,
@@ -5472,10 +5442,6 @@ fn for_each_present_row(column: &dyn Array, mut visit: impl FnMut(usize)) {
     }
 }
 
-/// For float-typed columns, the per-row "emits a key term" mask: valid AND
-/// finite (NaN/±Inf are treated as null — see
-/// [`index_key_terms_into`]). `None` for every other type: plain
-/// validity applies.
 #[cfg(test)]
 fn finite_float_mask(column: &dyn Array) -> Option<Vec<bool>> {
     use arrow::array::{Float16Array, Float32Array, Float64Array};
@@ -5594,7 +5560,7 @@ fn index_one_value_field(
         if !is_fts {
             for_each_present_row(column, |row| {
                 if !numbers.write_tagged_token(row, tag_scratch) {
-                    return; // non-finite float (== null in _source)
+                    return;
                 }
                 if tag_scratch.len() > max_raw_term_len {
                     oversize += 1;
@@ -5621,9 +5587,6 @@ fn index_one_value_field(
     }
 }
 
-/// Emit one key term (`{path}\x00\xFF\xFF`) per doc per non-internal batch
-/// column with a non-null finite value in that row, writing directly into the
-/// key-presence map without per-column `Vec<bool>` allocations for floats.
 fn index_key_terms_into(
     key_map: &mut FieldTermMap,
     batch: &RecordBatch,
@@ -7190,11 +7153,6 @@ mod plist_sink_tests {
         );
     }
 
-    /// Build a wide multi-type dataset exercising every branch of
-    /// `index_batch_terms`: FTS, raw strings (including empty + oversize),
-    /// explicit bloom-only, AUTO early-demotion candidates, excluded value
-    /// index, signed/unsigned ints, floats with NaN/±Inf/nulls, booleans,
-    /// unindexable types (`partial_fields`), all-null columns, and sparse cols.
     fn build_wide_parity_fixture(
         batches: usize,
         rows_per_batch: usize,
@@ -7299,7 +7257,6 @@ mod plist_sink_tests {
                 } else {
                     service.append_value(format!("svc-{}", doc % 12));
                 }
-                // High-cardinality ID fields for explicit bloom_only & AUTO demotion
                 trace_id.append_value(format!("tr-{doc:08x}-{}", doc.wrapping_mul(2654435761)));
                 request_id.append_value(format!("req-{doc:08x}-{}", doc ^ 0x5a5a_5a5a));
                 excluded.append_value(format!("excl-{}", doc % 5));
@@ -7374,7 +7331,6 @@ mod plist_sink_tests {
                         let mut sb = StringBuilder::new();
                         for r in 0..rows_per_batch {
                             let doc = base + r;
-                            // ~3% density on sparse string columns, deterministic per (i, doc)
                             if (doc.wrapping_mul(31).wrapping_add(i * 17)) % 33 == 0 {
                                 sb.append_value(format!("v{}_{}", i % 16, doc % 23));
                             } else {
@@ -7460,7 +7416,6 @@ mod plist_sink_tests {
             writer.finish_with_stats().expect("finish_with_stats")
         };
 
-        // 1. In-memory path (includes AUTO early demotion on request_id).
         let (vix_1, vxi_1, stats_1) = run_case(1, None);
         let (vix_4, vxi_4, stats_4) = run_case(4, None);
         assert_eq!(stats_1.row_count, 2048);
@@ -7472,7 +7427,6 @@ mod plist_sink_tests {
         assert_eq!(vix_1, vix_4, ".vix bytes must be bit-identical (1 vs 4 threads)");
         assert_eq!(vxi_1, vxi_4, ".vxi bytes must be bit-identical (1 vs 4 threads)");
 
-        // 2. Spilled term-map path (forces multi-run spill + k-way merge).
         let spill_a = tempfile::tempdir().expect("spill dir a");
         let spill_b = tempfile::tempdir().expect("spill dir b");
         let (svix_1, svxi_1, sstats_1) = run_case(1, Some(spill_a.path().to_path_buf()));
@@ -7487,7 +7441,6 @@ mod plist_sink_tests {
             svxi_1, svxi_4,
             "spilled .vxi bytes must be bit-identical (1 vs 4 threads)"
         );
-        // Also verify spilled output matches unspilled output when AUTO demotion doesn't differ
         assert_eq!(stats_1.oversize_skipped, sstats_1.oversize_skipped);
     }
 }

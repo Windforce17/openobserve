@@ -1196,8 +1196,6 @@ async fn late_source_sql_predicates_match_the_plain_scan() {
         ("_timestamp <= 201", "streaming"),
         // A predicate on the record itself never takes the pass.
         ("_source LIKE '%ENOSPC second%'", "none"),
-        // Top-level AND conjuncts that do not touch `_source` are extracted while
-        // `FilterExec` still evaluates `_source LIKE '%needle%'` on surviving rows.
         ("body LIKE '%ENOSPC%' AND _source LIKE '%needle%'", "selected"),
         ("_source IS NULL", "none"),
     ];
@@ -1359,8 +1357,6 @@ async fn late_source_str_match_matches_the_plain_scan() {
         ),
         // The record itself, and anything but a plain column, keep the scan.
         ("str_match(_source, 'ENOSPC second')", 1, "none"),
-        // Top-level AND extracts `str_match(body, 'needle')`; `FilterExec` still
-        // enforces `str_match(_source, 'ENOSPC')` on surviving rows.
         (
             "str_match(body, 'needle') AND str_match(_source, 'ENOSPC')",
             10,
@@ -1632,8 +1628,6 @@ async fn v4_wave_late_source_large_or_chain_broad_match_and_memory_refusal_e2e()
     let (data, schema) = fixture_v4(true);
     let schema = fulltext_schema(&schema);
 
-    // 1. Large (> 128 AST nodes) str_match_ignore_case OR chain across `body` and `message`:
-    //    wave-level VixV4PageFilter must fire and dramatically cut `_source` bytes read.
     let mut arms = Vec::new();
     for i in 0..25 {
         arms.push(format!("str_match_ignore_case(body, 'miss_token_{i}')"));
@@ -1662,8 +1656,6 @@ async fn v4_wave_late_source_large_or_chain_broad_match_and_memory_refusal_e2e()
         "v4 wave-level page filter must skip non-matching `_source` pages: on={bytes_on} off={bytes_off}"
     );
 
-    // 2. Broad (> 2%) hit rate (15% of rows in pages 0..2): v4 wave-level filter has NO
-    //    2% broad cutoff and still prunes pages 2..10 without reading their `_source`.
     let broad_sql = "SELECT _timestamp, _source FROM t WHERE str_match(app, 'broad_app') OR str_match(body, 'omega_hit')";
     let (ctx_broad_off, store_broad_off) = context(data.clone(), schema.clone()).await;
     let (broad_old, _) = try_run(&ctx_broad_off, broad_sql, false, false)
@@ -1691,9 +1683,6 @@ async fn v4_wave_late_source_large_or_chain_broad_match_and_memory_refusal_e2e()
         "v4 wave filter must still prune `_source` at 15% selectivity: on={broad_bytes_on} off={broad_bytes_off}"
     );
 
-    // 3. Mixed AND where extracted non-`_source` conjunct matches more rows than the final
-    //    `_source` predicate: `FilterExec` remains authoritative and produces exact rows.
-    //    Also guards against v4 misclassifying `_source LIKE ...` as an absent `cols_v4` column!
     let src_like_sql = "SELECT _timestamp, _source FROM t WHERE _source LIKE '%alpha_hit_token%'";
     let (ctx_src, _) = context(data.clone(), schema.clone()).await;
     let (src_old, _) = try_run(&ctx_src, src_like_sql, false, false).await.unwrap();
@@ -1728,8 +1717,6 @@ async fn v4_wave_late_source_large_or_chain_broad_match_and_memory_refusal_e2e()
         Some(&1_500)
     );
 
-    // 4. Memory pool refusal during v4 `eval_page_batch` must fail open cleanly on the page
-    //    (record `vix_late_source_memory_refused_files` and preserve exact rows) and release pool.
     let probe = ProbePool::new(0);
     let (ctx_p, _) = context_pool(data.clone(), schema.clone(), false, Some(probe.clone())).await;
     let (p_batches, p_metrics) = try_run(&ctx_p, &big_or_sql, false, true).await.unwrap();
@@ -1764,8 +1751,6 @@ async fn v4_wave_late_source_large_or_chain_broad_match_and_memory_refusal_e2e()
         "v4 eval_page_batch refusal should trigger fail-open at least once (admissions={admissions})"
     );
 
-    // 5. Incomplete v4 file (`columns_complete = false`) referencing absent column `ghost`
-    //    must fall back to streaming (`SourceDependent`) and still return the hidden rows.
     let (inc_data, inc_schema) = fixture_v4(false);
     let inc_schema = fulltext_schema(&inc_schema);
     let ghost_sql = "SELECT _timestamp, _source FROM t WHERE ghost LIKE '%hidden_v4%'";

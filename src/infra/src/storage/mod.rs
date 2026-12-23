@@ -747,7 +747,6 @@ mod tests {
             aws.get(&Attribute::StorageClass),
             Some(&AttributeValue::from("STANDARD_IA".to_string()))
         );
-        // Multi-account auto-detected COS (comma-separated server_url with fallback provider "aws").
         assert!(
             compliance_attributes_for(
                 "aws",

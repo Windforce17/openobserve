@@ -1962,8 +1962,6 @@ enum LoadSource {
     Dictionary,
 }
 
-/// One loaded pending file: its presence declaration plus the sections it
-/// contributes.
 struct LoadedFile {
     presence: GroupMember,
     blooms: Vec<vortex_index::bloom::FileBloom>,

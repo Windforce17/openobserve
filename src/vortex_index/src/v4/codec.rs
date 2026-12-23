@@ -1,23 +1,6 @@
 // Copyright 2026 OpenObserve Inc.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Bandwidth-first v4 page & micro-block codecs.
-//!
-//! Codec selection rules (zero Pco, zero multi-MB Zstd-3):
-//! - Numerics: `AllNull` -> `Constant` -> `DeltaBitPackI64` (monotonic / near-monotonic
-//!   `i64`, e.g. `_timestamp`, ~33 GB/s @ 4.9x) -> `FoRBitPackI64`/`U64` (bounded integer
-//!   span <= u32::MAX, e.g. `status`, `port`, `size`) -> `Zstd1Plain` or `Plain`.
-//! - Low/medium-cardinality UTF-8 (`distinct <= 4096` per 8,192-row page): `DictUtf8`
-//!   (plain or zstd-1 dictionary + `BitPacker4x` codes) enabling zero-expansion
-//!   dictionary-domain filtering and direct integer-indexed `GROUP BY`.
-//! - High-cardinality UTF-8: `Zstd1Utf8` (packed `u32` offsets + contiguous UTF-8 byte
-//!   buffer + validity bitmap, compressed at `zstd-1`) enabling whole-page SIMD `memmem`
-//!   substring pre-filtering before Arrow construction.
-//! - Sparse columns (< 5% non-null in a page): `Sparse` wrapper storing `u16` present
-//!   positions + inner encoded non-null values.
-//! - `_source` / `_original` (`source_v4`): 64-row micro-blocks with per-stripe 64 KiB
-//!   trained zstd dictionary at level 1 (`SOURCE_CODEC_ZSTD_DICT = 2`).
-
 use std::sync::Arc;
 
 use arrow::{
@@ -78,7 +61,6 @@ impl PageCodec {
     }
 }
 
-/// Output of encoding one 8,192-row page of one column.
 pub struct EncodedPage {
     pub bytes: Vec<u8>,
     pub raw_len: u32,
@@ -101,7 +83,6 @@ impl EncodedPage {
         }
     }
 
-    /// Approximate retained heap + struct bytes for stripe memory budgeting.
     #[inline]
     pub(super) fn estimated_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
@@ -111,13 +92,11 @@ impl EncodedPage {
     }
 }
 
-/// Zero-expansion decoded view of a `DictUtf8` page for direct dict-domain filtering & agg.
 pub struct DictPageView {
-    pub dict_offsets: Vec<u32>,
-    pub dict_data: Vec<u8>,
-    /// One `u32` code per row (`u32::MAX` indicates NULL).
-    pub codes: Vec<u32>,
-    pub row_count: usize,
+    dict_offsets: Vec<u32>,
+    dict_data: Vec<u8>,
+    pub(super) codes: Vec<u32>,
+    row_count: usize,
 }
 
 impl DictPageView {
@@ -130,11 +109,11 @@ impl DictPageView {
     pub fn dict_value(&self, idx: usize) -> &str {
         let s = self.dict_offsets[idx] as usize;
         let e = self.dict_offsets[idx + 1] as usize;
-        // Validated on decode.
+        // SAFETY: `DictPageView` is only constructed by `decode_dict_utf8_view`, which
+        // validates UTF-8 on `dict_data` and monotonic UTF-8 boundary offsets.
         unsafe { std::str::from_utf8_unchecked(&self.dict_data[s..e]) }
     }
 
-    /// Evaluate a predicate once per unique dictionary entry, returning matching local row indices.
     pub fn matching_rows(&self, mut pred: impl FnMut(&str) -> bool) -> Vec<u32> {
         let n_dict = self.dict_len();
         let mut dict_hit = vec![false; n_dict];
@@ -157,7 +136,6 @@ impl DictPageView {
         rows
     }
 
-    /// Direct dict-domain `GROUP BY` counts over all non-null rows (or filtered local rows).
     #[cfg(test)]
     pub fn group_counts(&self, local_rows: Option<&[u32]>) -> Vec<(String, u64)> {
         let n_dict = self.dict_len();
@@ -187,10 +165,6 @@ impl DictPageView {
             .collect()
     }
 
-    /// Zero-copy conversion of this decoded `DictUtf8` page into an Arrow `StringViewArray`
-    /// (`DataType::Utf8View`). All entries > 12 bytes share ONE single dictionary `Buffer`
-    /// (zero string-byte duplication across rows!); strings <= 12 bytes are inlined directly
-    /// inside the 16-byte views.
     pub fn into_string_view_array(self) -> Result<StringViewArray> {
         let n_dict = self.dict_len();
         let dict_buf = Buffer::from_vec(self.dict_data);
@@ -233,17 +207,13 @@ impl DictPageView {
         } else {
             Vec::new()
         };
-        // SAFETY: `self.dict_data` was validated as UTF-8 in `decode_dict_utf8_view`,
-        // every code was bounds-checked against `n_dict`, and every view was constructed
-        // with `arrow::array::make_view` over valid sub-slices of `dict_buf`.
+        // SAFETY: `dict_data` was validated as UTF-8 in `decode_dict_utf8_view`, all
+        // offsets are within `dict_buf`, and every non-null code is bounds-checked.
         Ok(unsafe {
             StringViewArray::new_unchecked(ScalarBuffer::from(views), buffers.into(), nulls)
         })
     }
 
-    /// Convert this decoded `DictUtf8` page directly into an Arrow `StringArray`
-    /// (`DataType::Utf8`), avoiding an intermediate `StringViewArray` + `CastExpr` copy
-    /// when DataFusion's `projected_schema` expects `Utf8`.
     pub fn into_string_array(&self) -> Result<StringArray> {
         let mut total_bytes = 0usize;
         for &c in &self.codes {
@@ -282,7 +252,8 @@ impl DictPageView {
             }
         }
         let nulls = null_builder.map(|mut b| NullBuffer::new(b.finish()));
-        // SAFETY: `self.dict_data` is validated UTF-8 and every code was bounds-checked.
+        // SAFETY: `data` concatenates validated UTF-8 slices from `dict_data` and
+        // `offsets` are monotonic within `data.len()` (`<= i32::MAX`).
         Ok(unsafe {
             StringArray::new_unchecked(
                 OffsetBuffer::new_unchecked(ScalarBuffer::from(offsets)),
@@ -292,8 +263,6 @@ impl DictPageView {
         })
     }
 
-    /// Materialize ONLY `indices` from this `DictUtf8` page directly into a `StringArray`,
-    /// skipping full 8,192-row expansion + `arrow::compute::take` for sparse selections.
     pub fn take_string_array(&self, indices: &[u32]) -> Result<StringArray> {
         let mut total_bytes = 0usize;
         for &r in indices {
@@ -338,6 +307,8 @@ impl DictPageView {
             }
         }
         let nulls = null_builder.map(|mut b| NullBuffer::new(b.finish()));
+        // SAFETY: `data` concatenates validated UTF-8 slices from `dict_data` and
+        // `offsets` are monotonic within `data.len()` (`<= i32::MAX`).
         Ok(unsafe {
             StringArray::new_unchecked(
                 OffsetBuffer::new_unchecked(ScalarBuffer::from(offsets)),
@@ -347,7 +318,6 @@ impl DictPageView {
         })
     }
 
-    /// Materialize ONLY `indices` from this `DictUtf8` page directly into a `StringViewArray`.
     pub fn take_string_view_array(self, indices: &[u32]) -> Result<StringViewArray> {
         let mut builder = arrow::array::StringViewBuilder::with_capacity(indices.len());
         for &r in indices {
@@ -366,17 +336,12 @@ impl DictPageView {
     }
 }
 
-/// Result of whole-page SIMD string matching without building Arrow arrays.
 pub enum StringPageMatch {
-    /// Zero rows in this 8,192-row page matched (skipped in microseconds!).
     None,
-    /// Local row offsets `0..row_count` that matched.
     Rows(Vec<u32>),
 }
 
-// ─── BitPacker4x helpers ────────────────────────────────────────────────────
-
-const BP_BLOCK: usize = BitPacker4x::BLOCK_LEN; // 128
+const BP_BLOCK: usize = BitPacker4x::BLOCK_LEN;
 
 fn bitpack_u32_slice(values: &[u32], out: &mut Vec<u8>) {
     let packer = BitPacker4x::new();
@@ -455,10 +420,10 @@ fn bitunpack_u32_slice(buf: &[u8], count: usize, pos: &mut usize) -> Result<Vec<
 
 fn encode_validity(array: &dyn Array, out: &mut Vec<u8>) -> bool {
     if array.null_count() == 0 {
-        out.push(0); // all valid
+        out.push(0);
         return false;
     }
-    out.push(1); // raw bitset follows
+    out.push(1);
     let n = array.len();
     let nbytes = n.div_ceil(8);
     let start = out.len();
@@ -497,12 +462,6 @@ fn decode_validity(buf: &[u8], len: usize, pos: &mut usize) -> Result<Option<Nul
     }
 }
 
-// ─── Column Page Encoder ────────────────────────────────────────────────────
-
-/// Per-worker reusable zstd context and output scratch buffer for page encoding.
-/// Compressing into `zstd_buf` and copying exact-sized bytes prevents `EncodedPage.bytes`
-/// from retaining `compress_bound(raw_len)` excess capacity across an entire stripe and
-/// avoids allocating a throwaway Vec when `finish_plain_or_zstd1` falls back to `Plain`.
 #[derive(Default)]
 pub(super) struct PageEncodeScratch {
     compressor: Option<Compressor<'static>>,
@@ -526,7 +485,6 @@ fn compress_zstd_into_scratch<'a>(
     let bound = zstd::zstd_safe::compress_bound(data.len());
     scratch.zstd_buf.clear();
     if scratch.zstd_buf.capacity() < bound {
-        // `len == 0` after `clear()`, so `reserve(bound)` guarantees `capacity >= bound`.
         scratch.zstd_buf.reserve(bound);
     }
     comp.compress_to_buffer(data, &mut scratch.zstd_buf)
@@ -572,7 +530,6 @@ pub(super) fn encode_column_page_with_scratch(
         return Ok(EncodedPage::all_null());
     }
 
-    // Sparse wrapper when < 5% of rows are non-null and n >= 256.
     if n >= 256 && non_null * SPARSE_DENSITY_DEN < n * SPARSE_DENSITY_NUM {
         return encode_sparse_page(array, dtype, zstd_level, non_null_u16, scratch);
     }
@@ -610,8 +567,6 @@ fn encode_sparse_page(
     let idx_arr = UInt32Array::from(indices.clone());
     let compact = arrow::compute::take(array.as_ref(), &idx_arr, None)
         .map_err(|e| VixError::Writer(format!("v4 sparse take: {e}")))?;
-    // Encode the dense non-null values using the normal page encoder (never recurses
-    // because null_count == 0).
     let inner = encode_column_page_with_scratch(&compact, dtype, zstd_level, scratch)?;
     let mut out = Vec::with_capacity(8 + indices.len() * 2 + inner.bytes.len());
     out.extend_from_slice(&(indices.len() as u32).to_le_bytes());
@@ -680,7 +635,6 @@ fn encode_i64_page(
     }
     let raw_len = (n * 8) as u32;
 
-    // 1. Constant (all non-null values identical)
     if min_v == max_v {
         let mut out = Vec::with_capacity(16 + n.div_ceil(8));
         encode_validity(array.as_ref(), &mut out);
@@ -695,7 +649,6 @@ fn encode_i64_page(
         });
     }
 
-    // 2. Monotonic Delta+BitPack (ascending or descending, no nulls) — 33 GB/s on timestamps!
     if array.null_count() == 0 && n >= 2 {
         let mut asc = true;
         let mut desc = true;
@@ -736,7 +689,6 @@ fn encode_i64_page(
         }
     }
 
-    // 3. FoR + BitPack when span fits in u32 (status codes, ports, sizes, latencies)
     let span = (max_v as i128) - (min_v as i128);
     if span >= 0 && span <= i128::from(u32::MAX) {
         let mut offsets = Vec::with_capacity(n);
@@ -761,7 +713,6 @@ fn encode_i64_page(
         });
     }
 
-    // 4. Plain or Zstd-1 fallback for arbitrary 64-bit spread
     let mut raw_buf = Vec::with_capacity(1 + n.div_ceil(8) + n * 8);
     encode_validity(array.as_ref(), &mut raw_buf);
     for v in &vals {
@@ -1026,7 +977,6 @@ fn encode_utf8_page(
     let mut max_s: Option<&str> = None;
     let mut total_str_bytes = 0usize;
 
-    // Try dictionary encoding up to DICT_PAGE_MAX_DISTINCT unique values.
     let mut dict_map: HashMap<&str, u32, GlobalState> =
         HashMap::with_capacity_and_hasher(256, GlobalState::default());
     let mut dict_vals: Vec<&str> = Vec::with_capacity(256);
@@ -1059,7 +1009,6 @@ fn encode_utf8_page(
     let stat_max = max_s.and_then(truncate_max_str).map(StatScalar::Str);
     let raw_len = u32::try_from(total_str_bytes.saturating_add((n + 1) * 4)).unwrap_or(u32::MAX);
 
-    // 1. Constant string
     if dict_ok && dict_vals.len() == 1 {
         let s = dict_vals[0];
         let mut out = Vec::with_capacity(8 + n.div_ceil(8) + s.len());
@@ -1076,7 +1025,6 @@ fn encode_utf8_page(
         });
     }
 
-    // 2. DictUtf8 when distinct <= DICT_PAGE_MAX_DISTINCT and distinct <= 65% of non-null rows
     if dict_ok && dict_vals.len() * 20 <= (non_null_u16 as usize) * 13 {
         let dict_payload_len: usize = dict_vals.iter().map(|s| s.len()).sum();
         let mut dict_raw = Vec::with_capacity((dict_vals.len() + 1) * 4 + dict_payload_len);
@@ -1092,7 +1040,6 @@ fn encode_utf8_page(
             dict_raw.extend_from_slice(s.as_bytes());
         }
 
-        // Compress dictionary payload with zstd-1 only if > 4 KiB and it shrinks >= 15%.
         let (dict_compressed, dict_bytes) = if dict_raw.len() > 4096 {
             let c_slice = compress_zstd_into_scratch(&dict_raw, zstd_level, scratch)?;
             if c_slice.len() * 100 < dict_raw.len() * 85 {
@@ -1125,9 +1072,6 @@ fn encode_utf8_page(
         });
     }
 
-    // 3. Zstd1Utf8: contiguous offsets + raw UTF-8 byte slab, zstd-1 compressed!
-    // Layout before compression:
-    //   [validity_flag + optional bitmap][u32 offsets[n+1]][contiguous UTF-8 data]
     let mut packed = Vec::with_capacity(1 + n.div_ceil(8) + (n + 1) * 4 + total_str_bytes);
     encode_validity(array.as_ref(), &mut packed);
     let mut off = 0u32;
@@ -1222,8 +1166,6 @@ fn finish_plain_or_zstd1(
     max: Option<StatScalar>,
     scratch: &mut PageEncodeScratch,
 ) -> Result<EncodedPage> {
-    // Only zstd-1 compress numeric plain pages if they shrink meaningfully (>= 25%),
-    // otherwise keep Plain for zero-CPU direct decode!
     let comp_slice = compress_zstd_into_scratch(&raw_buf, zstd_level, scratch)?;
     if comp_slice.len() * 100 < raw_buf.len() * 75 {
         let compressed = comp_slice.to_vec();
@@ -1249,8 +1191,6 @@ fn finish_plain_or_zstd1(
     }
 }
 
-// ─── Column Page Decoder ────────────────────────────────────────────────────
-
 pub fn decode_column_page(
     bytes: &[u8],
     raw_len: u32,
@@ -1273,11 +1213,6 @@ pub fn decode_column_page(
     )
 }
 
-/// Decode one v4 column page with explicit UTF-8 output representation (`utf8_as_view`:
-/// `true` -> `StringViewArray`, `false` -> `StringArray` for zero-cast DataFusion `Utf8` scans)
-/// and optional sparse `row_indices` (`Some(sel)` returns an array of length `sel.len()`, using
-/// direct fast paths for `AllNull`, `Constant`, and sparse `DictUtf8` to avoid 8,192-row
-/// materialization + `arrow::compute::take`).
 #[allow(clippy::too_many_arguments)]
 pub fn decode_column_page_with_options(
     bytes: &[u8],
@@ -1299,7 +1234,6 @@ pub fn decode_column_page_with_options(
         return Ok(new_null_array(&arrow_dt, row_indices.map_or(row_count, |s| s.len())));
     }
     if let Some(sel) = row_indices {
-        // Direct sparse fast paths: build only `sel.len()` rows without expanding 8,192 rows!
         if codec == PageCodec::Constant {
             if let Some(arr) =
                 try_decode_constant_selected(bytes, dtype, row_count, utf8_as_view, sel)?
@@ -1430,11 +1364,7 @@ fn try_decode_constant_selected(
                 };
                 Ok(Some(Arc::new(arr)))
             } else {
-                Ok(Some(Arc::new(build_const_string_array(
-                    s.as_bytes(),
-                    n,
-                    sel_nulls,
-                )?)))
+                Ok(Some(Arc::new(build_const_string_array(&s, n, sel_nulls)?)))
             }
         }
         ColDType::Int64 | ColDType::Int32 => {
@@ -1510,11 +1440,8 @@ fn try_decode_constant_selected(
     }
 }
 
-fn build_const_string_array(
-    s_bytes: &[u8],
-    row_count: usize,
-    nulls: Option<NullBuffer>,
-) -> Result<StringArray> {
+fn build_const_string_array(s: &str, row_count: usize, nulls: Option<NullBuffer>) -> Result<StringArray> {
+    let s_bytes = s.as_bytes();
     let slen = s_bytes.len();
     let total_bytes = slen.saturating_mul(row_count);
     if total_bytes > i32::MAX as usize {
@@ -1543,7 +1470,7 @@ fn build_const_string_array(
             offsets.push(off);
         }
     }
-    // SAFETY: `s_bytes` is validated UTF-8 and offsets are monotonic within `data.len()`.
+    // SAFETY: `data` repeats valid UTF-8 `&str` bytes and `offsets` are monotonic within `data.len()`.
     Ok(unsafe {
         StringArray::new_unchecked(
             OffsetBuffer::new_unchecked(ScalarBuffer::from(offsets)),
@@ -1586,8 +1513,6 @@ fn decode_sparse_page(
         decompressor,
         scratch,
     )?;
-    // Scatter dense non-null values back into full row_count array using Arrow take
-    // with a null-marked index vector (zero custom type branching!).
     let mut take_idx = vec![None; row_count];
     for (dense_i, &pos) in positions.iter().enumerate() {
         if pos >= row_count {
@@ -1858,7 +1783,6 @@ fn decode_bool_page(bytes: &[u8], codec: PageCodec, row_count: usize) -> Result<
     }
 }
 
-/// Decode a `DictUtf8` page into its compact [`DictPageView`] without expanding strings.
 pub fn decode_dict_utf8_view(
     bytes: &[u8],
     row_count: usize,
@@ -1919,7 +1843,6 @@ pub fn decode_dict_utf8_view(
         dict_offsets.push(u32::from_le_bytes(c.try_into().unwrap()));
     }
     let dict_data = dict_raw[off_bytes..].to_vec();
-    // Validate UTF-8 once over the whole contiguous dict buffer (SIMD via std::str::from_utf8).
     std::str::from_utf8(&dict_data)
         .map_err(|e| VixError::Malformed(format!("v4 dict invalid UTF-8: {e}")))?;
 
@@ -1944,8 +1867,6 @@ pub fn decode_dict_utf8_view(
     })
 }
 
-/// Decode a `PageCodec::Constant` UTF-8 page into its optional validity bitmap
-/// plus the single constant string value, without replicating the string `row_count` times.
 pub(crate) fn decode_utf8_constant_scalar(
     bytes: &[u8],
     row_count: usize,
@@ -1969,9 +1890,6 @@ pub(crate) fn decode_utf8_constant_scalar(
     Ok((nulls, s.to_string()))
 }
 
-/// Compact sparse selection decoder for `PageCodec::Zstd1Utf8`: decompresses into `scratch`
-/// and materializes ONLY the `sel` rows into a tight buffer (never retaining the full 8,192-row
-/// ~4 MiB page payload inside a 1-row `StringViewArray`!).
 fn decode_zstd1_utf8_selected(
     bytes: &[u8],
     raw_len: u32,
@@ -2127,11 +2045,7 @@ fn decode_utf8_page_as_utf8(
     match codec {
         PageCodec::Constant => {
             let (nulls, s) = decode_utf8_constant_scalar(bytes, row_count)?;
-            Ok(Arc::new(build_const_string_array(
-                s.as_bytes(),
-                row_count,
-                nulls,
-            )?))
+            Ok(Arc::new(build_const_string_array(&s, row_count, nulls)?))
         }
         PageCodec::DictUtf8 => {
             let view = decode_dict_utf8_view(bytes, row_count, decompressor)?;
@@ -2227,8 +2141,6 @@ fn decode_binary_page(
     };
     Ok(Arc::new(arr))
 }
-
-// ─── Whole-Page SIMD Substring Pre-Filter (Zero Arrow Construction!) ────────
 
 #[allow(clippy::too_many_arguments)]
 pub fn match_utf8_page_simd_masked(
@@ -2351,8 +2263,6 @@ pub fn match_utf8_page_simd_masked(
 
             if !case_insensitive {
                 let finder = memmem::Finder::new(needle);
-                // When caller already narrowed this page to a sparse subset (<= 1/8 of rows),
-                // probe only active cells instead of scanning the full page buffer.
                 if let Some(m) = active_mask {
                     let active_cnt = m.iter().filter(|&&b| b).count();
                     if active_cnt == 0 {
@@ -2377,14 +2287,12 @@ pub fn match_utf8_page_simd_masked(
                         });
                     }
                 }
-                // Fast whole-page SIMD pre-filter!
                 let Some(mut hit_pos) = finder.find(data) else {
                     return Ok(StringPageMatch::None);
                 };
                 let mut rows = Vec::new();
                 let mut cur_row = 0usize;
                 loop {
-                    // Binary search for the row whose [row_start, row_end) contains hit_pos.
                     let mut lo = cur_row;
                     let mut hi = row_count;
                     while lo < hi {
@@ -2400,7 +2308,6 @@ pub fn match_utf8_page_simd_masked(
                     }
                     let row_start = get_off(lo);
                     let row_end = get_off(lo + 1);
-                    // Verify match does not straddle row boundary!
                     if hit_pos >= row_start && hit_pos + needle.len() <= row_end {
                         if active_mask.is_none_or(|m| m[lo])
                             && nulls.as_ref().is_none_or(|nb| nb.is_valid(lo))
@@ -2416,7 +2323,6 @@ pub fn match_utf8_page_simd_masked(
                             None => break,
                         }
                     } else {
-                        // Straddled boundary: advance past hit_pos + 1.
                         let next_start = hit_pos + 1;
                         if next_start >= data.len() {
                             break;
@@ -2433,8 +2339,6 @@ pub fn match_utf8_page_simd_masked(
                     StringPageMatch::Rows(rows)
                 })
             } else {
-                // Case-insensitive: fast ASCII scan when both needle and row bytes are ASCII;
-                // exact Unicode `to_lowercase()` fallback when non-ASCII bytes are present.
                 let needle_is_ascii = needle.is_ascii();
                 let needle_lower: Vec<u8> = needle.iter().map(u8::to_ascii_lowercase).collect();
                 let mut rows = Vec::new();
@@ -2521,10 +2425,6 @@ pub fn match_utf8_page_simd_masked(
     }
 }
 
-/// Evaluate a pre-compiled `regex::Regex` (`re_match` when `!negated`, `re_not_match` when
-/// `negated`) directly on an encoded UTF-8 `cols_v4` page without building Arrow arrays.
-/// NULL cells always fail to match (matching OpenObserve's null-rejecting `re_match`/`re_not_match`
-/// UDF semantics).
 #[allow(clippy::too_many_arguments)]
 pub fn match_utf8_page_regex(
     bytes: &[u8],
@@ -2729,10 +2629,6 @@ fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
     false
 }
 
-// ─── `source_v4` 64-Row Micro-Block Codec (zstd-1 + per-stripe 64 KiB dict) ──
-
-/// Pack up to `source_block_rows` (64) rows into one self-contained raw micro-block:
-/// `[u32 count][u32 offsets[count + 1]][contiguous UTF-8 row payloads]`.
 pub fn pack_source_micro_block(rows: &[&[u8]]) -> Vec<u8> {
     let n = rows.len();
     let payload: usize = rows.iter().map(|r| r.len()).sum();
@@ -2750,7 +2646,6 @@ pub fn pack_source_micro_block(rows: &[&[u8]]) -> Vec<u8> {
     out
 }
 
-/// Compress a packed micro-block using `zstd-1` (with optional stripe dictionary).
 pub fn compress_source_micro_block(
     packed: &[u8],
     level: i32,
@@ -2774,7 +2669,6 @@ pub fn compress_source_micro_block(
     }
 }
 
-/// Decompress one `source_v4` micro-block and extract the requested intra-block row indices.
 pub fn decode_source_micro_block_rows(
     comp_bytes: &[u8],
     raw_len: u32,
@@ -2826,7 +2720,6 @@ pub fn decode_source_micro_block_rows(
     Ok(out)
 }
 
-/// Decompress all rows of one `source_v4` micro-block directly into an Arrow builder's vectors.
 pub fn append_source_micro_block_all(
     comp_bytes: &[u8],
     raw_len: u32,

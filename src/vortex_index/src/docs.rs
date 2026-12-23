@@ -820,8 +820,6 @@ pub struct VixDocs {
     row_count: u64,
     row_group_size: usize,
     docs_blob: BlobHandle,
-    /// Lazily populated for v4 files so opening 1,500+ wide 25k-column `logs/default` files
-    /// does not materialize or pin 2.5 MB Arrow `Schema` objects in `V4_DOCS_CACHE`.
     schema: std::sync::OnceLock<SchemaRef>,
     /// Physical row order (`row_order` property, #51c-c). Missing ==
     /// [`RowOrder::TsDesc`] (every historical file is sorted).
@@ -836,8 +834,6 @@ pub struct VixDocs {
     /// Per-column present-row counts from the `columns` property (`None`
     /// count = unknown, an M1 plain-name entry). Empty when the property is
     /// absent/unreadable (defensive; every v3 writer stamps it).
-    /// Lazily materialized on v4 only if a caller explicitly requests the full slice;
-    /// hot scan/pruning paths use O(log N) [`Self::column_non_null_count`].
     column_presence: std::sync::OnceLock<Vec<(String, Option<u64>)>>,
     /// The H2 per-column chunk-stats blob (absent on pre-stats and empty
     /// files — readers fail open).
@@ -861,7 +857,6 @@ pub struct VixDocs {
     columns_complete: bool,
     /// One ownership domain for retained bytes and concurrent metadata opens.
     memory: Arc<ReaderMemory>,
-    /// Present when this `.vix` file uses Format Version 4 (`cols_v4`/`source_v4`/`meta_v4`).
     v4: Option<Arc<crate::v4::VixDocsV4>>,
 }
 
@@ -3081,13 +3076,6 @@ impl VixDocs {
                                 if let Some(v4) = v4_ref {
                                     let proj_refs =
                                         self.resolve_v4_projection(scan_projection.as_deref());
-                                    // Start small (1 page without str_predicates, 4 pages with
-                                    // str_predicates) so `ORDER BY _timestamp DESC LIMIT N`
-                                    // keeps instant 1-page TTFR, then ramp exponentially so deep
-                                    // scans behind an upper filter avoid hundreds of serial 1-page
-                                    // S3 RTTs. Cap unpushed `_source` waves at 8 pages to bound
-                                    // per-region RAM; str-filtered waves skip `_source` on 0-hit
-                                    // pages so 64-page predicate waves stay tiny in memory.
                                     let wants_source = proj_refs.contains(&crate::SOURCE_COL_NAME);
                                     let v4_opts = if !str_predicates.is_empty() {
                                         crate::v4::VixV4ScanOptions {
@@ -3130,11 +3118,6 @@ impl VixDocs {
                                         RegionWork::Ranges(ranges) => {
                                             ranges.into_iter().try_for_each(|range| {
                                                 if let Some(lim) = limit {
-                                                    // Progressive row windows starting near `limit`
-                                                    // (rounded to 64-row micro-block multiples) so
-                                                    // `ORDER BY _timestamp DESC LIMIT N` over
-                                                    // multi-region concat files decodes only ~N rows
-                                                    // per region instead of full 8,192-row pages!
                                                     let mut win =
                                                         lim.clamp(64, 4096).next_multiple_of(64);
                                                     let mut cur = range.start;

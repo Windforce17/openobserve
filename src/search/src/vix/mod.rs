@@ -281,10 +281,6 @@ pub async fn vix_search(
     let condition_all = index_condition
         .as_ref()
         .is_some_and(IndexCondition::is_condition_all);
-    // Keep `native_simple_select`/`native_histogram`/`native_count` strictly bound
-    // to `single_equality` so indexed-file projected-cost bail-out and concurrency
-    // heuristics remain unchanged; generalized v4 docs pushdown applies only via
-    // `data_only_capable` for index-less (`index_size == 0`) files.
     let native_simple_select = single_equality
         && matches!(
             &idx_optimize_mode,
@@ -2048,11 +2044,6 @@ async fn search_vix_index(
         .map(|sz| (vix_file_name.clone(), sz));
     let raw = run_evaluation(trace_id, operation, permit, move || {
         let reader = reader_input.open()?;
-        // Bidirectional sharing with `V4_DOCS_CACHE`:
-        // 1) Before evaluation, seed `VixReader`'s lazy v4 docs handle if a DataFusion
-        //    scan already opened this file (0 extra S3 tail GET!).
-        // 2) After evaluation, publish any freshly opened v4 handle into `V4_DOCS_CACHE`
-        //    so subsequent DataFusion scans reuse it with 0 RTT!
         if let Some((ref key, size)) = v4_share_key
             && reader.is_v4()
             && reader.v4_docs_shared().is_none()
@@ -2294,8 +2285,6 @@ fn docs_equality_mode(rule: Option<&IndexOptimizeMode>) -> bool {
     }
 }
 
-/// The optimize modes native v4 columnar docs evaluation supports (including
-/// general `None` filtered queries returning `NoMatch` or `RowIdsSelection`).
 fn docs_native_mode(rule: Option<&IndexOptimizeMode>) -> bool {
     rule.is_none() || docs_equality_mode(rule)
 }
@@ -2412,7 +2401,7 @@ fn translate_condition_to_v4_docs(
                     parsed.push(s.parse::<f64>().ok()?);
                 }
                 Some((
-                    VixV4DocsExpr::FloatIn {
+                    VixV4DocsExpr::Float64In {
                         column: field.clone(),
                         values: parsed,
                         negated: *negated,
@@ -2466,7 +2455,6 @@ fn translate_condition_to_v4_docs(
             }
         }
         Condition::Or(children) => {
-            // Every OR branch must be exact (an incomplete OR is not a sound superset).
             let mut exprs = Vec::with_capacity(children.len());
             for child in children {
                 let (e, s) = translate_condition_to_v4_docs(child, false)?;
@@ -2711,8 +2699,6 @@ async fn search_vix_docs_optimized(
                         None => None,
                         Some(ids) if ids.is_empty() => Some(VixSearchResult::NoMatch),
                         Some(ids) => {
-                            // If partial-superset evaluation matched >70% of the file, let
-                            // DataFusion scan sequentially instead of row-id gather overhead.
                             if *expr_skipped
                                 && (ids.len() as u64).saturating_mul(10)
                                     > row_count.saturating_mul(7)
@@ -2738,7 +2724,6 @@ async fn search_vix_docs_optimized(
             return Ok::<_, anyhow::Error>((result, row_count, false, has_skipped));
         }
 
-        // Legacy v3 fallback: single exact string equality only.
         let Some((task_field, needle)) = single_eq else {
             return Ok((None, row_count, false, true));
         };
@@ -3050,10 +3035,6 @@ fn evaluate_vix_index_with_flags(
         return Ok(RawVixResult::PartialFields);
     }
 
-    // Evaluate oversize-skip and OR/LIKE stored-type safety at CONJUNCT
-    // granularity: unsafe conjuncts skip and force DataFusion filter-back, while
-    // safe sibling conjuncts in the top-level AND still prune files and rows.
-    // Only bail the whole file (PartialFields) when zero conjuncts remain safe.
     let docs = reader.detached_docs();
     let safe_conjuncts: Vec<bool> = if stats_eq.is_some() {
         vec![true; condition.conditions.len()]
@@ -4052,10 +4033,6 @@ fn aggregate_window_for(completed: usize, cap: usize) -> usize {
     size
 }
 
-/// Returns true when any conjunct requires a full-dictionary scan (`StrMatch`,
-/// `Like`, `Regex`, or `FuzzyMatchAll`). Under `SimpleSelect(LIMIT, ...)`,
-/// opening 64 files in the first wave downloads up to several GB of cold `.vxi`
-/// dictionaries from S3 even when the newest 1–2 files already satisfy `LIMIT`.
 fn condition_needs_broad_dict_scan(cond: &crate::index::Condition) -> bool {
     use crate::index::Condition;
     match cond {
@@ -4077,11 +4054,6 @@ fn index_condition_needs_broad_dict_scan(cond: &IndexCondition) -> bool {
     cond.conditions.iter().any(condition_needs_broad_dict_scan)
 }
 
-/// Progressive sliding window for `SimpleSelect` with broad dictionary scans:
-/// `2 -> 4 -> 8 -> 16 -> 32 -> 64 -> ...` up to `cap`.
-/// Common hits satisfy `LIMIT` inside the newest 1–2 files without triggering
-/// a 64-file cold S3 dictionary storm, while rare misses still ramp
-/// exponentially to full concurrency.
 fn broad_select_window_for(completed: usize, cap: usize) -> usize {
     let cap = cap.max(1);
     let mut size = 2usize.min(cap);
@@ -4149,7 +4121,6 @@ mod tests {
 
     #[test]
     fn test_broad_select_window_for_ramps_from_two() {
-        // Boundaries: 2 -> 4 (at 2) -> 8 (at 6) -> 16 (at 14) -> 32 (at 30) -> 64 (at 62)
         let cases: &[(usize, usize)] = &[
             (0, 2),
             (1, 2),
@@ -12006,10 +11977,6 @@ mod warm_file_tests {
         );
     }
 
-    /// End-to-end integration test verifying that indexless (`index_size == 0`) v4 L0
-    /// files natively evaluate multi-predicate `AND` / `IN` / `str_match` / `NumericCmp`
-    /// queries across SimpleSelect, SimpleCount, SimpleHistogram, and general `None`
-    /// (RowIdsSelection + NoMatch file pruning) without falling back to DataFusion.
     #[tokio::test(flavor = "multi_thread")]
     async fn test_indexless_v4_native_multi_predicate_pushdown_and_pruning() {
         use arrow::{
@@ -12133,7 +12100,6 @@ mod warm_file_tests {
             })
         };
 
-        // 1. SimpleCount: exact 32 matches (4096 / 128), zero fallback!
         let mut files = vec![f_hit.clone(), f_miss.clone()];
         let (_, add_filter_back, result) = vix_search(
             mk_params("v4-docs-count"),
@@ -12150,7 +12116,6 @@ mod warm_file_tests {
             other => panic!("expected Count(32), got {other:?}"),
         }
 
-        // 2. SimpleSelect(limit=5, DESC): prunes f_miss and returns exact top 5 doc ids in f_hit!
         let mut files = vec![f_hit.clone(), f_miss.clone()];
         let (_, add_filter_back, _) = vix_search(
             mk_params("v4-docs-select"),
@@ -12172,7 +12137,6 @@ mod warm_file_tests {
             5
         );
 
-        // 3. General filtered query (`None` mode): prunes f_miss completely and narrows f_hit to 32 exact rows!
         let mut files = vec![f_hit.clone(), f_miss.clone()];
         let (_, add_filter_back, _) = vix_search(
             mk_params("v4-docs-general"),

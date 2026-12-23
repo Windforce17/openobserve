@@ -1011,16 +1011,6 @@ pub async fn org_stats_by_account(org_id: &str, account: &str) -> Result<(i64, i
     CLIENT.org_stats_by_account(org_id, account).await
 }
 
-pub async fn local_cache_gc() -> Result<()> {
-    // In distributed mode (`!local_mode`), `LOCAL_CACHE` is backed by a
-    // byte-bounded in-memory `moka` cache (`CachedLocalFileList`) with active
-    // invalidation on broadcast/merge/delete. Comparing pod-local cache
-    // `inserted_at` timestamps against the global `MIN(updated_at)` across all
-    // `file_list` partitions never evicts entries while forcing every pod to
-    // scan all daily partitions every hour.
-    Ok(())
-}
-
 #[inline]
 fn validate_time_range(time_range: (i64, i64)) -> Result<()> {
     let (start, end) = time_range;

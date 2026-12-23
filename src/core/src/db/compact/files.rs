@@ -20,13 +20,7 @@ use config::{RwAHashMap, cluster::LOCAL_NODE, meta::stream::StreamType};
 use crate::service::db;
 
 static CACHES: Lazy<RwAHashMap<String, (i64, String)>> = Lazy::new(Default::default);
-/// Last `(offset, node)` already persisted to `meta` per stream key by this node,
-/// so `sync_cache_to_db` avoids re-writing unchanged offsets every cycle.
 static SYNCED_CACHES: Lazy<RwAHashMap<String, (i64, String)>> = Lazy::new(Default::default);
-/// Serializes DB-mutating offset transitions (`sync_cache_to_db`, lease release,
-/// `del_offset`, `reset_offset`) so an in-flight sync cannot overwrite a newer
-/// release/delete/reset or leave a ghost entry in `SYNCED_CACHES`.
-/// Lock acquisition order: `SYNC_LOCK` -> `CACHES` -> `SYNCED_CACHES`.
 static SYNC_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
 
 fn mk_key(org_id: &str, stream_type: StreamType, stream_name: &str) -> String {
@@ -166,7 +160,6 @@ pub async fn list_offset() -> Result<Vec<(String, i64)>, anyhow::Error> {
 
 pub async fn sync_cache_to_db() -> Result<(), anyhow::Error> {
     let _sync_guard = SYNC_LOCK.lock().await;
-    // Snapshot dirty entries without holding locks across DB I/O.
     let dirty: Vec<(String, i64, String)> = {
         let r = CACHES.read().await;
         let synced = SYNCED_CACHES.read().await;
@@ -235,8 +228,6 @@ mod tests {
             (OFFSET, "LOCAL".to_string())
         );
         assert!(!list_offset().await.unwrap().is_empty());
-        // Re-syncing unchanged value is a no-op and del_offset clears SYNCED_CACHES
-        // so re-inserting the same offset persists cleanly again.
         sync_cache_to_db().await.unwrap();
         del_offset("default", "logs".into(), "compact_file")
             .await

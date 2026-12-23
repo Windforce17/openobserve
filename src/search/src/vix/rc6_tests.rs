@@ -174,7 +174,6 @@ fn rc6_numeric_fts_and_raw_drift_fail_open_even_after_string_cast() {
                     .unwrap();
                 assert_rows(&reader, &cond, &expr, &scanned);
             }
-            // The added guard does not change pre-existing equality/IN paths.
             assert!(
                 file_candidates_safe(
                     &index(Condition::In("body".into(), vec!["123".into()], false)),
@@ -182,7 +181,6 @@ fn rc6_numeric_fts_and_raw_drift_fail_open_even_after_string_cast() {
                 )
                 .unwrap()
             );
-            // A non-numeric query also needs a stored string-type proof.
             assert_eq!(
                 file_candidates_safe(&index(normalized_or(&["alpha", "beta"])), &reader).unwrap(),
                 stored == DataType::Utf8
@@ -243,13 +241,11 @@ fn rc6_randomized_file_candidates_equal_full_scan() {
             } else {
                 Condition::Prefix("body".into(), phrases[i % phrases.len()].into())
             };
-            // Empty prefixes are deliberately not extracted from LIKE '%'.
             if matches!(&condition, Condition::Prefix(_, s) if s.is_empty()) {
                 continue;
             }
             let expr = condition.to_physical_expr(&batch.schema(), &[]).unwrap();
             let extracted = Condition::from_physical_expr(&expr, &fields);
-            // Rebuilt IN loses provenance by design; keep the actual OR marker here.
             let condition = if matches!(condition, Condition::NormalizedOr(..)) {
                 condition
             } else {
@@ -416,7 +412,6 @@ fn fix1_ipv4_prefix_and_normalized_or_stay_indexed() {
     let (data, idx) = writer.finish().unwrap();
     let reader = VixReader::open_with_index(data.into(), idx.map(Into::into)).unwrap();
 
-    // T5 pattern: IPv4 prefix `199.201.` must NOT be rejected as scalar text.
     let t5 = IndexCondition {
         conditions: vec![
             Condition::Equal("action".into(), "ACCEPT".into()),
@@ -435,7 +430,6 @@ fn fix1_ipv4_prefix_and_normalized_or_stay_indexed() {
         other => panic!("expected Bitmap for T5 IPv4 prefix, got {other:?}"),
     }
 
-    // NormalizedOr over IPv4 addresses must stay indexed.
     let ipv4_or = index(Condition::NormalizedOr(Box::new(Condition::In(
         "dstaddr".into(),
         vec!["172.31.82.3".into(), "172.31.23.231".into()],
@@ -502,9 +496,6 @@ fn fix1_per_conjunct_safety_preserves_safe_and_siblings() {
     let (data, idx) = writer.finish().unwrap();
     let reader = VixReader::open_with_index(data.into(), idx.map(Into::into)).unwrap();
 
-    // T7 pattern: region_code IN ('+81', '+86') parses as numeric f64 (+81/+86) so
-    // that single conjunct fails its scalar-drift guard, while safe siblings
-    // `service_name = 'svc-auth'` and `match_all('otp phone')` STILL prune!
     let t7 = IndexCondition {
         conditions: vec![
             Condition::Equal("service_name".into(), "svc-auth".into()),
@@ -537,15 +528,11 @@ fn fix1_per_conjunct_safety_preserves_safe_and_siblings() {
             ..
         } => {
             assert!(has_skipped, "unsafe region_code conjunct must keep filter-back");
-            // Rows 0 and 1 match service_name='svc-auth' AND match_all('otp phone');
-            // rows 2 and 3 are pruned by VIX even though region_code was skipped!
             assert_eq!(bitmap.set_indices().collect::<Vec<_>>(), vec![0, 1]);
         }
         other => panic!("expected pruned Bitmap instead of PartialFields, got {other:?}"),
     }
 
-    // When a safe sibling proves no rows exist in the file, the whole file is eliminated
-    // (zero set bits -> VixSearchResult::NoMatch) even if another conjunct is unsafe!
     let absent_svc = IndexCondition {
         conditions: vec![
             Condition::Equal("service_name".into(), "nonexistent-service".into()),
@@ -625,16 +612,10 @@ fn fix2_like_superset_narrows_fts_and_raw_without_false_negatives() {
     let reader = VixReader::open_with_index(data.into(), idx.map(Into::into)).unwrap();
 
     let cases: &[(&str, usize, &str, Vec<usize>, usize)] = &[
-        // FTS LIKE with `_`: MUST match BOTH row 0 (`sub_1UcJ...`) AND row 1 (`subX1UcJ...`)
-        // while pruning rows 2..6!
         ("body", 2, "%sub_1UcJYQHkfKp4fCS9NtjzqeNf%", vec![0, 1], 2),
-        // FTS LIKE with multiple `_`: narrows strictly to row 0.
         ("body", 2, "%invoice_submission_failed%", vec![0], 1),
-        // FTS LIKE with alphanumeric + numeric segment: `order` proves non-scalar!
         ("body", 2, "%order_12345%", vec![2], 1),
-        // Raw-term LIKE with `_`: MUST match BOTH row 2 (`node_builder`) AND row 3 (`nodeXbuilder`)!
         ("service_name", 1, "%node_builder%", vec![2, 3], 2),
-        // FTS LIKE with interior `%`: narrows strictly to row 4 (not row 5!).
         ("url", 3, "%ipcheck-ufkf7d5t%scheduled%", vec![4], 1),
     ];
 
@@ -663,7 +644,6 @@ fn fix2_like_superset_narrows_fts_and_raw_without_false_negatives() {
             cand_rows.len() <= max_candidates,
             "{field} LIKE {pattern} candidates={cand_rows:?} exceeded {max_candidates}"
         );
-        // Verify exact DataFusion LikeExpr on the candidate superset equals brute force.
         let truth_arr = expr.evaluate(&batch).unwrap().into_array(batch.num_rows()).unwrap();
         let truth = truth_arr.as_any().downcast_ref::<BooleanArray>().unwrap();
         let filtered: Vec<usize> = cand_rows
@@ -673,7 +653,6 @@ fn fix2_like_superset_narrows_fts_and_raw_without_false_negatives() {
         assert_eq!(filtered, *expected, "mismatch for {field} LIKE {pattern}");
     }
 
-    // Signed special float substrings (`%-inf%`, `%+nan%`) must fail open on drift guard.
     for pat in ["%-inf%", "%+inf%", "%-nan%", "%+nan%", "%123_456%"] {
         let cond = index(Condition::Like("body".into(), pat.into()));
         assert!(
@@ -682,8 +661,6 @@ fn fix2_like_superset_narrows_fts_and_raw_without_false_negatives() {
         );
     }
 
-    // On a columns-complete file, a LIKE/Prefix on an absent column is safe and
-    // eliminates the file via FieldCap::Absent (zero set bits / ExactNoMatch).
     let mut cc_writer = VixWriter::new(
         &schema,
         VixWriterOptions {
@@ -722,9 +699,6 @@ fn bench_fix1_fix2_vix_pruning_vs_full_scan() {
     use datafusion::logical_expr::Operator;
     use datafusion::scalar::ScalarValue;
 
-    // Simulate a realistic 20-file time-range scan (20 files x 20,000 rows = 400,000 rows):
-    // 19 files contain normal background traffic (0 hits for the target incident),
-    // 1 file contains 20 clustered incident rows (mirroring prod rare log lookup across hours).
     const NUM_FILES: usize = 20;
     const ROWS_PER_FILE: usize = 20_000;
     const HITS_IN_TARGET_FILE: usize = 20;
@@ -745,8 +719,6 @@ fn bench_fix1_fix2_vix_pruning_vs_full_scan() {
         "auth", "grpc", "cipher", "bytes", "queue", "tenant", "webhook", "event",
         "gateway", "handler", "cluster", "metrics", "tracing", "payload", "session", "service",
     ];
-    // Realistic log dictionary: repeated vocabulary + bounded numeric/bucket values
-    // (instead of 1.4M purely random hex tokens).
     let make_log_tail = |f: usize, i: usize| -> String {
         let mut s = String::with_capacity(280);
         let mut x = ((f as u64) << 32 | i as u64) ^ 0x9e37_79b9_7f4a_7c15;
@@ -775,7 +747,6 @@ fn bench_fix1_fix2_vix_pruning_vs_full_scan() {
 
         for i in 0..ROWS_PER_FILE {
             ts.push(1_733_000_000_000_000i64 - ((f * ROWS_PER_FILE + i) as i64) * 1000);
-            // Clustered hits inside one row group of the single target file.
             let hit = is_target_file && (500..500 + HITS_IN_TARGET_FILE).contains(&i);
             service_name.push(if hit {
                 "o2-node_builder-worker".to_string()
@@ -965,7 +936,6 @@ fn bench_fix1_fix2_vix_pruning_vs_full_scan() {
     );
     let fts_fields = vec!["body".to_string(), "url".to_string()];
     for c in &cases {
-        // BEFORE: legacy behavior fell back to full scan across all 20 files
         let t0 = Instant::now();
         let mut before_scanned = 0;
         let mut before_matched = 0;
@@ -980,7 +950,6 @@ fn bench_fix1_fix2_vix_pruning_vs_full_scan() {
         }
         let before_ms = t0.elapsed().as_secs_f64() * 1000.0 / RUNS as f64;
 
-        // AFTER: per-file VIX evaluate -> eliminate 0-hit files -> candidate-only scan
         let t1 = Instant::now();
         let mut after_scanned = 0;
         let mut after_matched = 0;

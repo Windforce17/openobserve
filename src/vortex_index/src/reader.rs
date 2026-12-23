@@ -521,8 +521,6 @@ enum PointNotTerm<'q> {
     KeyExists { path: &'q str },
 }
 
-/// Whether `query` is a point negation (`Not(Exact)`, `Not(KeyExists)`, or `Not(Or([..]))`
-/// over `Exact`/`KeyExists` leaves) eligible for lazy batched anti-intersect in `eval_and`.
 fn is_point_not_query(query: &VixQuery) -> bool {
     let VixQuery::Not(inner) = query else {
         return false;
@@ -1017,8 +1015,6 @@ impl PlistCursor {
                         Ok(out)
                     }
                     crate::vxi_v2::PostingV2Header::ChunkedBitset { .. } => {
-                        // ChunkedBitset is at most row_count/8 bytes (<= 1 MiB for 8M rows);
-                        // load once to answer all histogram bucket ranks with zero extra RTTs!
                         let full = if prefix.len() == total_len {
                             prefix.clone()
                         } else {
@@ -1289,13 +1285,6 @@ impl PlistCursor {
         }
     }
 
-    /// Zero-index-change streaming top-N doc-id extraction over `[start, end)` using the
-    /// existing `SKIP_STRIDE=8` skip table.
-    ///
-    /// Walks in 8,192-row windows from `start` forward (`ascend == false`, newest first in
-    /// `ts_desc` files) or from `end` backward (`ascend == true`, oldest first) and stops
-    /// as soon as `limit` doc IDs are collected — avoiding full-file postings decoding on
-    /// dense terms!
     #[cfg(test)]
     pub fn take_first_n_in_range(
         &self,
@@ -1448,11 +1437,7 @@ pub struct VixReader {
     dict_decoded_len: Option<usize>,
     terms_blob: Option<BlobHandle>,
     docs_blob: BlobHandle,
-    /// Format Version 4 data object source (eager in-memory or lazily opened on first
-    /// docs access so pure `.vxi` index queries never fetch v4 data bytes).
     v4_docs: Option<V4DocsBacking>,
-    /// Format Version 2 `.vxi` index sidecar reader (`layout_gen = 3`, `dict_layout = "blocks_v2"`),
-    /// `None` on v1 sidecars or zero-term files.
     vxi_v2: Option<Arc<crate::vxi_v2::VxiV2Reader>>,
     /// The per-file value-bloom blob (`None` on files written before the
     /// capability existed).
@@ -1529,14 +1514,10 @@ pub struct VixReader {
     layout_gen: u32,
 }
 
-/// Backing handle for Format Version 4 data objects opened via [`VixReader`].
 enum V4DocsBacking {
     Mem(Arc<crate::v4::VixDocsV4>),
     Ranged {
         source: Arc<dyn VixRangeSource>,
-        /// Store only the source-agnostic, tail-free [`VixDocsV4Shared`] handle so
-        /// `VixReader` entries cached in `GLOBAL_CACHE` never pin the 768 KiB `tail_bytes`
-        /// buffer and can share parsed metadata directly with `V4_DOCS_CACHE`.
         opened: OnceLock<Arc<crate::v4::VixDocsV4Shared>>,
     },
 }
@@ -2612,7 +2593,6 @@ impl VixReader {
         self.dict_index().map(|i| i.block_count()).unwrap_or(0)
     }
 
-    /// Access the `.vxi` v2 index reader when the sidecar uses Format Version 2 (`layout_gen = 3`).
     pub(crate) fn vxi_v2(&self) -> Option<&Arc<crate::vxi_v2::VxiV2Reader>> {
         self.vxi_v2.as_ref()
     }
@@ -2954,8 +2934,6 @@ impl VixReader {
                 released += v2.clear_caches();
             }
         }
-        // Release any strong reference to `VixDocsV4Shared` on demoted readers so
-        // `V4_DOCS_CACHE` owns its lifecycle and evicted v4 handles can actually free.
         if let Some(v4_docs) = self.v4_docs.as_mut() {
             v4_docs.clear_opened();
         }
@@ -6542,11 +6520,6 @@ impl VixReader {
         // out in ONE block fetch. A large token plan (an unscoped match_all
         // over a wide schema reads a block per field) keeps the points-first
         // order, so a missing selective point still spares all of it.
-        // Small pure-`Exact` `Or` children (e.g. SQL `IN (...)` or numeric
-        // tag/string `Or([Exact, Exact])`) participate in the same dictionary
-        // wave and join `leaves` so `intersect_leaves` ranks them by exact
-        // `doc_count` alongside `Exact` leaves; large `Or` plans stay
-        // points-first so an absent `Exact` leaf spares their dict IO.
         let point_count = points.value.len();
         let mut point_keys = self.query_vec::<&[u8]>(point_count)?;
         let mut point_fids = self.query_vec::<u16>(point_count)?;
@@ -6879,11 +6852,6 @@ impl VixReader {
             }
             acc = Some(next);
         }
-        // Partition composites into point-negations (`Not(Exact | KeyExists | Or([..]))`)
-        // and general composites. By De Morgan's law, when a prior wave (or another composite)
-        // has already narrowed `acc`, all point-negations collapse into ONE lazy batched
-        // dictionary lookup + ranged anti-intersect (`acc \ ⋃ post(ord)`), paying 0 postings IO
-        // for absent negated terms and only touched skip-spans / bitset chunks for large lists.
         let mut point_nots = self.query_vec::<(&VixQuery, usize)>(composites.value.len())?;
         let mut other_composites = self.query_vec::<(&VixQuery, usize)>(composites.value.len())?;
         for &(sub, scope_index) in composites.value.iter() {
@@ -6894,9 +6862,6 @@ impl VixReader {
             }
         }
 
-        // When `other_composites` is non-empty and `acc` is still dense (for example, `KeyExists`
-        // from `col != 'x'` paired with a selective `Or`), let `other_composites` narrow `acc`
-        // first so `subtract_point_nots` can use sparse ranged probing instead of full fetches.
         let sparse_not_cap = (len / 64).max(256);
         if !point_nots.value.is_empty()
             && (other_composites.value.is_empty()
@@ -6949,9 +6914,6 @@ impl VixReader {
         Ok(acc.unwrap_or_else(|| BooleanBuffer::new_set(len)))
     }
 
-    /// Evaluate one or more `Not(Exact | KeyExists | Or([Exact | KeyExists ..]))` conjuncts
-    /// against an existing non-empty `acc` bitmap via a single batched dictionary lookup and
-    /// ranged posting subtraction (`acc \ ⋃ post(ord)`).
     fn subtract_point_nots(
         &self,
         acc: BooleanBuffer,
@@ -6989,7 +6951,6 @@ impl VixReader {
         )?;
         let total_ords: usize = resolved.value.iter().map(|o| o.value.len()).sum();
         if total_ords == 0 {
-            // None of the negated terms appear in this file: zero postings IO!
             return Ok(acc);
         }
         let mut neg_ords = self.query_vec::<u64>(total_ords)?;
@@ -7007,9 +6968,6 @@ impl VixReader {
         self.subtract_v1_ordinals(acc, &neg_ords.value)
     }
 
-    /// v1 `.vxi` ranged subtraction (`acc \ ⋃ post(ord)`): single terms-table point read,
-    /// zero-I/O inline cells first, then Wave A (small/dense records full, large sparse records
-    /// skip-table header only) and Wave B (`postings::plan_groups` for touched skip groups only).
     fn subtract_v1_ordinals(
         &self,
         acc: BooleanBuffer,
@@ -7131,7 +7089,6 @@ impl VixReader {
                 })
             };
 
-        // Phase 1: inline cells — zero further IO
         let mut pointer_indices: Vec<usize> = Vec::new();
         for (index, cell) in cells.value.iter().enumerate() {
             match cell {
@@ -7150,8 +7107,6 @@ impl VixReader {
             return Ok(crate::vxi_v2::reader::bitset_to_boolean_buffer(&bits, len));
         }
 
-        // Phase 2 / Wave A: full fetch for small or dense-relative-to-`remaining` records,
-        // skip-table header only for large sparse records.
         let bound = remaining as u64;
         let mut wave_a: Vec<std::ops::Range<u64>> = Vec::with_capacity(pointer_indices.len());
         let mut wave_a_slots: Vec<(usize, bool)> = Vec::with_capacity(pointer_indices.len());
@@ -7194,7 +7149,6 @@ impl VixReader {
             return Ok(crate::vxi_v2::reader::bitset_to_boolean_buffer(&bits, len));
         }
 
-        // Phase 3 / Wave B: fetch only the skip groups touched by surviving `bits`.
         struct V1GroupPlan {
             index: usize,
             header: Bytes,

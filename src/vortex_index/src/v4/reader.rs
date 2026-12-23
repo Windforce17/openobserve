@@ -1,24 +1,6 @@
 // Copyright 2026 OpenObserve Inc.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! High-bandwidth parallel reader & scanner for `.vix` Format Version 4.
-//!
-//! Key performance properties:
-//! - **1-RTT Fat-Tail Open**: fetches Puffin footer + `meta_v4` together in ONE
-//!   tail range read (`DEFAULT_V4_TAIL_BYTES = 2 MiB`); parses `PageTable`s lazily
-//!   only for queried columns (`O(projected cols)`, never `O(schema width)`).
-//! - **Page-Level Pruning (8,192-row grid)**: every analytical column carries
-//!   per-8,192-row-page `non_null_count`, `min`, `max`; timestamp & column bounds
-//!   prune irrelevant pages before ANY data IO.
-//! - **Whole-Page SIMD Substring Pre-Filter**: evaluates `str_match` / `LIKE`
-//!   directly on `Zstd1Utf8` / `DictUtf8` pages using `memchr::memmem` BEFORE
-//!   constructing Arrow arrays or touching other columns.
-//! - **Universal Late Materialization**: evaluates predicates on predicate columns
-//!   first, then fetches only surviving rows' non-predicate columns & 64-row
-//!   `source_v4` micro-blocks in ONE parallel `fetch_many` wave!
-//! - **Native Stripe / Page-Range Partitioning**: splits a single file across all
-//!   local CPU cores AND across distributed queriers via `(file_id, stripe_id)`.
-
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     ops::Range,
@@ -73,10 +55,6 @@ use crate::{
     writer::{ID_COL_NAME, ORIGINAL_DATA_COL_NAME, SOURCE_COL_NAME, TIMESTAMP_COL_NAME},
 };
 
-/// Process-wide count of concurrently active `VixDocsV4` scan operations so auto
-/// `decode_threads` converges to `1` during multi-file DataFusion scans (preventing
-/// 16×16=256 OS thread oversubscription) while using full multi-core parallelism on
-/// single/few-file scans.
 pub(super) static ACTIVE_V4_SCANS: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(test)]
@@ -101,8 +79,6 @@ impl Drop for ActiveScanGuard {
     }
 }
 
-/// Persistent bounded background thread pool for cross-wave S3/block-cache IO prefetching
-/// (zero `pthread_create` overhead per wave; propagates `current_read_operation()`).
 struct V4PrefetchPool {
     queue: Arc<(Mutex<VecDeque<Box<dyn FnOnce() + Send + 'static>>>, Condvar)>,
     has_workers: bool,
@@ -160,7 +136,6 @@ impl V4PrefetchPool {
             Arc::new((Mutex::new(None), Condvar::new()));
         let st_clone = Arc::clone(&state);
         let job: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
-            // Always capture panics BEFORE writing to `state` so waiters can NEVER deadlock.
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match op {
                 Some(op) => with_read_operation(op, work),
                 None => work(),
@@ -202,8 +177,6 @@ impl<T> PrefetchHandle<T> {
     }
 }
 
-/// String filter matcher pushed down into `VixDocsV4` page-level pre-filtering
-/// (evaluated directly on encoded `cols_v4` pages before touching `_source`).
 #[derive(Debug, Clone)]
 pub enum VixV4StrMatch {
     Substring {
@@ -217,7 +190,6 @@ pub enum VixV4StrMatch {
     },
 }
 
-/// String predicate pushed down into `VixDocsV4` whole-page SIMD / regex pre-filter.
 #[derive(Debug, Clone)]
 pub struct VixV4StrPredicate {
     pub column: String,
@@ -327,16 +299,11 @@ impl VixV4StrPredicate {
     }
 }
 
-/// Execution knobs for one `VixDocsV4` scan.
 #[derive(Debug, Clone)]
 pub struct VixV4ScanOptions {
     /// Parallel worker threads for page/micro-block decompression & SIMD filtering (`0` = auto).
     pub decode_threads: usize,
-    /// Coalescing gap for sparse range fetches (default 64 KiB: column pages within a stripe
-    /// are already stored contiguously with 0 gap, so a tight gap avoids gluing unrelated
-    /// skipped columns into 1.5x–4x IO amplification on wide schemas).
     pub coalesce_gap_bytes: u64,
-    /// Optional row limit for early termination (streaming page-by-page stop!).
     pub limit: Option<usize>,
     /// Optional cap on pages decoded per wave (`0` = auto; set `1` for bounded-memory k-way cursors).
     pub max_wave_pages: usize,
@@ -378,14 +345,6 @@ impl VixV4ScanOptions {
     }
 }
 
-/// Caller-supplied page-level row filter evaluated inside each scan wave BEFORE
-/// fetching non-filter projected columns and `_source` micro-blocks.
-///
-/// The reader fetches and decodes only `columns` (reusing any array that is also
-/// projected into the output batch), builds a narrow `RecordBatch` containing the
-/// page's currently surviving rows in the exact order of `columns`, and keeps only
-/// the row positions (`0..batch.num_rows()`) returned by `eval`.
-/// Outcome of evaluating a [`VixV4PageFilter`] on one page batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VixV4PageFilterDecision {
     /// Keep only these `0..batch.num_rows()` positions on this page.
@@ -400,25 +359,16 @@ pub struct VixV4PageFilter<'a> {
     pub eval: &'a mut dyn FnMut(&RecordBatch) -> Result<VixV4PageFilterDecision>,
 }
 
-/// Compressed `_source` micro-blocks fetched in ONE coalesced IO batch for a wave,
-/// decoded lazily per page (or in small bounded parallel chunks) so uncompressed
-/// `_source` arrays (~14.5 MiB/page) never pile up across all pages of a wave.
 enum WaveSourceBytes {
-    /// Full-page `_source` micro-blocks fetched for `!has_sel`.
     Full {
         fetched: Vec<Bytes>,
         range_blocks: Vec<SourceBlockMeta>,
-        /// `(expected_rows, range_span_in_fetched, in_first_block_row_offset)` per wave page.
         page_blk_spans: Vec<(usize, Range<usize>, usize)>,
     },
-    /// Deduplicated sparse micro-blocks fetched in ONE coalesced batch for `has_sel`
-    /// when a wave has `> 8,192` selected rows across multiple pages.
     SelectedStreaming {
         blocks: Vec<(SourceBlockMeta, Bytes)>,
-        /// Per wave page `wi`: `(block_slot, in_block_row_offset)` in page row order.
         page_reqs: Vec<Vec<(usize, usize)>>,
     },
-    /// Pre-decoded arrays for small `has_sel` waves (`<= 8,192` total rows).
     Eager(Vec<ArrayRef>),
 }
 
@@ -527,12 +477,9 @@ impl V4Storage {
     }
 }
 
-/// High-bandwidth reader over one `.vix` Format Version 4 data object.
-/// Per-stripe decoded `source_dir_v4` micro-block table + local row prefix sums.
 #[derive(Debug)]
 struct DecodedStripeSourceDir {
     blocks: Vec<SourceBlockMeta>,
-    /// Length `blocks.len() + 1`, starting at `stripe.row_start`.
     row_starts: Vec<u64>,
 }
 
@@ -548,8 +495,6 @@ impl DecodedStripeSourceDir {
 /// raw 768 KiB `tail_bytes` buffer — safe to cache across queries in a bounded LRU!
 pub struct VixDocsV4Shared {
     pub(super) meta: MetaV4,
-    /// Lazily constructed Arrow schema (`meta.arrow_schema()`) so wide files accessed only
-    /// through `VixReader` columnar paths do not duplicate all column names in RAM.
     schema: OnceLock<SchemaRef>,
     row_order: RowOrder,
     row_regions: Option<Vec<u64>>,
@@ -559,35 +504,21 @@ pub struct VixDocsV4Shared {
     page_tables_blob_range: Option<Range<u64>>,
     source_dir_blob_range: Option<Range<u64>>,
     original_dir_blob_range: Option<Range<u64>>,
-    /// Detached copy of Stripe 0's compact compressed `source_dir_v4` bytes (typically 2-25 KiB)
-    /// captured from the open tail fetch so releasing the 768 KiB `tail_bytes` buffer still
-    /// preserves 0-extra-RTT `SELECT *` even after `V4_DOCS_CACHE` / `VixReader` reuse!
     stripe0_source_dir_comp: Option<Bytes>,
-    /// Prefix sums of `meta.zones[p].row_count` (`len = zones.len() + 1`).
     pub(super) page_row_starts: Vec<u64>,
-    /// Lazily computed `source_block_row_starts` for `META_VERSION_V1` (only populated if `_source`
-    /// is actually accessed — 0 bytes on analytical/aggregate queries!).
     v1_source_block_row_starts: OnceLock<Vec<u64>>,
-    /// Per-stripe lazily decoded `source_dir_v4` chunks for `META_VERSION_V2`.
     v2_stripe_source_dirs: Vec<OnceLock<Arc<DecodedStripeSourceDir>>>,
-    /// Lazily decoded per-column page tables (only populated for queried columns).
     page_tables_cache: RwLock<HashMap<usize, Arc<Vec<PageMeta>>>>,
-    /// Serializes cold page-table fetches/decompression per file so concurrent intra-file
-    /// slices never issue K duplicate `page_tables_v4` (v2) GETs or K duplicate `V1Zstd`
-    /// decompressions (v1). Warm hits stay lock-free on `page_tables_cache.read()`.
     page_tables_fetch_lock: Mutex<()>,
-    /// Per-stripe lazily loaded 64 KiB Zstd dictionaries for `source_v4`.
     source_dicts: Vec<OnceLock<Arc<Vec<u8>>>>,
 }
 
 impl VixDocsV4Shared {
-    /// Number of logical pages in this Format Version 4 file.
     #[inline]
     pub fn page_count(&self) -> usize {
         self.meta.zones.len()
     }
 
-    /// Approximate heap bytes retained by this cached metadata handle (for LRU budgeting).
     pub fn retained_bytes(&self) -> usize {
         let schema_bytes: usize = self.schema.get().map_or(0, |s| {
             std::mem::size_of::<Schema>()
@@ -635,7 +566,6 @@ impl VixDocsV4Shared {
             + dict_bytes
     }
 
-    /// Whether the full Arrow `Schema` has been eagerly materialized and pinned on this handle.
     pub fn is_schema_materialized(&self) -> bool {
         self.schema.get().is_some()
     }
@@ -653,7 +583,6 @@ impl std::fmt::Debug for VixDocsV4Shared {
     }
 }
 
-/// High-bandwidth reader over one `.vix` Format Version 4 data object.
 #[derive(Clone)]
 pub struct VixDocsV4 {
     pub(super) storage: V4Storage,
@@ -673,7 +602,6 @@ impl std::fmt::Debug for VixDocsV4 {
 }
 
 impl VixDocsV4 {
-    /// Return the cacheable, source-agnostic metadata handle for reuse across queries.
     pub fn shared(&self) -> Arc<VixDocsV4Shared> {
         Arc::clone(&self.shared)
     }
@@ -696,14 +624,12 @@ impl VixDocsV4 {
         self.shared.retained_bytes()
     }
 
-    /// Open a `.vix` v4 data object from complete in-memory bytes.
     pub fn open(data: Bytes) -> Result<Self> {
         let puffin = parse_puffin_footer_from_bytes(&data)
             .map_err(|e| VixError::Malformed(format!("v4 puffin footer: {e:#}")))?;
         Self::from_puffin(puffin, data.len() as u64, V4Storage::Mem(data))
     }
 
-    /// Open a `.vix` v4 data object over a ranged source in **1 RTT** (fat tail fetch).
     pub fn open_ranged(source: Arc<dyn VixRangeSource>) -> Result<Self> {
         Self::open_ranged_with_tail(source, DEFAULT_V4_TAIL_BYTES)
     }
@@ -754,8 +680,6 @@ impl VixDocsV4 {
         )
     }
 
-    /// Construct a `VixDocsV4` from an already-fetched tail buffer and parsed Puffin
-    /// footer (used by `VixDocs::open_ranged` so v4 opens stay strictly 1 RTT).
     pub(crate) fn from_ranged_tail(
         puffin: puffin::PuffinMeta,
         total_len: u64,
@@ -830,10 +754,7 @@ impl VixDocsV4 {
         let meta_range =
             meta_range.ok_or_else(|| VixError::Malformed("v4 missing meta_v4 blob".into()))?;
 
-        // Usually already covered inside `tail_bytes` -> 0 extra RTT!
         let mut meta_bytes = storage.fetch_range(meta_range)?;
-        // Detach small `meta_bytes` slices from an oversized 768 KiB `tail_bytes` allocation so
-        // caching `VixDocsV4Shared` on v1 files never pins the whole 768 KiB tail buffer in RAM.
         if let V4Storage::Ranged { ref tail_bytes, .. } = storage
             && tail_bytes.len() > meta_bytes.len().saturating_mul(2)
         {
@@ -845,9 +766,6 @@ impl VixDocsV4 {
         } else {
             crate::container::parse_row_regions(row_regions_prop.as_deref(), meta.row_count)
         };
-        // Capture a detached copy of Stripe 0's compressed `source_dir_v4` (if already resident in
-        // `tail_bytes` and <= 64 KiB) so cached `VixDocsV4Shared` handles keep 0-extra-RTT
-        // `SELECT *` without pinning the 768 KiB `tail_bytes` buffer.
         let stripe0_source_dir_comp = if meta.is_v2()
             && let Some(ref sdir_blob) = source_dir_range
             && let Some(s0) = meta.stripes.first()
@@ -938,8 +856,6 @@ impl VixDocsV4 {
         })
     }
 
-    /// Batch-load and cache `DecodedStripeSourceDir` for all requested stripes in ONE `fetch_many`.
-    /// For `SELECT *`, `source_dir_v4` is adjacent to `meta_v4` inside `tail_bytes` -> 0 extra RTT!
     fn load_v2_stripe_source_dirs(&self, stripe_ids: &[usize]) -> Result<()> {
         let Some(ref sdir_blob) = self.shared.source_dir_blob_range else {
             return Err(VixError::Malformed(
@@ -952,7 +868,6 @@ impl VixDocsV4 {
             if self.shared.v2_stripe_source_dirs[sid].get().is_some() {
                 continue;
             }
-            // Fast path: Stripe 0's detached compressed `source_dir_v4` captured from open tail!
             if sid == 0
                 && let Some(ref raw) = self.shared.stripe0_source_dir_comp
             {
@@ -1010,8 +925,6 @@ impl VixDocsV4 {
         Ok(())
     }
 
-    /// Locate the micro-block covering `doc_id` in either v1 (lazy zero-copy) or v2 (per-stripe).
-    /// Caller must have ensured `load_v2_stripe_source_dirs` for v2 stripes first.
     fn locate_source_block_loaded(&self, doc_id: u64) -> Result<(usize, SourceBlockMeta, usize)> {
         if self.shared.meta.is_v2() {
             let sid = self.locate_stripe(doc_id);
@@ -1094,7 +1007,6 @@ impl VixDocsV4 {
             .map(crate::container::region_row_ranges)
     }
 
-    /// File-level numeric `(min, max)` directly from `ColDirectory` (zero data IO!).
     pub fn column_stats(&self, column: &str) -> Option<(NumScalar, NumScalar)> {
         let (_, entry) = self.shared.meta.find_column(column)?;
         let min = entry.min()?.as_num_scalar()?;
@@ -1320,7 +1232,6 @@ impl VixDocsV4 {
         self.get_page_table(col_idx)
     }
 
-    /// File-level pruning check using `ColDirectory` min/max & non_null_count (zero data IO!).
     pub fn can_prune_file(
         &self,
         timestamp_filter: Option<(i64, i64)>,
@@ -1395,9 +1306,6 @@ impl VixDocsV4 {
         self.preload_page_tables(&indices)
     }
 
-    /// Batch-fetch and cache page tables for multiple columns across both `META_VERSION_V1` and
-    /// `META_VERSION_V2`, coalesced per file via `page_tables_fetch_lock` so concurrent slices
-    /// never issue duplicate `page_tables_v4` GETs (v2) or duplicate `V1Zstd` decompressions (v1).
     pub(super) fn preload_page_tables(&self, col_indices: &[usize]) -> Result<()> {
         if col_indices.is_empty() {
             return Ok(());
@@ -1422,7 +1330,6 @@ impl VixDocsV4 {
             out
         };
 
-        // Lock-free fast path when all requested column page tables are already cached.
         {
             let cache = self.shared.page_tables_cache.read();
             if collect_missing(&cache).is_empty() {
@@ -1476,7 +1383,6 @@ impl VixDocsV4 {
         Ok(())
     }
 
-    /// Lazily load and cache one column's per-page table (coalesced under `page_tables_fetch_lock`).
     pub(super) fn get_page_table(&self, col_idx: usize) -> Result<Arc<Vec<PageMeta>>> {
         if let Some(pt) = self.shared.page_tables_cache.read().get(&col_idx) {
             return Ok(Arc::clone(pt));
@@ -1520,7 +1426,6 @@ impl VixDocsV4 {
         Ok(pt)
     }
 
-    /// Lazily load and cache one stripe's 64 KiB Zstd dictionary for `source_v4`.
     fn get_source_dict(&self, stripe_id: usize) -> Result<Option<&[u8]>> {
         let stripe = self
             .shared
@@ -1543,8 +1448,6 @@ impl VixDocsV4 {
             .map(|d| d.as_slice()))
     }
 
-    /// Collect byte ranges of any not-yet-cached stripe dictionaries so callers can
-    /// piggyback them onto the SAME `fetch_many` wave as micro-block payloads (1 RTT total!).
     fn missing_source_dict_ranges(&self, stripe_ids: &[u16]) -> (Vec<usize>, Vec<Range<u64>>) {
         let mut indices = Vec::new();
         let mut ranges = Vec::new();
@@ -1562,10 +1465,6 @@ impl VixDocsV4 {
         (indices, ranges)
     }
 
-    /// Ultra-fast batched point read of `_source` for arbitrary `doc_ids` (preserves input order!).
-    ///
-    /// Fetches all touched 64-row micro-blocks in ONE parallel `fetch_many` wave,
-    /// then decompresses all touched micro-blocks in parallel across CPU cores!
     pub fn read_source_rows(&self, doc_ids: &[u64], opts: &VixV4ScanOptions) -> Result<Vec<String>> {
         if doc_ids.is_empty() {
             return Ok(Vec::new());
@@ -1586,7 +1485,6 @@ impl VixDocsV4 {
             touched_stripes.dedup();
             self.load_v2_stripe_source_dirs(&touched_stripes)?;
         }
-        // Group requested doc_ids by micro-block index while preserving output slot index.
         let mut by_block: BTreeMap<usize, (SourceBlockMeta, Vec<(usize, usize)>)> = BTreeMap::new();
         let mut needed_stripes: Vec<u16> = Vec::new();
         for (out_slot, &doc_id) in doc_ids.iter().enumerate() {
@@ -1622,9 +1520,6 @@ impl VixDocsV4 {
         combined_ranges.extend(dict_ranges);
         combined_ranges.extend(ranges);
 
-        // ONE single parallel IO wave for BOTH missing stripe dicts AND all touched 64-row
-        // micro-blocks, with a tight 64 KiB coalescing gap so sparse point reads never
-        // collapse into full-blob reads!
         let sparse_gap = opts.coalesce_gap_bytes.min(DEFAULT_SOURCE_SPARSE_GAP_BYTES);
         let mut fetched_all = self.storage.fetch_many(combined_ranges, sparse_gap)?;
         let fetched = fetched_all.split_off(n_dicts);
@@ -1718,10 +1613,6 @@ impl VixDocsV4 {
         Ok(results)
     }
 
-    /// Parallel whole-page SIMD substring search (`str_match` / `LIKE '%needle%'`)
-    /// directly on `cols_v4` WITHOUT building Arrow arrays!
-    ///
-    /// Supports page-range restriction (for Stripe-level parallelism) and early `limit` stop!
     #[cfg(test)]
     pub fn eval_str_predicate_rows(
         &self,
@@ -1741,7 +1632,6 @@ impl VixDocsV4 {
         let p_end = page_range.end.min(self.shared.meta.zones.len());
         let p_start = page_range.start.min(p_end);
 
-        // Filter candidate pages via timestamp zone map & non_null_count (zero IO!).
         let mut active_pages = Vec::new();
         for p in p_start..p_end {
             let z = self.shared.meta.zones[p];
@@ -1859,8 +1749,6 @@ impl VixDocsV4 {
                     matched_doc_ids.extend(part);
                 }
             }
-            // Exact row-level timestamp filtering on boundary pages that straddle `timestamp_filter`
-            // so `opts.limit` never counts out-of-range rows and truncates early!
             if let Some((ts_lo, ts_hi)) = timestamp_filter
                 && !matched_doc_ids.is_empty()
                 && let Some((ts_col_idx, _)) = self.shared.meta.find_column(TIMESTAMP_COL_NAME)
@@ -1947,8 +1835,6 @@ impl VixDocsV4 {
         Ok(matched_doc_ids)
     }
 
-    /// Direct dictionary-domain `GROUP BY col` count across a page range (zero string expansion
-    /// for `DictUtf8` pages; automatic fallback to decoded strings for high-card `Zstd1Utf8` pages).
     #[cfg(test)]
     pub fn group_count_utf8(
         &self,
@@ -1968,7 +1854,6 @@ impl VixDocsV4 {
         let p_end = page_range.end.min(self.shared.meta.zones.len());
         let p_start = page_range.start.min(p_end);
 
-        // Optional per-page local row lists when a filter is supplied.
         let mut by_page: HashMap<usize, Vec<u32>> = HashMap::new();
         let active_pages: Vec<usize> = if let Some(rows) = row_filter {
             for &doc_id in rows {
@@ -2138,9 +2023,6 @@ impl VixDocsV4 {
         Ok(merged)
     }
 
-    /// Scan a page range (enables Stripe / Intra-File parallel DataFusion partitioning!)
-    /// with 8,192-row page-level pruning, optional row-selection, optional whole-page SIMD
-    /// string pre-filters, universal late `_source` materialization, and multi-core decode!
     #[allow(clippy::too_many_arguments)]
     pub fn scan_page_range(
         &self,
@@ -2251,7 +2133,6 @@ impl VixDocsV4 {
         }
         let _scan_guard = ActiveScanGuard::enter();
 
-        // 1. Resolve projected schema and column indices.
         let mut proj_fields = Vec::with_capacity(projection.len());
         let mut proj_col_indices: Vec<Option<usize>> = Vec::with_capacity(projection.len());
         let mut wants_source = false;
@@ -2282,14 +2163,12 @@ impl VixDocsV4 {
                 proj_col_indices.push(Some(idx));
                 preload_cols.push(idx);
             } else {
-                // Absent column in dynamic schema -> typed NULL fallback.
                 proj_fields.push(Field::new(name, utf8_dt.clone(), true));
                 proj_col_indices.push(None);
             }
         }
         let out_schema: SchemaRef = Arc::new(Schema::new(proj_fields));
 
-        // Collect filter column indices and batch-fetch ALL missing v2 page tables in ONE RTT!
         for sp in str_predicates {
             match self.shared.meta.find_column(&sp.column) {
                 Some((idx, entry)) => {
@@ -2333,7 +2212,6 @@ impl VixDocsV4 {
         }
         self.preload_page_tables(&preload_cols)?;
 
-        // 2. Resolve `str_predicates` column metadata & page tables.
         let mut str_filter_cols: Vec<(usize, &VixV4StrPredicate, Arc<Vec<PageMeta>>)> =
             Vec::with_capacity(str_predicates.len());
         for sp in str_predicates {
@@ -2344,7 +2222,6 @@ impl VixDocsV4 {
             }
         }
 
-        // Resolve optional `page_filter` column page tables and Arrow schema once.
         type PageFilterCol = Option<(usize, ColDType, Arc<Vec<PageMeta>>)>;
         let mut page_filter_cols: Vec<PageFilterCol> = Vec::new();
         let mut page_filter_schema: Option<SchemaRef> = None;
@@ -2369,8 +2246,6 @@ impl VixDocsV4 {
             page_filter_schema = Some(Arc::new(Schema::new(pf_fields)));
         }
 
-        // Validate bounds and canonicalize (sort + dedup) caller selection so
-        // `locate_page` never loses rows or indexes OOB.
         let effective_selection_owned: Option<Vec<u64>> = if let Some(sel) = row_selection {
             for &doc_id in sel {
                 if doc_id >= self.shared.meta.row_count {
@@ -2393,7 +2268,6 @@ impl VixDocsV4 {
             return Ok(());
         }
 
-        // 3. Load page tables for bound columns (for 8,192-row page-level pruning!).
         let mut bound_tables: Vec<(&ColumnBound, Option<(usize, ColDType, Arc<Vec<PageMeta>>)>)> =
             Vec::with_capacity(column_bounds.len());
         for b in column_bounds {
@@ -2409,7 +2283,6 @@ impl VixDocsV4 {
             bound_tables.push((b, pt));
         }
 
-        // Group row selections by page.
         let mut sel_by_page: HashMap<usize, Vec<u32>> = HashMap::new();
         let candidate_pages: Vec<usize> = if let Some(ref sel) = effective_selection_owned {
             for &doc_id in sel {
@@ -2428,7 +2301,6 @@ impl VixDocsV4 {
             (p_start..p_end).collect()
         };
 
-        // Prune pages using 8,192-row zone map + per-page column min/max/non_null!
         let mut active_pages = Vec::with_capacity(candidate_pages.len());
         'page: for p in candidate_pages {
             let z = self.shared.meta.zones[p];
@@ -2465,7 +2337,6 @@ impl VixDocsV4 {
             return Ok(());
         }
 
-        // 4. Load page tables for projected analytical columns only (O(projected cols)!).
         let mut proj_page_tables: Vec<Option<(ColDType, Arc<Vec<PageMeta>>)>> =
             Vec::with_capacity(projection.len());
         for col_idx_opt in &proj_col_indices {
@@ -2479,11 +2350,6 @@ impl VixDocsV4 {
             }
         }
 
-        // 5. Stream in parallel multi-page waves (double-buffered IO + parallel CPU decode!).
-        // Prepare filter column page tables for exact row-level filtering of straddling
-        // `timestamp_filter` pages and non-fully-contained `column_bounds` pages — this
-        // guarantees exact `ts_range`/`bounds`/`limit` semantics AND enables late `_source`
-        // materialization for numeric/equality filters too!
         let ts_filter_info: Option<(usize, Arc<Vec<PageMeta>>)> = if timestamp_filter.is_some() {
             match self.shared.meta.find_column(TIMESTAMP_COL_NAME) {
                 Some((idx, _)) => Some((idx, self.get_page_table(idx)?)),
@@ -2501,11 +2367,6 @@ impl VixDocsV4 {
                 })
                 .collect();
 
-        // When `opts.limit` is set and there are NO row-level filters (no selection,
-        // no str predicates, no column bounds, and every prefix page is fully inside
-        // `timestamp_filter`), clip `active_pages` and the final page's row range to
-        // `limit` BEFORE fetching `_source` micro-blocks! Otherwise `SELECT * LIMIT 50`
-        // would fetch all micro-blocks of Page 0..N only to discard rows 50..8192.
         let mut owned_limit_clips: Option<HashMap<usize, Range<u32>>> = None;
         if let Some(limit) = opts.limit
             && effective_selection_owned.is_none()
@@ -2573,19 +2434,9 @@ impl VixDocsV4 {
                 .saturating_sub(self.shared.source_blob_range.start);
             src_blob_len / total_pages
         };
-        // Decouple IO batch size from `decode_threads` and size waves adaptively to projected
-        // column bytes (targeting ~6–8 MiB per wave, aligned to 64-page stripes):
-        // - Small/narrow files (<= 8 MiB projected bytes, e.g. apisix 0.93 MB) read in 1 single wave!
-        // - Large multi-stripe files (e.g. vpc 20.7 MB across 22 stripes) read 256 pages (4 stripes,
-        //   ~3.8 MiB/wave) -> 6 waves instead of 43 waves!
         let io_wave = if opts.io_wave_pages > 0 {
             opts.io_wave_pages
         } else if !wants_source && opts.limit.is_none() {
-            // Size every analytical wave (both plain scans and string-filtered scans like
-            // `match_all` / `re_match`) by actual compressed bytes per page rather than a
-            // fixed page count. When many partitions run concurrently (`ACTIVE_V4_SCANS > 8`),
-            // cap waves to ~3 MiB so 64 partitions never slam 1.6 GB into the 256 MiB ByteGate
-            // (fixing FIFO convoy admission waits on wide `body` scans such as P4a).
             let mut counted_cols: Vec<usize> = Vec::new();
             let mut total_wave_bytes = 0u64;
             for &p in &active_pages {
@@ -2637,8 +2488,6 @@ impl VixDocsV4 {
                 }
             }
         } else if wants_source && (has_page_filter || !str_filter_cols.is_empty()) {
-            // Predicate-first `_source` scan: only filter columns are read before pruning, so size
-            // waves by actual filter-column compressed bytes (3 MiB high-fanout / 6 MiB solo).
             let mut counted_cols: Vec<usize> = Vec::new();
             let mut total_filter_bytes = 0u64;
             for &p in &active_pages {
@@ -2674,9 +2523,6 @@ impl VixDocsV4 {
             let avg_per_page = (total_filter_bytes / (active_pages.len().max(1) as u64)).max(1);
             ((target_bytes / avg_per_page) as usize).clamp(min_pages, max_pages)
         } else if wants_source {
-            // Unfiltered/full-page `_source` scan: keep coalesced multi-page compressed IO
-            // (~4 MiB high-fanout / ~12 MiB solo) to preserve S3/EBS throughput while bounding
-            // per-partition `pread_vec` buffers; decoded `_source` is streamed per page below.
             let mut counted_cols: Vec<usize> = Vec::new();
             let mut total_col_bytes = 0u64;
             for &p in &active_pages {
@@ -2703,7 +2549,6 @@ impl VixDocsV4 {
         let max_wave = if opts.max_wave_pages > 0 {
             opts.max_wave_pages
         } else if wants_source || opts.limit.is_none() {
-            // Preserve byte-capped `io_wave` instead of letting `threads * 2` expand heavy waves.
             io_wave.max(1)
         } else {
             io_wave.max(threads * 2)
@@ -2717,12 +2562,8 @@ impl VixDocsV4 {
         } else if opts.max_wave_pages > 0 {
             opts.max_wave_pages
         } else if progressive_limit_waves {
-            // Ramp 1 -> 2 -> 4 -> 8 -> ... when LIMIT is active so selective/common LIMIT 50
-            // scans stop on Page 0 instead of pulling 16-32 pages of `_source` up front.
             if wants_source { 1 } else { 2.min(max_wave) }
         } else if progressive_str_waves {
-            // Ramp 4 -> 8 -> 16 -> 2*threads so LIMIT-above-filter queries stop on Wave 1
-            // while full-scan histograms/counts reach full parallel bandwidth by Wave 4!
             if !wants_source
                 && effective_selection_owned
                     .as_ref()
@@ -2740,8 +2581,6 @@ impl VixDocsV4 {
                 sel.len() <= 65_536 && (!wants_source || (!high_fanout && sel.len() <= 4_096))
             })
         {
-            // Sparse point read across many pages/stripes: issue ONE single parallel IO wave
-            // (1 S3 RTT instead of splitting 100 point reads across multiple 16-page waves!).
             active_pages.len().max(1)
         } else {
             max_wave
@@ -2784,9 +2623,6 @@ impl VixDocsV4 {
                             ranges.push(s..s + u64::from(pm.comp_len));
                         }
                     }
-                    // Only prefetch non-filter projected columns when there are no selective
-                    // row-level column bounds (otherwise filter-eliminated pages would fetch
-                    // projected columns unnecessarily).
                     if bound_filter_cols.is_empty() {
                         for (pi, pt_opt) in proj_page_tables.iter().enumerate() {
                             if let (Some(cidx), Some((_, pt))) = (proj_col_indices[pi], pt_opt)
@@ -2813,18 +2649,12 @@ impl VixDocsV4 {
             && str_filter_cols.is_empty()
             && !has_page_filter
             && on_before_wave.is_none()
-            // Under high multi-file DataFusion concurrency (> 8 active file scans), each partition
-            // already drives concurrent async S3/block-cache IO directly on its own scan thread;
-            // funneling 50 partitions through the shared prefetch FIFO queue adds head-of-line delay.
             && ACTIVE_V4_SCANS.load(Ordering::Relaxed) <= 8;
-        // Intentionally non-blocking on drop: if the scan aborts early or is cancelled,
-        // do not stall teardown waiting on an abandoned background S3 prefetch.
         let mut pending_prefetch: Option<(
             Vec<(usize, usize)>,
             PrefetchHandle<Result<Vec<Bytes>>>,
         )> = None;
 
-        // Persistent inline decompressor & scratch reused across ALL waves when `threads <= 1`.
         let mut inline_dec = Decompressor::new()
             .map_err(|e| VixError::Malformed(format!("v4 zstd dec: {e}")))?;
         let mut inline_scratch = Vec::with_capacity(512 * 1024);
@@ -2867,12 +2697,6 @@ impl VixDocsV4 {
                 None
             };
 
-            // 5a. Row-level pre-filter on pages in this wave that straddle `timestamp_filter`
-            //     or are not fully contained inside `column_bounds`, plus whole-page SIMD
-            //     `memmem` pre-filtering for pushed `str_predicates`. Runs in parallel across
-            //     worker threads, reuses prefetched bytes & decoded arrays for any filter column
-            //     also in `projection` (zero double IO / zero double decode!), and resolves exact
-            //     surviving row IDs BEFORE touching `source_v4`!
             let mut wave_sel_map: HashMap<usize, Vec<u32>> = HashMap::new();
             let mut wave_has_filter_sel = effective_selection_owned.is_some();
             let mut wave_filtered_pages: Vec<usize> = Vec::with_capacity(wave.len());
@@ -2900,7 +2724,6 @@ impl VixDocsV4 {
             if !filter_needed.is_empty() {
                 wave_has_filter_sel = true;
                 let mut f_ranges = Vec::new();
-                // Deduplicate `(page_idx, meta_col_idx)` across multiple bounds on the same column!
                 let mut f_keys: Vec<(usize, usize)> = Vec::new();
                 let mut f_seen: HashMap<(usize, usize), usize> = HashMap::new();
                 for &(p, needs_ts, ref needed_b, needs_str) in &filter_needed {
@@ -2956,8 +2779,6 @@ impl VixDocsV4 {
                     }
                 }
 
-                // Evaluate per-page predicates in parallel across worker threads and retain
-                // decoded arrays for any column also present in `proj_col_indices`!
                 let eval_filter_page = |p: usize,
                                         needs_ts: bool,
                                         needed_b: &[usize],
@@ -3212,8 +3033,6 @@ impl VixDocsV4 {
             }
             let mut wave_sel_in_map = !filter_needed.is_empty();
 
-            // 5a-ii. Optional caller-supplied page filter (e.g. `LateSourcePredicate`):
-            //        evaluated on surviving pages BEFORE non-filter projected columns and `_source`.
             let mut disable_page_filter = false;
             if let Some(pf) = page_filter.as_mut()
                 && !wave_filtered_pages.is_empty()
@@ -3354,11 +3173,6 @@ impl VixDocsV4 {
                                 .get(&(p, *cidx))
                                 .map(Bytes::as_ref)
                                 .unwrap_or(&[]);
-                            // Do NOT cache full-page decoded arrays in `predecoded_arrays` here:
-                            // a wide `match_all` across 7 string columns over a 32-page wave
-                            // would otherwise pin 32 x ~10 MiB = ~320 MiB/partition until the
-                            // wave finishes; compressed bytes remain in `prefetched_col_bytes`
-                            // for any surviving projected column.
                             match pf_rows {
                                 PfRows::Full(_) => decode_column_page_with_options(
                                     raw,
@@ -3412,7 +3226,6 @@ impl VixDocsV4 {
                     .map_err(|e| VixError::Malformed(format!("v4 pf batch: {e}")))?;
                     let decision = (pf.eval)(&narrow_batch)?;
                     drop(narrow_batch);
-                    // Release compressed bytes of filter-only (non-projected) columns immediately.
                     for pf_opt in &page_filter_cols {
                         if let Some((cidx, _, _)) = pf_opt
                             && !proj_col_set.contains(cidx)
@@ -3423,8 +3236,6 @@ impl VixDocsV4 {
                     let kept_pos = match decision {
                         VixV4PageFilterDecision::Keep(v) => v,
                         VixV4PageFilterDecision::Disable => {
-                            // Fail open for this page and all remaining pages in this wave, then
-                            // disable `page_filter` so subsequent waves skip filter-only IO/decode.
                             for &rem_p in &wave_filtered_pages[wfi..] {
                                 let rem_rc = self.shared.meta.zones[rem_p].row_count as usize;
                                 let rem_rows: Vec<u32> = if wave_has_filter_sel {
@@ -3500,9 +3311,6 @@ impl VixDocsV4 {
             }
 
             let active_wave = wave_filtered_pages.as_slice();
-            // When `opts.limit` is active and row-level selection exists in this wave, trim
-            // surviving row IDs to `limit - emitted_rows` BEFORE `fetch_wave_sources` so a
-            // filtered `LIMIT 50` never fetches `_source` micro-blocks for rows 50..8192!
             let mut trimmed_sel_owned: Option<HashMap<usize, Vec<u32>>> = None;
             let mut trimmed_wave_owned: Option<Vec<usize>> = None;
             if let Some(limit) = opts.limit
@@ -3541,7 +3349,6 @@ impl VixDocsV4 {
                 &sel_by_page
             };
 
-            // Launch NEXT wave's IO asynchronously right BEFORE CPU-decoding this wave!
             if let Some((nkeys, nranges)) = next_wave_prefetch {
                 let st = self.storage.clone();
                 let gap = opts.coalesce_gap_bytes;
@@ -3549,11 +3356,6 @@ impl VixDocsV4 {
                 pending_prefetch = Some((nkeys, h));
             }
 
-            // Bound `_source` compressed IO buffers even when a 32-page predicate-first wave has
-            // broad selectivity (50-100% surviving rows): sparse waves (`<= 1,024 / 2,048` rows)
-            // stay in 1 single sub-wave for 1-RTT point reads, while broad/unfiltered `_source`
-            // waves split into <= 4 MiB (max 8 pages) high-fanout / <= 12 MiB (max 16 pages) solo
-            // sub-waves so compressed `pread_vec` buffers are dropped between sub-waves.
             let eager_sel_limit: usize = if high_fanout { 1_024 } else { 2_048 };
             let sub_wave_spans: Vec<Range<usize>> = if !wants_source || active_wave.len() <= 2 {
                 vec![0..active_wave.len()]
@@ -3607,10 +3409,8 @@ impl VixDocsV4 {
 
             for sub_span in sub_wave_spans {
                 let sub_wave = &active_wave[sub_span];
-                // Collect ALL needed analytical column page byte ranges for this sub-wave -> ONE IO batch!
-                // Skip any `(page, col_idx)` already fetched/decoded during step 5a (zero double IO!).
                 let mut ranges = Vec::new();
-                let mut range_map: Vec<(usize, usize, usize)> = Vec::new(); // (wave_idx, proj_idx, range_idx)
+                let mut range_map: Vec<(usize, usize, usize)> = Vec::new();
                 let mut page_bytes: Vec<Vec<Option<Bytes>>> =
                     vec![vec![None; projection.len()]; sub_wave.len()];
                 for (wi, &p) in sub_wave.iter().enumerate() {
@@ -3634,10 +3434,6 @@ impl VixDocsV4 {
                     }
                 }
                 if !ranges.is_empty() {
-                    // Cap Step 5b non-filter projected column fetches to ~3 MiB (high fanout) /
-                    // ~6 MiB (solo) per `fetch_many` call so a narrow `str_filter_cols` (e.g. `level`)
-                    // paired with a wide projected column (`body`) cannot fire a 12-25 MiB wave into
-                    // the 256 MiB ByteGate when many pages survive filtering.
                     let step5b_cap: u64 = if ACTIVE_V4_SCANS.load(Ordering::Relaxed) > 8 {
                         3 * 1024 * 1024
                     } else {
@@ -3672,10 +3468,6 @@ impl VixDocsV4 {
                     }
                 }
 
-                // If `_source` is projected, fetch ONLY the micro-blocks covering this sub-wave's surviving rows!
-                // Compressed `_source` blocks are fetched in ONE coalesced IO batch per sub-wave, then
-                // decoded lazily per page (or in small bounded chunks) so uncompressed `_source`
-                // arrays (~14.5 MiB/page) never pile up across the whole wave.
                 let wave_source_bytes: Option<WaveSourceBytes> = if wants_source {
                     Some(self.fetch_wave_source_bytes(
                         sub_wave,
@@ -3689,7 +3481,6 @@ impl VixDocsV4 {
                     None
                 };
 
-                // Parallel decode of all pages in this sub-wave across worker threads!
                 let wave_len = sub_wave.len();
                 let decode_one_page = |wi: usize,
                                        p: usize,
@@ -3712,11 +3503,6 @@ impl VixDocsV4 {
                     } else {
                         let first = s[0] as usize;
                         let last = *s.last().unwrap() as usize;
-                        // Only use zero-copy full-page `Slice` when the contiguous selection
-                        // covers >25% of the page; sparse contiguous matches (e.g. a single
-                        // hit `s.len() == 1` on an 8,192-row `body` page) must use `Take(s)`
-                        // so we decode and retain only the matched rows instead of pinning a
-                        // 4 MiB string buffer per batch.
                         if last - first + 1 == s.len() && s.len().saturating_mul(4) > row_count {
                             if first == 0 && s.len() == row_count {
                                 RowExtract::Full(row_count)
@@ -3744,9 +3530,6 @@ impl VixDocsV4 {
                     RowExtract::Take(idx) => idx.len(),
                 };
 
-                // Share one Arrow null array per DataType across all AllNull/absent columns
-                // in this page. Wide logs routinely have >2,500 AllNull columns per page, so
-                // sharing cuts per-page Arrow null allocation by >1,000x.
                 let mut page_nulls: HashMap<DataType, ArrayRef> = HashMap::new();
                 let mut shared_null = |dt: &DataType| -> ArrayRef {
                     if let Some(arr) = page_nulls.get(dt) {
@@ -3883,8 +3666,6 @@ impl VixDocsV4 {
 
                 let mut batches_out: Vec<Option<RecordBatch>> = vec![None; wave_len];
                 if threads <= 1 || wave_len < 4 || (wants_source && high_fanout) {
-                    // Stream pages directly one-by-one so decoded `_source` (~14.5 MiB/page) is
-                    // immediately handed downstream and dropped before decoding the next page!
                     if wants_source && source_plain_dec.is_none() {
                         source_plain_dec = Some(
                             Decompressor::new()
@@ -3926,9 +3707,6 @@ impl VixDocsV4 {
                     }
                     continue;
                 } else if wants_source {
-                    // Low-concurrency multi-core `_source` scan: decode in small bounded parallel
-                    // chunks (<= 4 pages live at once, <= ~58 MiB peak instead of 32 pages = 464 MiB)
-                    // from the single coalesced `wave_source_bytes` IO fetch!
                     let decode_chunk = threads.clamp(1, 4);
                     let wsb_ref = wave_source_bytes.as_ref().unwrap();
                     let dec_ref = &decode_one_page;
@@ -4074,7 +3852,6 @@ impl VixDocsV4 {
                     })?;
                 }
 
-                // Emit batches in strict page order (and honor optional LIMIT).
                 for batch in batches_out.into_iter().flatten() {
                     if batch.num_rows() == 0 {
                         continue;
@@ -4107,7 +3884,6 @@ impl VixDocsV4 {
         opts: &VixV4ScanOptions,
     ) -> Result<WaveSourceBytes> {
         if has_sel {
-            // Point-read ONLY surviving rows via 64-row micro-blocks in ONE batch!
             let mut total_sel_rows = 0usize;
             for &p in wave {
                 total_sel_rows += sel_by_page.get(&p).map_or(0, Vec::len);
@@ -4142,8 +3918,6 @@ impl VixDocsV4 {
                 return Ok(WaveSourceBytes::Eager(out));
             }
 
-            // Broad selection (> `eager_sel_limit` rows across multiple pages): fetch all deduplicated
-            // micro-blocks in ONE coalesced IO batch, then decode `_source` lazily per page!
             if self.shared.meta.is_v2() {
                 let mut touched_stripes = Vec::new();
                 for &p in wave {
@@ -4218,7 +3992,6 @@ impl VixDocsV4 {
             return Ok(WaveSourceBytes::SelectedStreaming { blocks, page_reqs });
         }
 
-        // Full-page `_source` scan for this wave: batch-fetch all micro-blocks spanning `wave`!
         if self.shared.meta.is_v2() {
             let mut touched_stripes = Vec::new();
             for &p in wave {
@@ -4359,9 +4132,6 @@ impl VixDocsV4 {
                         &DataType::Utf8
                     }));
                 }
-                // Stream decoded rows micro-block by micro-block (64 rows at a time) directly
-                // into an Arrow builder so we never hold a full-page `Vec<String>` alongside
-                // the final `StringArray`/`StringViewArray` (cuts transient peak in half).
                 let mut str_builder = (!utf8_as_view)
                     .then(|| StringBuilder::with_capacity(reqs.len(), reqs.len().saturating_mul(256)));
                 let mut view_builder =
@@ -4503,9 +4273,6 @@ impl VixDocsV4 {
         }
     }
 
-    /// Zero-allocation contiguous row-range scan: full interior pages decode directly
-    /// and partial start/end boundary pages use zero-copy `Array::slice` (zero `Vec<u64>`
-    /// allocation and zero `arrow::compute::take`!).
     pub fn scan_row_range(
         &self,
         projection: &[&str],
@@ -4524,8 +4291,6 @@ impl VixDocsV4 {
         )
     }
 
-    /// Scan an arbitrary row range `[range.start..range.end)` with timestamp,
-    /// column-bound, AND whole-page SIMD `str_predicates` pre-filtering.
     #[allow(clippy::too_many_arguments)]
     pub fn scan_row_range_filtered_with_str_preds(
         &self,
@@ -4766,7 +4531,6 @@ impl VixDocsV4 {
         Ok(Some(all_candidates))
     }
 
-    /// Exact fixed-width `_timestamp` histogram for `column = needle`.
     #[allow(clippy::too_many_arguments)]
     pub fn eq_string_histogram(
         &self,
@@ -4915,7 +4679,6 @@ impl VixDocsV4 {
         Ok(Some(counts))
     }
 
-    /// Read one entire column into a single contiguous Arrow array (used by `VixReader`).
     pub fn read_column_all(&self, column: &str) -> Result<ArrayRef> {
         if column != SOURCE_COL_NAME && self.shared.meta.find_column(column).is_none() {
             return Err(VixError::ColumnNotFound(column.to_string()));
@@ -4956,7 +4719,6 @@ impl VixDocsV4 {
             .map_err(|e| VixError::Malformed(format!("v4 concat column {column}: {e}")))
     }
 
-    /// Read one column at the given sorted, unique `row_ids` (used by `VixReader`).
     pub fn read_column_rows(&self, column: &str, row_ids: &[u64]) -> Result<ArrayRef> {
         if column != SOURCE_COL_NAME && self.shared.meta.find_column(column).is_none() {
             return Err(VixError::ColumnNotFound(column.to_string()));
@@ -5003,9 +4765,6 @@ impl VixDocsV4 {
             .map_err(|e| VixError::Malformed(format!("v4 concat column rows {column}: {e}")))
     }
 
-    /// Read one column in dictionary form chunk-by-chunk (`(codes: UInt32Array, values: ArrayRef)`),
-    /// exposing native `DictUtf8`, `Constant`, and `AllNull` pages with zero string expansion,
-    /// and compact per-page deduplication for `Zstd1Utf8`/`Sparse` pages.
     pub fn read_column_dict_chunks(&self, column: &str) -> Result<Vec<(UInt32Array, ArrayRef)>> {
         if column == SOURCE_COL_NAME {
             let arr = self.read_column_all(column)?;
@@ -5060,13 +4819,6 @@ impl VixDocsV4 {
         Ok(out)
     }
 
-    /// Stream compact dictionary chunks over `[range.start..range.end)` for `VixReader`
-    /// aggregate fast paths (`SimpleTopN` / `MultiHistogram`).
-    ///
-    /// Fetches ONLY pages overlapping `range` in one batched `fetch_many`, decodes pages in
-    /// parallel across worker threads, and emits native `DictUtf8` / 1-entry `Constant` /
-    /// 0-entry `AllNull` / per-page deduplicated `Zstd1Utf8` dictionaries with ZERO fake
-    /// 8,192-code expansion!
     pub fn visit_dict_chunks_in_range(
         &self,
         column: &str,
@@ -5169,8 +4921,6 @@ impl VixDocsV4 {
             return Ok(());
         }
 
-        // Batch-fetch column pages (and optional _timestamp pages) in waves up to 64 pages
-        // (524k rows) so memory stays bounded while killing serial S3 RTTs.
         let threads = resolve_threads(0);
         let wave_pages = 64usize;
         let dtype = col_entry.dtype;
@@ -5330,8 +5080,6 @@ impl VixDocsV4 {
         Ok(())
     }
 
-    /// Hash one string column's values into a bloom-only sink directly from v4 pages:
-    /// `DictUtf8` pages hash each distinct dictionary entry once (zero string expansion!).
     pub fn hash_bloom_only_column(
         &self,
         field: &str,
@@ -5400,8 +5148,6 @@ impl VixDocsV4 {
     }
 }
 
-/// Returns `true` ONLY when every single row on the page is PROVABLY non-null and
-/// strictly inside `bound` (allowing zero row-level filtering work on that page).
 pub(super) fn page_fully_satisfies_bound(pm: &PageMeta, row_count: usize, bound: &ColumnBound) -> bool {
     if usize::from(pm.non_null_count) < row_count {
         return false;
@@ -5464,9 +5210,6 @@ pub(super) fn apply_column_bound_mask(
         mask.fill(false);
         return Ok(None);
     }
-    // Fast path for `DictUtf8`: test each distinct dict value once, then bit-check codes,
-    // and when the column is ALSO projected, zero-copy convert the decoded `DictPageView`
-    // directly into `StringViewArray` so Step 5b never decodes the page twice!
     if dtype == ColDType::Utf8 && codec == PageCodec::DictUtf8 {
         let view = decode_dict_utf8_view(raw, row_count, dec)?;
         let mut dict_ok = vec![false; view.dict_len()];
@@ -5517,7 +5260,6 @@ pub(super) fn apply_column_bound_mask(
     match dtype {
         ColDType::Int64 => {
             let a = arr.as_any().downcast_ref::<Int64Array>().unwrap();
-            // Hoist plain i64 bounds out of the 8,192-row hot loop for SIMD auto-vectorization!
             let fast_min: Option<Option<i64>> = match &bound.min {
                 None => Some(None),
                 Some((BoundValue::I64(b), true)) => Some(Some(*b)),
@@ -5670,8 +5412,6 @@ pub(super) fn apply_column_bound_mask(
         }
         ColDType::Float64 => {
             let a = arr.as_any().downcast_ref::<Float64Array>().unwrap();
-            // Hoist plain non-NaN f64 bounds out of the hot loop (IEEE-754 comparisons
-            // naturally yield false for NaN values, matching `cmp_num_vs_bound`).
             let fast_min: Option<Option<(f64, bool)>> = match &bound.min {
                 None => Some(None),
                 Some((BoundValue::F64(b), inc)) if !b.is_nan() => Some(Some((*b, *inc))),
@@ -5861,16 +5601,11 @@ fn resolve_threads(configured: usize) -> usize {
         let avail = std::thread::available_parallelism()
             .map_or(4, usize::from)
             .min(16);
-        // Dynamically divide CPU budget across concurrently active v4 file scans so 16-file
-        // parallel DataFusion scans converge to 1 inline thread/file (zero OS thread storm)
-        // while single-file scans still harness all cores!
         let active = ACTIVE_V4_SCANS.load(Ordering::Relaxed).max(1);
         (avail / active).max(1)
     }
 }
 
-/// Deduplicate a slice of a `StringViewArray` into compact dictionary `(codes, unique_values)`
-/// so repeated values inside a `Zstd1Utf8` or `Sparse` page never inflate distinct code count.
 fn dedup_string_array_slice(
     sa: &StringViewArray,
     clip: Range<usize>,
@@ -5902,11 +5637,6 @@ fn dedup_string_array_slice(
     )
 }
 
-/// Decode one v4 page slice `clip` directly into compact `(codes: UInt64Array, values: ArrayRef)`:
-/// - `AllNull`: 0 dictionary entries, all null codes
-/// - `Constant` (Utf8): 1 dictionary entry, all valid rows map to code 0 (zero string copy)
-/// - `DictUtf8`: native dictionary view with zero string expansion
-/// - `Zstd1Utf8` / `Sparse` (Utf8): compact per-page deduplication
 #[allow(clippy::too_many_arguments)]
 fn decode_page_dict_chunk(
     raw: &[u8],

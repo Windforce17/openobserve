@@ -251,9 +251,6 @@ impl BudgetReservation<'_> {
         }
     }
 
-    /// Incrementally release `delta` bytes as finished stream chunks drop their
-    /// decoded batches, waking waiting builds immediately instead of holding
-    /// the full claim reservation until the entire super-batch finishes.
     fn shrink(&mut self, delta: u64) {
         let release = delta.min(self.bytes);
         if release == 0 {
@@ -1208,13 +1205,7 @@ async fn process_claim(claim: &[SegmentMeta], node: &str) -> Result<BatchStats, 
         hour_start_micros: i64,
         expected_key: String,
         decoded_bytes: usize,
-        /// Working-set bytes reserved against BUILD_MEMORY_BUDGET during build.
-        /// For streaming core `.vix` builds this is the bounded streaming slice
-        /// working set (not the 50x union-padded blowup); for flat builds it
-        /// stays the padded size.
         build_bytes: usize,
-        /// True when the plan uses the streaming core builder (never
-        /// materializes a union-padded batch in RAM).
         streaming_core: bool,
     }
     let mut plans: Vec<BuildPlan> = Vec::new();
@@ -1252,11 +1243,6 @@ async fn process_claim(claim: &[SegmentMeta], node: &str) -> Result<BatchStats, 
                 planned_ext,
             )?;
             let build_bytes = if streaming_core {
-                // Input batches are already accounted in `claim_reservation`;
-                // streaming index-sort + page-streaming VixV4Writer hold at most
-                // `STREAMING_INFLIGHT_SLICES` (2 channel + 1 producer + 1 writer page)
-                // expanded 8,192-row union slices in flight. Account for wide-schema
-                // slice expansion from `chunk.padded_bytes` without over-charging tiny streams.
                 let chunk_rows: usize = chunk.batches.iter().map(RecordBatch::num_rows).sum();
                 streaming_core_build_bytes(chunk.decoded_bytes, chunk.padded_bytes, chunk_rows)
             } else {
@@ -1285,12 +1271,6 @@ async fn process_claim(claim: &[SegmentMeta], node: &str) -> Result<BatchStats, 
     drop(scratch_reservation);
     timings.plan_ms = plan_timer.finish();
 
-    // Upfront durable planned-key write (GC invariant): every output key is
-    // deterministic from `(stream, hour, source_ids, planned_format)` before
-    // building starts. Writing `l0_planned` here both fails fast on a lost
-    // lease (zero wasted build CPU) and unlocks pipelined per-file uploads the
-    // moment each stream chunk finishes building, avoiding peak payload
-    // accumulation and hiding upload latency behind build work.
     if !plans.is_empty() {
         let gone_set: std::collections::HashSet<i64> = gone.iter().copied().collect();
         let claim_ids: Vec<i64> = claim
@@ -1327,14 +1307,10 @@ async fn process_claim(claim: &[SegmentMeta], node: &str) -> Result<BatchStats, 
         }
     }
 
-    // Execute with LPT scheduling (largest chunks start first to eliminate tail
-    // stragglers) + `.buffer_unordered()` + pipelined per-file upload +
-    // incremental `claim_reservation` release on each completed plan.
     let build_timer = ObservedPhaseTimer::start("build");
     let (large, mut small): (Vec<BuildPlan>, Vec<BuildPlan>) = plans.into_iter().partition(|plan| {
         !plan.streaming_core && is_serial_oversized(plan.build_bytes, build_chunk_bytes)
     });
-    // Longest Processing Time first: start heaviest streams at t=0.
     small.sort_unstable_by(|a, b| {
         b.decoded_bytes
             .cmp(&a.decoded_bytes)
@@ -1384,7 +1360,6 @@ async fn process_claim(claim: &[SegmentMeta], node: &str) -> Result<BatchStats, 
     let mut rows: i64 = 0;
     let mut first_upload_started: Option<Instant> = None;
     let mut last_upload_finished: Option<Instant> = None;
-    // Separate upload pool so S3 PUTs never occupy a CPU `build_concurrency()` slot.
     let mut upload_tasks = futures::stream::FuturesUnordered::new();
 
     let record_upload = |upload_res: Result<(FileUploadTiming, u64), anyhow::Error>,
@@ -1460,7 +1435,6 @@ async fn process_claim(claim: &[SegmentMeta], node: &str) -> Result<BatchStats, 
     while let Some(upload_res) = upload_tasks.next().await {
         record_upload(upload_res, &mut timings, &mut last_upload_finished)?;
     }
-    // Deterministic commit ordering regardless of `.buffer_unordered()` finish order.
     files.sort_unstable_by(|a, b| a.key.cmp(&b.key));
     timings.build_wall_ms = build_timer.finish();
     timings.upload_wall_ms = match (first_upload_started, last_upload_finished) {
@@ -1902,10 +1876,6 @@ fn chunk_per_stream_hour_with_mode(
 
             acc.open_ids.push(id);
             let candidate_token = encode_exact_ids(&acc.open_ids);
-            // For streaming core `.vix` builds we never materialize a wide
-            // union-padded batch in RAM, so chunk on true decoded narrow bytes
-            // instead of letting 50x null-padding inflation shatter hot streams
-            // into 5-6 sliver L0 files per batch.
             let mut padding = acc.open_padding.delta(&batches);
             let use_narrow_cap = streaming_core_chunks && use_core_file_for_stream(acc.stream_type);
             let byte_cap_reached = acc.open_ids.len() > 1
@@ -2059,8 +2029,6 @@ static L0_UPLOAD_CONCURRENCY_SEM: std::sync::LazyLock<Arc<tokio::sync::Semaphore
         Arc::new(tokio::sync::Semaphore::new(concurrency))
     });
 
-/// Pipelined single-file upload gated by both the process-wide upload
-/// concurrency cap and the active-payload byte budget.
 async fn upload_built_file_bounded(
     built: BuiltL0File,
 ) -> Result<(FileUploadTiming, u64), anyhow::Error> {
@@ -2534,29 +2502,10 @@ async fn build_stream_files(
     })
 }
 
-/// Streaming narrow-batch index-sort builder for core `.vix` streams.
-///
-/// Instead of padding every narrow schema group to the 2,500-column union
-/// schema, concatenating a multi-GB batch, and running Arrow `take` across
-/// thousands of all-null columns, this path:
-/// 1. Keeps each schema group narrow (casting only its own columns that widened);
-/// 2. Builds a compact 16-byte-per-row `(ts, group_idx, row_idx)` sort index
-///    filtering degenerate `_timestamp <= 0` rows in one pass;
-/// 3. Sorts the index descending by `_timestamp` in milliseconds and splits
-///    hour boundaries on the sorted index;
-/// 4. Streams 8,192-row union slices via `take`/`interleave` (skipping all
-///    columns absent from the slice's active groups via O(1) shared null Arcs)
-///    directly into `core_writer::write_core_file_from_sorted_stream`.
 const STREAMING_SLICE_ROWS: usize = 8_192;
-/// Bounded channel depth between the narrow-slice producer and `VixV4Writer`.
-/// Matches `core_writer::write_core_file_from_sorted_batch_with_caps` (`2`) so
-/// at most 4 expanded union slices (2 queued + 1 producing + 1 encoding) are live.
 const STREAMING_SLICE_CHANNEL_CAP: usize = 2;
 const STREAMING_INFLIGHT_SLICES: usize = STREAMING_SLICE_CHANNEL_CAP + 2;
 
-/// Working-set reservation for one streaming core `.vix` L0 build against
-/// `BUILD_MEMORY_BUDGET`: covers both ordinary narrow build overhead and the
-/// bounded in-flight expanded union slices (`STREAMING_INFLIGHT_SLICES` x 8,192 rows).
 fn streaming_core_build_bytes(
     decoded_bytes: usize,
     padded_bytes: usize,
@@ -2576,10 +2525,7 @@ fn streaming_core_build_bytes(
         .max(1)
 }
 
-/// One narrow schema group whose own columns have already been cast to match
-/// `union` data types, with missing columns omitted (zero null-padding in RAM).
 struct NarrowGroup {
-    /// Columns in `union` order (`None` when this group does not carry the field).
     columns_by_union: Vec<Option<ArrayRef>>,
     narrow_bytes: usize,
 }
@@ -2633,8 +2579,6 @@ fn prepare_narrow_group(
     ))
 }
 
-/// Assemble one `slice.len()`-row `RecordBatch` in `union` schema order from
-/// narrow schema groups without materializing full-chunk union padding.
 fn assemble_sorted_slice(
     union: &SchemaRef,
     groups: &[NarrowGroup],
@@ -2679,7 +2623,6 @@ fn assemble_sorted_slice(
             }
         }
     } else {
-        // Track which narrow groups appear in this 8,192-row slice.
         let mut group_present = vec![false; groups.len()];
         let mut active_groups: Vec<usize> = Vec::new();
         for &(_, g, _) in slice {
@@ -2780,7 +2723,6 @@ async fn build_stream_files_core_streaming(
     } = group;
     let ctx = format!("{org}/{stream_type}/{stream}");
 
-    // Group narrow batches by schema without padding.
     let mut schema_groups: Vec<(SchemaRef, Vec<RecordBatch>)> = Vec::new();
     let mut group_index: HashMap<String, usize> = HashMap::new();
     for batch in batches {
@@ -2875,7 +2817,6 @@ async fn build_stream_files_core_streaming(
                     row_index.push((v, g_u32, r as u32));
                 }
             }
-            // Sort descending by `_timestamp` (v2/v4 stored order), deterministic tie-break.
             row_index.sort_unstable_by(|a, b| {
                 b.0.cmp(&a.0)
                     .then_with(|| a.1.cmp(&b.1))
@@ -2912,7 +2853,6 @@ async fn build_stream_files_core_streaming(
         });
     }
 
-    // Detect contiguous hour buckets directly on the sorted index (ascending hour order).
     let mut bucket_ranges: Vec<(i64, usize, usize)> = Vec::new();
     let mut start_idx = 0usize;
     let mut current_hour = row_index[0].0.div_euclid(HOUR_MICROS);
@@ -2945,7 +2885,6 @@ async fn build_stream_files_core_streaming(
         let rows = range_end - range_start;
         let max_ts = row_index[range_start].0;
         let min_ts = row_index[range_end - 1].0;
-        // Honest narrow decoded bytes (prorated by row count if multi-hour).
         let input_bytes = if rows == total_valid_rows {
             total_narrow_bytes
         } else {
@@ -2976,7 +2915,6 @@ async fn build_stream_files_core_streaming(
                     &prod_ctx,
                 )?;
                 if tx.blocking_send(batch).is_err() {
-                    // Writer exited early (its error is returned by the await below).
                     break;
                 }
             }
@@ -5776,17 +5714,11 @@ mod tests {
         assert!(gone.is_empty(), "an unsafe identity is not a 404");
     }
 
-    /// Verify that streaming narrow-batch index-sort produces exact descending
-    /// row order, widened types, null-filled missing columns, degenerate ts
-    /// drops, and a single deterministic `l0_h2_` `.vix` output without
-    /// union-padding shattering.
     #[tokio::test]
     async fn test_streaming_core_builder_wide_schema_interleaved_and_direct_key() {
         let _guard = setup().await;
         let hour = T0 + 20 * HOUR_MICROS;
         let mut batches = Vec::new();
-        // 12 narrow schemas (15 unique columns each -> ~180 union columns),
-        // interleaved timestamps, type flip on `code` (Int64 vs Utf8), plus 2 degenerate rows.
         for g in 0..12usize {
             let mut fields = vec![
                 ts_field(),
@@ -5808,7 +5740,7 @@ mod tests {
             let mut ts = Vec::with_capacity(n);
             for r in 0..n {
                 if g == 0 && r < 2 {
-                    ts.push(0); // degenerate timestamp dropped
+                    ts.push(0);
                 } else {
                     ts.push(hour + (r as i64) * 100 + g as i64);
                 }
@@ -5853,8 +5785,8 @@ mod tests {
             f.file.key
         );
         assert_eq!(f.file.meta.records, (12 * 40 - 2) as i64);
-        assert_eq!(f.file.meta.min_ts, hour + 1); // g=1, r=0
-        assert_eq!(f.file.meta.max_ts, hour + 39 * 100 + 11); // g=11, r=39
+        assert_eq!(f.file.meta.min_ts, hour + 1);
+        assert_eq!(f.file.meta.max_ts, hour + 39 * 100 + 11);
         assert!(f.file.meta.original_size > 0);
         assert!(f.file.meta.compressed_size > 0);
         let payload_len = f
@@ -5867,18 +5799,14 @@ mod tests {
     #[test]
     fn test_streaming_core_build_bytes_accounts_for_wide_inflight_slices() {
         const MIB: usize = 1024 * 1024;
-        // Narrow 44 MiB stream (524,288 rows): stays bounded at decoded/2 (~22 MiB).
         assert_eq!(
             streaming_core_build_bytes(44 * MIB, 44 * MIB, 524_288),
             22 * MIB
         );
-        // Tiny stream (100 KiB decoded, 200 KiB padded, 1,000 rows): no over-charge.
         assert_eq!(
             streaming_core_build_bytes(100 * 1024, 200 * 1024, 1_000),
             200 * 1024
         );
-        // Wide interleaved stream (44 MiB narrow -> 4 GiB padded across 524,288 rows):
-        // reserves 4 in-flight 8,192-row expanded slices (256 MiB) instead of 22 MiB.
         assert_eq!(
             streaming_core_build_bytes(44 * MIB, 4 * 1024 * MIB, 524_288),
             256 * MIB

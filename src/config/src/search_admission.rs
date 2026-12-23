@@ -32,12 +32,10 @@ const UNPRESSURED_MAX_WAIT: Duration = Duration::from_millis(500);
 const PRESSURE_POLL: Duration = Duration::from_millis(25);
 
 pub(crate) fn node_capacity(cpu_num: usize) -> u32 {
-    // One unit per two configured CPUs, bounded to [1, 8] (16-core -> 8, 2-core -> 1).
     (cpu_num / 2).clamp(1, 8) as u32
 }
 
 pub(crate) fn max_query_weight(capacity: u32) -> u32 {
-    // Never let a single heavy query monopolize every slot on a multi-slot node.
     if capacity >= 8 {
         capacity / 4
     } else {
@@ -127,10 +125,6 @@ impl Admission {
         }
         HEAVY.queued.inc();
         let waiting = Waiting(Instant::now());
-        // Keep the same pinned acquire future across the wait window so FIFO
-        // ordering is preserved: under healthy RSS fail open after
-        // UNPRESSURED_MAX_WAIT (500ms), but if RSS pressure rises before or
-        // during the wait, hold back up to the full `max_wait` (5s).
         let acquire = async {
             let _turn = self.turn.lock().await;
             let permit = self
@@ -257,7 +251,6 @@ mod tests {
         assert_eq!(files(LIGHT_FILE_LIMIT).weight(8), 0);
         assert_eq!(files(LIGHT_FILE_LIMIT + 1).weight(8), 1);
         assert_eq!(files(LIGHT_FILE_LIMIT * 2).weight(8), 2);
-        // Single heavy queries are capped so they never monopolize all slots.
         assert_eq!(files(1300).weight(8), 2);
         assert_eq!(files(19_761).weight(8), 2);
         assert_eq!(files(usize::MAX).weight(8), 2);
@@ -342,8 +335,6 @@ mod tests {
 
     #[tokio::test]
     async fn fifo_prevents_small_heavy_from_overtaking() {
-        // cap=4 => max_query_weight=2. Hold 3 units (2 + 1) leaving 1 free:
-        // a weight-2 waiter must block and prevent a weight-1 waiter behind it from overtaking.
         let gate = Admission::new(4);
         let held_a = enter(&gate, LIGHT_FILE_LIMIT * 2).await;
         let held_b = enter(&gate, LIGHT_FILE_LIMIT + 1).await;
@@ -356,7 +347,6 @@ mod tests {
         drop(held_a);
         let first = first.await;
         assert!(first._permit.is_some());
-        // With held_b (1) + first (2) = 3 held, 1 unit remains for second (1).
         drop(second.await);
         drop((first, held_b));
         assert_eq!(gate.available(), 4);
@@ -475,10 +465,7 @@ mod tests {
     async fn multi_heavy_queries_run_concurrently_without_monopoly_or_5s_stall() {
         let gate = Arc::new(Admission::new(node_capacity(16)));
         assert_eq!(gate.capacity, 8);
-        // Warm global LazyLock metrics registry before timing.
         drop(gate.enter(files(19_761), MAX_WAIT, || false).await);
-        // 4 concurrent 19,761-file queries (22:15 forge-server shape) must all
-        // admit immediately with permits and zero wait.
         let start = Instant::now();
         let mut held = Vec::new();
         for _ in 0..4 {
@@ -489,8 +476,6 @@ mod tests {
         assert_eq!(gate.available(), 0);
         assert!(start.elapsed() < Duration::from_millis(100));
 
-        // A 5th heavy query while RSS is healthy must fail open within
-        // UNPRESSURED_MAX_WAIT (500ms) instead of stalling for 5s.
         let overflow_start = Instant::now();
         let overflow = gate.enter(files(19_761), MAX_WAIT, || false).await;
         let overflow_elapsed = overflow_start.elapsed();
@@ -569,11 +554,8 @@ mod tests {
             .enable_time()
             .build()
             .unwrap();
-        // Simulate 11 concurrent 19,761-file queries (peak 22:19 forge-server burst),
-        // each holding the follower for 1.5s under healthy RSS (pressured=false).
         let hold = Duration::from_millis(1500);
         rt.block_on(async {
-            // Legacy simulation: cap=4, single query takes all 4 permits, max_wait=5s.
             let legacy_gate = Arc::new(Semaphore::new(4));
             let legacy_turn = Arc::new(Mutex::new(()));
             let mut legacy_waits = Vec::new();
@@ -599,7 +581,6 @@ mod tests {
             }
             let legacy_wall = legacy_start.elapsed();
 
-            // New admission: cap=8 (16-core), weight=2 (4 concurrent), unpressured cap=500ms.
             let new_gate = Arc::new(Admission::new(node_capacity(16)));
             let mut new_waits = Vec::new();
             let new_start = Instant::now();

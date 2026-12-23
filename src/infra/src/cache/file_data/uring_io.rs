@@ -1,20 +1,6 @@
 // Copyright 2026 OpenObserve Inc.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! High-queue-depth local disk range reader: bounded LRU file-descriptor cache
-//! + Linux `io_uring` batched reads (`IORING_OP_READ`, QD up to 128 per submit).
-//!
-//! Eliminates two major local-cache bottlenecks in `block.rs`:
-//! 1. Per-read `open(2)` + `close(2)` VFS path resolution & dentry lock contention.
-//! 2. QD=1 synchronous `pread(2)` loops that starve 16,000-IOPS gp3 EBS and NVMe SSDs.
-//!
-//! Safety & compatibility:
-//! - Cached FDs are explicitly invalidated on `unlink_later` before `remove_file`,
-//!   preserving `block.rs`'s eviction invariant (a successor's recreated file never
-//!   inherits a stale descriptor, and unlinked inodes free space promptly).
-//! - If `io_uring_setup` is unavailable or blocked by container seccomp, each thread
-//!   transparently falls back to `pread` over the cached FD without error.
-
 use std::{
     alloc::{Layout, alloc_zeroed, dealloc},
     fs::File,
@@ -37,16 +23,11 @@ pub(crate) const DIRECT_IO_ALIGN: usize = 4_096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PageCacheMode {
-    /// Ordinary buffered I/O (OS page cache retained).
     Buffered,
-    /// Opened with `O_DIRECT` (Linux): 4 KiB-aligned reads/writes bypass OS page cache.
     DirectIo,
-    /// `O_DIRECT` was requested but rejected by the filesystem (e.g. `tmpfs`): use
-    /// `POSIX_FADV_RANDOM` + post-I/O `POSIX_FADV_DONTNEED` to avoid pinning page cache.
     DontNeed,
 }
 
-/// A cached file descriptor paired with its active page-cache bypass mode.
 pub(crate) struct CachedFile {
     file: File,
     mode: PageCacheMode,
@@ -60,7 +41,6 @@ impl CachedFile {
     }
 }
 
-/// Heap buffer aligned to [`DIRECT_IO_ALIGN`] (4 KiB), compatible with `Bytes::from_owner`.
 pub(crate) struct AlignedBuf {
     ptr: NonNull<u8>,
     len: usize,
@@ -123,9 +103,6 @@ impl AlignedBuf {
         }
     }
 
-    /// Extract `[start..end]` as `Bytes`: zero-copy when the alignment slack is bounded and
-    /// the requested slice is at least one page, or compact copy for tiny sub-page reads so
-    /// callers never pin an 8 KiB aligned allocation behind a tiny slice.
     fn into_bytes_slice(self, start: usize, end: usize) -> Bytes {
         let req_len = end.saturating_sub(start);
         if req_len == 0 {
@@ -254,8 +231,6 @@ fn open_file_with_mode(path: &Path, direct_io: bool) -> io::Result<CachedFile> {
                 });
             }
             Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
-                // Filesystems without `O_DIRECT` (e.g. `tmpfs`): fall back cleanly to
-                // buffered I/O with kernel readahead disabled + post-read DONTNEED.
                 let file = File::open(path)?;
                 advise_random(&file);
                 return Ok(CachedFile {
@@ -294,7 +269,6 @@ pub(crate) fn flush_and_drop_page_cache(file: &File, spans: &[(u64, usize)]) {
         return;
     }
     let fd = file.as_raw_fd();
-    // Pass 1: kick off async writeback for all spans together so EBS/NVMe batches them.
     for &(offset, len) in spans {
         if len == 0 {
             continue;
@@ -308,7 +282,6 @@ pub(crate) fn flush_and_drop_page_cache(file: &File, spans: &[(u64, usize)]) {
             libc::sync_file_range(fd, off, n, libc::SYNC_FILE_RANGE_WRITE);
         }
     }
-    // Pass 2: wait for each span to become clean, then evict its pages from the page cache.
     let align = DIRECT_IO_ALIGN as u64;
     for &(offset, len) in spans {
         if len == 0 {
@@ -381,23 +354,14 @@ fn advise_dontneed_span(fd: std::os::fd::RawFd, offset: u64, len: u64) {
     }
 }
 
-/// Drop any cached descriptor for `path` (called when evicting/unlinking a block-cache file).
 pub(crate) fn invalidate_fd(path: &Path) {
     FD_POOL.invalidate(path);
 }
 
-/// Open `path` through the bounded LRU FD cache.
 pub(crate) fn open_cached(path: &Path, direct_io: bool) -> io::Result<Arc<CachedFile>> {
     FD_POOL.get_or_open(path, direct_io)
 }
 
-/// Read many `(offset..end)` ranges from `file` in parallel using Linux `io_uring`
-/// when available (and `ranges.len() >= 2`), falling back cleanly to `pread` otherwise.
-///
-/// When `file` was opened with `O_DIRECT`, every range is expanded to 4 KiB-aligned bounds
-/// into a 4 KiB-aligned buffer and sliced back to the exact requested bytes (zero-copy for
-/// page-sized+ reads). When running in `DontNeed` mode, read spans are evicted from the OS
-/// page cache immediately after reading.
 pub(crate) fn read_ranges_batched(
     cached: &CachedFile,
     ranges: &[Range<u64>],
@@ -531,18 +495,27 @@ fn submit_uring_read_batch<T>(
     const RING_ENTRIES: u32 = 256;
     const BATCH_LIMIT: usize = 128;
 
+    enum ThreadRing {
+        Uninit,
+        Ready(IoUring),
+        Unavailable,
+    }
+
     thread_local! {
-        // Lazily initialized once per worker thread; `Some(None)` caches permanent
-        // unavailability (e.g. seccomp EPERM) so we never retry `io_uring_setup`.
-        static THREAD_RING: RefCell<Option<Option<IoUring>>> = const { RefCell::new(None) };
+        static THREAD_RING: RefCell<ThreadRing> = const { RefCell::new(ThreadRing::Uninit) };
     }
 
     THREAD_RING.with(|cell| {
         let mut guard = cell.borrow_mut();
-        if guard.is_none() {
-            *guard = Some(IoUring::new(RING_ENTRIES).ok());
+        if matches!(*guard, ThreadRing::Uninit) {
+            *guard = match IoUring::new(RING_ENTRIES) {
+                Ok(ring) => ThreadRing::Ready(ring),
+                Err(_) => ThreadRing::Unavailable,
+            };
         }
-        let ring = guard.as_mut()?.as_mut()?;
+        let ThreadRing::Ready(ring) = &mut *guard else {
+            return None;
+        };
 
         let raw_fd = file.as_raw_fd();
         let mut offset_idx = 0usize;
@@ -595,7 +568,7 @@ fn submit_uring_read_batch<T>(
                 }
                 if let Some(err) = submit_err {
                     let _ = ring.completion().count();
-                    *guard = Some(None);
+                    *guard = ThreadRing::Unavailable;
                     return Some(Err(err));
                 }
                 let mut reaped = 0usize;
@@ -630,7 +603,7 @@ fn submit_uring_read_batch<T>(
                                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                                     Err(e) => {
                                         let _ = ring.completion().count();
-                                        *guard = Some(None);
+                                        *guard = ThreadRing::Unavailable;
                                         return Some(Err(e));
                                     }
                                 }
@@ -696,7 +669,6 @@ fn fill_direct_exact_pread(
 ) -> io::Result<()> {
     use std::os::unix::fs::FileExt;
     while done < req_end {
-        // Keep every `O_DIRECT` retry aligned to `DIRECT_IO_ALIGN` (4 KiB).
         let retry_pos = done & !(DIRECT_IO_ALIGN - 1);
         match file.read_at(&mut buf[retry_pos..], aligned_start + retry_pos as u64) {
             Ok(0) => {
@@ -834,14 +806,10 @@ mod tests {
 
         for direct_io in [false, true] {
             let cached = open_cached(f.path(), direct_io).unwrap();
-            // Mix valid ranges and past-EOF ranges in one io_uring batch: must error cleanly
-            // (UnexpectedEof on short read tail) AFTER reaping every CQE!
             let bad_ranges = vec![0..4096, 65_536..69_632, 4096..8192, 8192..12_288];
             let err = read_ranges_batched(&cached, &bad_ranges);
             assert!(err.is_err());
 
-            // Subsequent healthy batched read on the SAME thread must return exact bytes
-            // (proving zero stale CQEs remained in the thread-local ring).
             let good_ranges = vec![0..4096, 8192..12_288, 32_768..40_960, 61_440..65_536];
             let bufs = read_ranges_batched(&cached, &good_ranges).unwrap();
             for (r, b) in good_ranges.iter().zip(&bufs) {
@@ -854,24 +822,20 @@ mod tests {
     #[test]
     fn direct_io_handles_unaligned_eof_and_subpage_reads() {
         let mut f = tempfile::NamedTempFile::new().unwrap();
-        // Non-4 KiB-aligned file length (10,003 bytes) exercises short O_DIRECT EOF reads.
         let data: Vec<u8> = (0..10_003u32).map(|i| (i.wrapping_mul(13) & 0xFF) as u8).collect();
         f.write_all(&data).unwrap();
         f.flush().unwrap();
 
         let cached = open_cached(f.path(), true).unwrap();
-        // Single range (pread path) touching unaligned EOF:
         let single = read_ranges_batched(&cached, &[9_000..10_003]).unwrap();
         assert_eq!(single[0].as_ref(), &data[9_000..10_003]);
 
-        // Multi-range (io_uring path) mixing subpage, cross-page, and unaligned EOF:
         let ranges = vec![0..17, 4_090..4_110, 8_192..10_003, 9_999..10_003, 500..500];
         let bufs = read_ranges_batched(&cached, &ranges).unwrap();
         for (r, b) in ranges.iter().zip(&bufs) {
             assert_eq!(b.as_ref(), &data[r.start as usize..r.end as usize]);
         }
 
-        // Straddling past EOF must still fail with UnexpectedEof:
         let err = read_ranges_batched(&cached, &[0..16, 9_990..10_010]);
         assert!(err.is_err());
         invalidate_fd(f.path());
@@ -893,7 +857,6 @@ mod tests {
             .map(|p| tempfile::tempdir_in(p).unwrap())
             .unwrap_or_else(|| tempfile::tempdir().unwrap());
         let path = dir.path().join("direct_mincore_test.bin");
-        // 256 KiB + 333-byte unaligned EOF tail
         let total_len = 256 * 1024 + 333;
         let data: Vec<u8> = (0..total_len as u32)
             .map(|i| (i.wrapping_mul(29) ^ (i >> 8)) as u8)
@@ -917,8 +880,6 @@ mod tests {
                 "fixture file must start with 0 resident pages before O_DIRECT reads"
             );
         }
-        // Exercise both single-range (`pread`) and multi-range (`io_uring`) paths across
-        // 64 KiB aligned blocks, sub-page unaligned windows, and the unaligned EOF tail.
         let single = read_ranges_batched(&cached, &[65_536..131_072]).unwrap();
         assert_eq!(single[0].as_ref(), &data[65_536..131_072]);
         let ranges = vec![

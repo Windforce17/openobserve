@@ -62,7 +62,6 @@ const FILE_LIST_POST_PARTITION_DAYS: i64 = 7;
 /// The cap only bounds the size of one bind message (8 bytes per id).
 const QUERY_BY_IDS_BATCH_SIZE: usize = 50_000;
 
-/// Batch chunk size for UNNEST-based bulk DML statements on `file_list` / `file_list_deleted`.
 const UNNEST_BATCH_SIZE: usize = 500;
 
 const INSERT_FILE_LIST_UNNEST_SQL: &str = r#"
@@ -200,9 +199,6 @@ impl super::FileList for PostgresFileList {
         }
         let pool = CLIENT.clone();
 
-        // Parse and group by `date` once before opening the transaction so each
-        // statement prunes to a single daily partition and uses a single static
-        // UNNEST prepared statement instead of dynamic OR chains.
         // BTreeMap + per-date sort guarantees deterministic cross-partition lock order.
         let mut by_date_id: BTreeMap<String, Vec<(i64, i64, i64)>> = BTreeMap::new();
         let mut by_date_key: BTreeMap<String, Vec<(String, String, i64, i64)>> = BTreeMap::new();
@@ -1402,9 +1398,6 @@ ORDER BY date DESC, bloom_ver LIMIT $3;
                 let max_ts_upper_bound =
                     super::calculate_max_ts_upper_bound(time_end, stream_type);
                 let (date_from, date_to) = derive_date_range(time_start, time_end);
-                // Only `l0_` rows carry segment-WAL provenance; suppress filenames for
-                // merged historical rows so multi-day queries overlapping a few unbuilt
-                // segments do not ship tens of thousands of unused strings over Postgres.
                 let query = "SELECT id, CASE WHEN file LIKE 'l0_%' THEN file ELSE '' END AS file, records, original_size, bloom_ver FROM file_list WHERE stream = $1 AND max_ts >= $2 AND max_ts <= $3 AND min_ts < $4 AND date >= $5 AND date < $6;";
                 record_pool(Backend::Postgres, pool.size(), pool.num_idle());
                 let mut connection = {
@@ -1550,18 +1543,6 @@ ORDER BY date DESC, bloom_ver LIMIT $3;
         DB_QUERY_NUMS
             .with_label_values(&["select", "file_list_deleted"])
             .inc();
-        // Single atomic autocommit statement:
-        // - `FOR UPDATE SKIP LOCKED` partitions batches across concurrent compactors
-        //   without a cluster-wide advisory lock and without opening/rolling back
-        //   transactions on empty polls.
-        // - Staged sidecar rows (`index_file = true AND index_generation > 0`) are
-        //   atomically disarmed into irrevocable exact `.vxi` tombstones under the
-        //   same row lock that `publish_index_generation` competes for.
-        // - Any invalid staged sidecar (`index_file = true AND index_generation <> 0`
-        //   that is not a positive-generation `.vix`) evaluates to `NULL` for the
-        //   `NOT NULL` column `file`, forcing PostgreSQL to abort and roll back the
-        //   entire single-statement update atomically so no valid rows in the batch
-        //   have `created_at` bumped or sidecars disarmed.
         #[derive(sqlx::FromRow)]
         struct ClaimedDeletedRow {
             id: i64,
@@ -2008,11 +1989,6 @@ DO UPDATE SET
         DB_QUERY_NUMS
             .with_label_values(&["insert", "file_list_jobs"])
             .inc();
-        // Single autocommit statement when inserting or resurrecting an unowned
-        // DONE row. Only falls back to a lookup when the row was already
-        // Pending or intercepted by the BEFORE INSERT mixed-version trigger.
-        // Retry once if a concurrent `clean_done_jobs` deletes the row in the
-        // window between an un-returned INSERT and the fallback SELECT.
         for attempt in 0..2 {
             let returned_id: Option<i64> = match sqlx::query_scalar(
                 // A trigger that collides with an owned merge or dump must survive

@@ -104,8 +104,6 @@ pub enum ClaimOrder {
     LateOldestFirst,
 }
 
-/// Lightweight projection for querier-side segment prefetching: avoids
-/// transferring and JSON-decoding `streams` / `stream_ranges` on every poll.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct SegmentPrefetchMeta {
     pub id: i64,
@@ -1072,9 +1070,6 @@ CREATE TABLE IF NOT EXISTS wal_segments
 
     const UNBUILT_PREFETCH_INDEX: &str = "wal_segments_unbuilt_id_idx";
 
-    /// Tune `wal_segments` for high-churn status/lease updates: lower fillfactor
-    /// preserves HOT update headroom, and aggressive autovacuum matches
-    /// `file_list_jobs` / `file_list_deleted`.
     async fn apply_table_tuning(pool: &sqlx::Pool<sqlx::Postgres>) {
         let reloptions: Option<String> = sqlx::query_scalar(
             "SELECT array_to_string(reloptions, ',') FROM pg_class \
@@ -1106,12 +1101,7 @@ CREATE TABLE IF NOT EXISTS wal_segments
         }
     }
 
-    /// Build the partial covering index for `list_unbuilt_prefetch_after`
-    /// concurrently so rolling boots never take a write-blocking SHARE lock.
-    /// Missing this index only falls back to existing indexes, so concurrent
-    /// creation races are logged and ignored rather than failing boot.
     async fn ensure_unbuilt_prefetch_index(pool: &sqlx::Pool<sqlx::Postgres>) {
-        // Fast path: index already exists and is valid — no lock needed.
         let fast_valid: Option<bool> = match sqlx::query_scalar(
             "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)",
         )
@@ -3469,7 +3459,6 @@ LIMIT $6;"#
         let id3 = add(&seg("node-pf", 3, T0, T0 + 1000, &["o/logs/s"]))
             .await
             .unwrap();
-        // Claim newest two (id3, id2); release id3 back to Pending and mark id2 Built
         let _ = claim_pending("pf-b", 2, 60).await.unwrap();
         assert_eq!(release_claims(&[id3], "pf-b").await.unwrap(), 1);
         assert_eq!(mark_built(&[id2], "pf-b").await.unwrap(), 1);
@@ -3487,7 +3476,6 @@ LIMIT $6;"#
             vec![id1, id3],
             "Built row id2 must be skipped while Pending/Building rows remain"
         );
-        // after_id and limit respected
         let paged = list_unbuilt_prefetch_after(id1, 1).await.unwrap();
         assert_eq!(paged.len(), 1);
         assert_eq!(paged[0].id, id3);

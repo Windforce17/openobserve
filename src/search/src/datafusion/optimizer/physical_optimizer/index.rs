@@ -587,8 +587,6 @@ fn is_expr_valid_for_index(expr: &Arc<dyn PhysicalExpr>, index_fields: &IndexFie
         // null values from _source and key terms) — same coverage
         return is_column(expr.arg()) && index_fields.contains_key(get_column_name(expr.arg()));
     } else if let Some(expr) = expr.downcast_ref::<NotExpr>() {
-        // Never negate any subtree containing a superset-only LIKE: inverting a
-        // superset yields a subset and would drop matching rows.
         if expr_contains_superset_like(expr.arg(), index_fields) {
             return false;
         }
@@ -1130,8 +1128,6 @@ mod tests {
                 true,
                 Some(Condition::Prefix("name".to_string(), "err".to_string())),
             ),
-            // Suffix/interior/underscore/escaped LIKE with >=3-char literal segment
-            // extracts as Condition::Like (superset-only, DataFusion filter retained).
             (
                 like(false, false, "name", "%err"),
                 true,
@@ -1161,11 +1157,9 @@ mod tests {
                     "%foo\\%bar%".to_string(),
                 )),
             ),
-            // Patterns whose literal segments have no >=3-char token stay fail-open.
             (like(false, false, "name", "%a%b%"), false, None),
             (like(false, false, "name", "%a_b%"), false, None),
             (like(false, false, "name", "%a\\%b%"), false, None),
-            // Never invert a superset LIKE directly or nested inside NOT(...)
             (
                 not(like(false, false, "name", "%sub_1UcJ%")),
                 false,
@@ -1551,8 +1545,6 @@ mod tests {
             assert_eq!(index_condition.lock().clone(), expected, "sql: {sql}");
         }
 
-        // Verify `ok = false` removes `FilterExec` when filter removal is
-        // enabled (exact positive boolean probe, `can_remove_filter() == true`).
         for sql in [
             "SELECT name FROM t WHERE ok = false",
             "SELECT name FROM t WHERE ok != true",

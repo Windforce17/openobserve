@@ -115,7 +115,6 @@ pub async fn init() -> Result<(), anyhow::Error> {
     // same reason: every node reads schema_fields when it loads a stream
     // schema, whether or not ZO_SCHEMA_FIELD_REGISTRY is on
     schema::fields::create_table().await?;
-    file_list::local_cache_gc().await?;
     if cfg.common.meta_store == "postgres" {
         file_list::postgres::spawn_maintenance_task().await?;
     }

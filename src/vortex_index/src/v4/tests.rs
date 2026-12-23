@@ -24,7 +24,6 @@ use crate::{
     writer::{SOURCE_COL_NAME, TIMESTAMP_COL_NAME},
 };
 
-/// Counting range source to prove 1-RTT fat-tail open & bounded ranged IO.
 struct CountingRangeSource {
     data: Bytes,
     fetches: AtomicUsize,
@@ -168,13 +167,13 @@ fn sample_batch(n: usize, base_ts: i64, include_extra_col: bool) -> (RecordBatch
 
 #[test]
 fn v4_roundtrip_all_codecs_ranged_1rtt_simd_and_dict_agg() {
-    let n = 20_000usize; // 3 pages (8192 + 8192 + 3616), 313 source micro-blocks
+    let n = 20_000usize;
     let (batch, sources) = sample_batch(n, 1_796_085_600_000_000, false);
 
     let opts = VixV4WriteOptions {
         page_rows: 8192,
         source_block_rows: 64,
-        stripe_pages: 2, // force 2 stripes to verify multi-stripe dict + stripe splitting!
+        stripe_pages: 2,
         ..Default::default()
     };
     let mut writer = VixV4Writer::new(&batch.schema(), opts, false).unwrap();
@@ -186,14 +185,12 @@ fn v4_roundtrip_all_codecs_ranged_1rtt_simd_and_dict_agg() {
     let bytes = Bytes::from(finished.output.to_bytes().unwrap());
     let src = CountingRangeSource::new(bytes);
 
-    // 1. Verify 1-RTT fat-tail open!
     let docs = VixDocsV4::open_ranged(Arc::clone(&src) as Arc<dyn VixRangeSource>).unwrap();
     assert_eq!(src.fetches(), 1, "v4 open_ranged must finish in 1 RTT!");
     assert_eq!(docs.row_count(), n as u64);
     assert_eq!(docs.meta().stripes.len(), 2);
     assert_eq!(docs.page_count(), 3);
 
-    // 2. Verify exact row-by-row roundtrip across all columns + `_source`!
     let proj = [
         TIMESTAMP_COL_NAME,
         "status",
@@ -251,7 +248,6 @@ fn v4_roundtrip_all_codecs_ranged_1rtt_simd_and_dict_agg() {
         }
     }
 
-    // 3. Verify random scattered point reads via 64-row `source_v4` micro-blocks!
     let pt_ids: Vec<u64> = vec![0, 63, 64, 500, 8191, 8192, 16384, 19999];
     let pt_rows = docs
         .read_source_rows(&pt_ids, &VixV4ScanOptions::default())
@@ -261,7 +257,6 @@ fn v4_roundtrip_all_codecs_ranged_1rtt_simd_and_dict_agg() {
         assert_eq!(got, &sources[id as usize]);
     }
 
-    // 4. Verify whole-page SIMD substring pre-filter (`str_match` without Arrow construction)!
     let hits = docs
         .eval_str_predicate_rows(
             &VixV4StrPredicate::substring("body", "NEEDLE_TOKEN_ALPHA", false),
@@ -273,7 +268,6 @@ fn v4_roundtrip_all_codecs_ranged_1rtt_simd_and_dict_agg() {
     let expected_hits: Vec<u64> = (0..n as u64).filter(|&i| i % 500 == 123).collect();
     assert_eq!(hits, expected_hits);
 
-    // Case-insensitive match
     let hits_ci = docs
         .eval_str_predicate_rows(
             &VixV4StrPredicate::substring("body", "needle_token_alpha", true),
@@ -284,14 +278,12 @@ fn v4_roundtrip_all_codecs_ranged_1rtt_simd_and_dict_agg() {
         .unwrap();
     assert_eq!(hits_ci, expected_hits);
 
-    // 5. Verify direct dictionary-domain GROUP BY without string expansion!
     let groups = docs
         .group_count_utf8("route_id", None, 0..docs.page_count(), &VixV4ScanOptions::default())
         .unwrap();
     assert_eq!(groups.len(), 16);
     assert_eq!(groups.values().sum::<u64>(), n as u64);
 
-    // 6. Verify file-level & page-level bound pruning (zero IO when pruned!).
     let impossible_bound = ColumnBound {
         column: "status".into(),
         min: Some((BoundValue::I64(600), true)),
@@ -339,7 +331,6 @@ fn v4_zero_decode_passthrough_merge_with_schema_widening() {
     assert_eq!(merged.stripe_count, 2);
 
     let dm = VixDocsV4::open(Bytes::from(merged.output.to_bytes().unwrap())).unwrap();
-    // Verify `_source` across both merged stripes (each stripe has its own 64 KiB dict!).
     let check_ids = vec![0u64, 8999, 9000, 15999];
     let got_src = dm
         .read_source_rows(&check_ids, &VixV4ScanOptions::default())
@@ -349,7 +340,6 @@ fn v4_zero_decode_passthrough_merge_with_schema_widening() {
     assert_eq!(got_src[2], s2[0]);
     assert_eq!(got_src[3], s2[6999]);
 
-    // Verify schema-widened `extra_dyn` is NULL for input 1 rows and exact for input 2 rows!
     let mut non_null_dyn = 0usize;
     let mut total_dyn = 0usize;
     dm.scan_page_range(
@@ -381,7 +371,6 @@ fn vix_docs_transparent_v4_dispatch_and_early_stop_plist_cursor() {
     let finished = writer.finish().unwrap();
     let bytes = Bytes::from(finished.output.to_bytes().unwrap());
 
-    // 1. Open through unified `VixDocs` facade (both in-memory and ranged) -> detects v4 automatically!
     let docs = crate::docs::VixDocs::open(bytes.clone()).unwrap();
     assert!(docs.as_v4().is_some());
     assert_eq!(docs.row_count(), n as u64);
@@ -391,7 +380,6 @@ fn vix_docs_transparent_v4_dispatch_and_early_stop_plist_cursor() {
     assert!(docs_r.as_v4().is_some());
     assert_eq!(src.fetches(), 1, "VixDocs::open_ranged(v4) must be 1 RTT!");
 
-    // 2. Verify `VixDocs::eq_string_count` uses v4 dict-domain fast path!
     let cnt = docs_r
         .eq_string_count("route_id", "route_03", None)
         .unwrap()
@@ -399,7 +387,6 @@ fn vix_docs_transparent_v4_dispatch_and_early_stop_plist_cursor() {
     let expected_cnt = (0..n).filter(|&i| i % 16 == 3).count() as u64;
     assert_eq!(cnt, expected_cnt);
 
-    // 3. Verify `VixDocs::scan_docs_selection_opts` + `read_docs` dispatch cleanly to v4!
     let sel: Vec<u64> = vec![0, 123, 5000, 9999];
     let read_batches = docs_r
         .read_docs(Some(&[SOURCE_COL_NAME.to_string()]), Some(sel.clone()), None)
@@ -414,7 +401,6 @@ fn vix_docs_transparent_v4_dispatch_and_early_stop_plist_cursor() {
     let exp: Vec<String> = sel.iter().map(|&id| sources[id as usize].clone()).collect();
     assert_eq!(got, exp);
 
-    // 4. Verify `PlistCursor::take_first_n_in_range` early-stop over an actual `.vxi` posting list!
     let mut iw_opts = crate::writer::VixWriterOptions::default();
     iw_opts.index_enabled = true;
     iw_opts.postings_plist_min_docs = 64;
@@ -432,8 +418,6 @@ fn vix_docs_transparent_v4_dispatch_and_early_stop_plist_cursor() {
         })
         .unwrap()
         .expect("route_03 posting list");
-    // In ts_desc files: ascend=false -> newest first (ascending doc_id);
-    // ascend=true -> oldest first (descending doc_id).
     let newest_50 = cur.take_first_n_in_range(2000, 9000, 50, false).unwrap();
     let expected_newest_50: Vec<u32> = (2000u32..9000)
         .filter(|&i| i % 16 == 3)
@@ -451,7 +435,6 @@ fn vix_docs_transparent_v4_dispatch_and_early_stop_plist_cursor() {
 
 #[test]
 fn v4_review_regressions_vix_reader_sidecar_filters_unicode_nan_u64_and_concat_merge() {
-    // 1. Validate `page_rows > u16::MAX` rejected cleanly at construction.
     let tiny_schema = Arc::new(Schema::new(vec![Field::new(
         TIMESTAMP_COL_NAME,
         DataType::Int64,
@@ -463,11 +446,6 @@ fn v4_review_regressions_vix_reader_sidecar_filters_unicode_nan_u64_and_concat_m
     };
     assert!(VixV4Writer::new(&tiny_schema, bad_opts, false).is_err());
 
-    // 2. Build a rich v4 dataset with:
-    //    - NULLs in string cols (Constant, DictUtf8, Zstd1Utf8, Sparse)
-    //    - Non-ASCII Unicode mixed-case strings ("Café ÜBER Straße")
-    //    - Float64 with NaN mixed into [1.0, 10.0]
-    //    - UInt64 > i64::MAX (testing exact cmp_i128_vs_f64 stat comparison)
     let n = 400usize;
     let schema = Arc::new(Schema::new(vec![
         Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
@@ -528,7 +506,7 @@ fn v4_review_regressions_vix_reader_sidecar_filters_unicode_nan_u64_and_concat_m
     .unwrap();
 
     let w_opts = VixV4WriteOptions {
-        page_rows: 128, // 4 pages: 128, 128, 128, 16
+        page_rows: 128,
         source_block_rows: 32,
         stripe_pages: 2,
         ..Default::default()
@@ -539,7 +517,6 @@ fn v4_review_regressions_vix_reader_sidecar_filters_unicode_nan_u64_and_concat_m
     let v4_bytes = Bytes::from(fin.output.to_bytes().unwrap());
     let v4 = VixDocsV4::open(v4_bytes.clone()).unwrap();
 
-    // 3. Empty needle "" MUST NOT match NULL rows across DictUtf8, Zstd1Utf8, Constant, Sparse!
     for (col, expected_non_null) in [
         ("route_id", routes.iter().filter(|x| x.is_some()).count()),
         ("body", bodies.iter().filter(|x| x.is_some()).count()),
@@ -561,7 +538,6 @@ fn v4_review_regressions_vix_reader_sidecar_filters_unicode_nan_u64_and_concat_m
         );
     }
 
-    // 4. Non-ASCII Unicode case-insensitive match ("café_über" matches "Café_ÜBER")!
     let unicode_hits = v4
         .eval_str_predicate_rows(
             &VixV4StrPredicate::substring("body", "café_über", true),
@@ -575,8 +551,6 @@ fn v4_review_regressions_vix_reader_sidecar_filters_unicode_nan_u64_and_concat_m
         .collect();
     assert_eq!(unicode_hits, exp_unicode);
 
-    // 5. Straddling timestamp_filter + LIMIT: must NOT count out-of-range rows toward limit!
-    // Pick a window that starts halfway into page 0 (row 50..250 -> ts in [ts[250], ts[50])).
     let ts_lo = ts[250];
     let ts_hi = ts[50];
     let mut got_ts = Vec::new();
@@ -606,7 +580,6 @@ fn v4_review_regressions_vix_reader_sidecar_filters_unicode_nan_u64_and_concat_m
     }
     assert_eq!(got_ts, ts[51..61].to_vec());
 
-    // 6. Float NaN MUST NOT satisfy `latency >= 1.0` even though page min=1.0, max=10.0!
     let mut lat_rows = 0usize;
     v4.scan_page_range(
         0..v4.page_count(),
@@ -633,7 +606,6 @@ fn v4_review_regressions_vix_reader_sidecar_filters_unicode_nan_u64_and_concat_m
     let exp_non_nan = latency.iter().filter(|x| x.is_some_and(|v| !v.is_nan())).count();
     assert_eq!(lat_rows, exp_non_nan);
 
-    // 7. Large UInt64 > i64::MAX exact stat comparison with BoundValue::F64 (no false pruning!).
     let big_bound = ColumnBound {
         column: "big_id".into(),
         min: Some((BoundValue::F64((big_base as f64) - 1e12), true)),
@@ -641,7 +613,6 @@ fn v4_review_regressions_vix_reader_sidecar_filters_unicode_nan_u64_and_concat_m
     };
     assert!(!v4.can_prune_file(None, &[big_bound], &[]));
 
-    // 8. Unsorted / duplicate `row_selection` + OOB doc_id validation!
     let oob = v4.scan_page_range(
         0..v4.page_count(),
         &[TIMESTAMP_COL_NAME],
@@ -673,10 +644,7 @@ fn v4_review_regressions_vix_reader_sidecar_filters_unicode_nan_u64_and_concat_m
     .unwrap();
     assert_eq!(unsorted_got, vec![ts[10], ts[150], ts[300]]);
 
-    // 9. `VixDocs` v4 methods: eq_string_top_n, eq_string_histogram, scan_docs_row_range,
-    //    and `scan_docs_ts_desc_merged` on a passthrough-merged ROW_ORDER_CONCAT v4 file!
     let mut w2 = VixV4Writer::new(&schema, w_opts, false).unwrap();
-    // Build a second v4 file with interleaved timestamps (+500 us offset) to verify true k-way merge!
     let ts2: Vec<i64> = ts.iter().map(|&t| t + 500).collect();
     let batch2 = RecordBatch::try_new(
         Arc::clone(&schema),
@@ -709,7 +677,6 @@ fn v4_review_regressions_vix_reader_sidecar_filters_unicode_nan_u64_and_concat_m
         vec![0..n as u64, n as u64..(2 * n) as u64]
     );
 
-    // K-way ts_desc merge over concat v4 file with LIMIT 20 -> must be strictly DESC!
     let mut merged_ts = Vec::new();
     merged_docs
         .scan_docs_ts_desc_merged(
@@ -733,7 +700,6 @@ fn v4_review_regressions_vix_reader_sidecar_filters_unicode_nan_u64_and_concat_m
     assert_eq!(merged_ts[0], ts2[0]);
     assert_eq!(merged_ts[1], ts[0]);
 
-    // eq_string_top_n (desc & asc) + eq_string_histogram + scan_docs_row_range
     let docs1 = crate::docs::VixDocs::open(v4_bytes.clone()).unwrap();
     let top5_desc = docs1
         .eq_string_top_n("route_id", "route_03", None, 5, false)
@@ -767,7 +733,6 @@ fn v4_review_regressions_vix_reader_sidecar_filters_unicode_nan_u64_and_concat_m
         .unwrap();
     assert_eq!(range_ts, ts[50..310].to_vec());
 
-    // 10. `VixReader` opening a v4 data file paired with a `.vxi` sidecar index!
     let mut iw_opts = crate::writer::VixWriterOptions::default();
     iw_opts.index_enabled = true;
     let mut iw = crate::writer::VixWriter::new(&schema, iw_opts, false);
@@ -776,7 +741,6 @@ fn v4_review_regressions_vix_reader_sidecar_filters_unicode_nan_u64_and_concat_m
     let (_v3_data, sidecar_opt) = iw.finish().unwrap();
     let sidecar_bytes = Bytes::from(sidecar_opt.expect("sidecar .vxi"));
 
-    // Both in-memory and ranged open_ranged_with_index must succeed on v4 data + .vxi!
     let vr_mem =
         crate::reader::VixReader::open_with_index(v4_bytes.clone(), Some(sidecar_bytes.clone()))
             .unwrap();
@@ -787,7 +751,6 @@ fn v4_review_regressions_vix_reader_sidecar_filters_unicode_nan_u64_and_concat_m
         Some(Arc::clone(&idx_src) as Arc<dyn VixRangeSource>),
     )
     .unwrap();
-    // Index eval works without touching v4 cols/source blobs!
     let bm = vr_ranged
         .eval(&crate::query::VixQuery::Exact {
             field: "route_id".into(),
@@ -796,7 +759,6 @@ fn v4_review_regressions_vix_reader_sidecar_filters_unicode_nan_u64_and_concat_m
         .unwrap();
     assert_eq!(bm.count_set_bits() as u64, exp_route3);
 
-    // Docs reads through VixReader + DocsPointReader match exact data!
     let col_all = vr_ranged.read_docs_column("route_id").unwrap();
     assert_eq!(col_all.len(), n);
     let pt_batch = vr_ranged
@@ -826,8 +788,6 @@ fn v4_review_regressions_vix_reader_sidecar_filters_unicode_nan_u64_and_concat_m
 
 #[test]
 fn v4_item10_bound_late_source_io_savings_no_double_fetch_and_zero_alloc_row_range() {
-    // 32,768 rows across 4 pages (8,192 rows/page) and 512 source micro-blocks (64 rows/block).
-    // Only 16 rows (0.05%, 4 per page) satisfy `status >= 500 AND latency > 2000.0`.
     let n = 32_768usize;
     let schema = Arc::new(Schema::new(vec![
         Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
@@ -872,8 +832,6 @@ fn v4_item10_bound_late_source_io_savings_no_double_fetch_and_zero_alloc_row_ran
     let total_source_bytes = fin.source_bytes as usize;
     let bytes = Bytes::from(fin.output.to_bytes().unwrap());
 
-    // 1. Verify bound-first late `_source` materialization fetches ONLY ~16 touched micro-blocks
-    //    (far smaller than `total_source_bytes`) and NEVER double-fetches projected filter cols!
     let src = CountingRangeSource::new(bytes.clone());
     let v4 = VixDocsV4::open_ranged(Arc::clone(&src) as Arc<dyn VixRangeSource>).unwrap();
     let bytes_after_open = src.bytes();
@@ -921,10 +879,6 @@ fn v4_item10_bound_late_source_io_savings_no_double_fetch_and_zero_alloc_row_ran
         "late _source materialization must skip untouched micro-blocks (read {scan_io_bytes} B vs full source {total_source_bytes} B)"
     );
 
-    // 2. Verify zero-alloc `scan_row_range_filtered` across:
-    //    (a) single-page partial slice (100..250) with `_source`
-    //    (b) multi-page spanning partial start + full interior pages + partial end (5000..26000)
-    //    (c) same range WITH `column_bounds` + `timestamp_filter`!
     let v4_mem = VixDocsV4::open(bytes).unwrap();
     for (r_start, r_end) in [(100u64, 250u64), (5_000, 26_000), (8_192, 16_384)] {
         let mut got_ts = Vec::new();
@@ -974,13 +928,6 @@ fn v4_item10_bound_late_source_io_savings_no_double_fetch_and_zero_alloc_row_ran
     assert_eq!(filt_ts, exp_filt_ts);
 }
 
-/// Verify `.232` live-dev fixes:
-/// 1. `VixReader::visit_docs_dict_chunks` on v4 emits compact dictionaries:
-///    - `Constant` page -> `values.len() == 1` (never 8,192 fake codes!)
-///    - `DictUtf8` page -> native `values.len() <= distinct`
-///    - `AllNull` page -> `values.len() == 0`
-/// 2. Wave-level `str_predicates` on `scan_page_range` + `scan_docs_ts_desc_merged_selection_owned_with_str_preds`
-///    skips `_source` IO on 0-hit pages.
 #[test]
 fn v4_compact_dict_chunks_and_wave_level_str_predicates_on_concat() {
     let schema = Arc::new(Schema::new(vec![
@@ -990,7 +937,7 @@ fn v4_compact_dict_chunks_and_wave_level_str_predicates_on_concat() {
         Field::new("null_col", DataType::Utf8, true),
         Field::new("body", DataType::Utf8, true),
     ]));
-    let n = 32_768usize; // 4 full 8,192-row pages
+    let n = 32_768usize;
     let ts: Vec<i64> = (0..n).map(|i| 500_000_000 - (i as i64) * 100).collect();
     let const_ns: Vec<&str> = vec!["kube-system"; n];
     let dict_svc: Vec<String> = (0..n).map(|i| format!("svc-{}", i % 7)).collect();
@@ -1037,7 +984,6 @@ fn v4_compact_dict_chunks_and_wave_level_str_predicates_on_concat() {
     )
     .unwrap();
 
-    // Constant column: 32,768 rows across 4 pages -> every chunk MUST have values.len() == 1!
     let mut const_total = 0u64;
     rdr.visit_docs_dict_chunks("const_ns", 1_000..30_000, true, &mut |chunk| {
         assert_eq!(
@@ -1052,7 +998,6 @@ fn v4_compact_dict_chunks_and_wave_level_str_predicates_on_concat() {
     .unwrap();
     assert_eq!(const_total, 29_000);
 
-    // DictUtf8 column: 7 distinct values -> every chunk MUST have values.len() <= 7!
     let mut svc_counts: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
     rdr.visit_docs_dict_chunks("dict_svc", 0..n as u64, false, &mut |chunk| {
         assert!(
@@ -1071,7 +1016,6 @@ fn v4_compact_dict_chunks_and_wave_level_str_predicates_on_concat() {
     assert_eq!(svc_counts.len(), 7);
     assert_eq!(svc_counts.values().sum::<u64>(), n as u64);
 
-    // AllNull column: every chunk MUST have values.len() == 0 and all-null codes!
     let mut null_rows = 0usize;
     rdr.visit_docs_dict_chunks("null_col", 0..n as u64, false, &mut |chunk| {
         assert_eq!(chunk.values.len(), 0);
@@ -1082,7 +1026,6 @@ fn v4_compact_dict_chunks_and_wave_level_str_predicates_on_concat() {
     .unwrap();
     assert_eq!(null_rows, n);
 
-    // Wave-level SIMD str_predicate + late _source: only 2 hits in page 0 -> pages 1..3 skip _source IO!
     let counting = CountingRangeSource::new(bytes.clone());
     let v4 = VixDocsV4::open_ranged(Arc::clone(&counting) as Arc<dyn VixRangeSource>).unwrap();
     let before_bytes = counting.bytes();
@@ -1112,7 +1055,6 @@ fn v4_compact_dict_chunks_and_wave_level_str_predicates_on_concat() {
         bytes.len()
     );
 
-    // Concat 2-file passthrough merge -> scan_docs_ts_desc_merged_selection_owned_with_str_preds
     let v4_a = VixDocsV4::open(bytes.clone()).unwrap();
     let v4_b = VixDocsV4::open(bytes).unwrap();
     let merged = crate::v4::writer::merge_v4_passthrough(&[v4_a, v4_b], None).unwrap();
@@ -1141,8 +1083,6 @@ fn v4_compact_dict_chunks_and_wave_level_str_predicates_on_concat() {
 
 #[test]
 fn v4_meta_v2_wide_schema_compact_size_and_1rtt_select_star() {
-    // Wide 1,000-column schema (10 dense hot columns + 990 sparse/mostly-null columns),
-    // 32,768 rows across 4 pages and 2 stripes (16,384 rows/stripe).
     let n = 32_768usize;
     let n_sparse_cols = 990usize;
     let base_ts: i64 = 1_796_200_000_000_000;
@@ -1189,7 +1129,6 @@ fn v4_meta_v2_wide_schema_compact_size_and_1rtt_select_star() {
         let v: Vec<i64> = (0..n).map(|i| (i as i64) + (k as i64) * 7).collect();
         cols.push(Arc::new(Int64Array::from(v)));
     }
-    // 989 all-null or ultra-sparse columns (populated only on 1 page) + 1 known sparse col.
     let all_null_utf8 = arrow::array::new_null_array(&DataType::Utf8, n);
     for k in 0..n_sparse_cols {
         if k == 0 {
@@ -1198,7 +1137,6 @@ fn v4_meta_v2_wide_schema_compact_size_and_1rtt_select_star() {
                 .collect();
             cols.push(Arc::new(StringArray::from(sp)));
         } else if k < 40 {
-            // Non-null only in page 2 (rows 16384..24576).
             let sp: Vec<Option<String>> = (0..n)
                 .map(|i| (i == 16_384 + k).then(|| format!("p2_{k}")))
                 .collect();
@@ -1231,7 +1169,6 @@ fn v4_meta_v2_wide_schema_compact_size_and_1rtt_select_star() {
         fin_v1.meta_bytes
     );
 
-    // Open v2 ranged with default 768 KiB tail -> 1 RTT open, then SELECT * LIMIT 50 -> 1 extra RTT!
     let src_v2 = CountingRangeSource::new(bytes_v2.clone());
     let rdr_v2 = VixDocsV4::open_ranged(Arc::clone(&src_v2) as Arc<dyn VixRangeSource>).unwrap();
     assert_eq!(rdr_v2.meta().meta_version, META_VERSION_V2);
@@ -1248,9 +1185,6 @@ fn v4_meta_v2_wide_schema_compact_size_and_1rtt_select_star() {
         rdr_v1.shared().retained_bytes()
     );
 
-    // Cold SELECT * ORDER BY _timestamp DESC LIMIT 50 (Page 0 / Stripe 0):
-    // `_timestamp` page table is inlined in meta_v4 AND Stripe 0 `source_dir_v4` sits
-    // immediately before meta_v4 inside the 768 KiB tail!
     let fetches_before_select_star = src_v2.fetches();
     let bytes_before_select_star = src_v2.bytes();
     let mut got_star_ts = Vec::new();
@@ -1286,8 +1220,6 @@ fn v4_meta_v2_wide_schema_compact_size_and_1rtt_select_star() {
     assert_eq!(got_star_src, sources[..50]);
     let select_star_rtts = src_v2.fetches() - fetches_before_select_star;
     let select_star_data_bytes = src_v2.bytes() - bytes_before_select_star;
-    // 1 fetch for `_timestamp` page 0 + 1 fetch for Stripe 0 `_source` micro-block(s)
-    // (0 extra RTTs for `_timestamp` page_table or Stripe 0 `source_dir_v4`!).
     assert!(
         select_star_rtts <= 2,
         "v2 SELECT * LIMIT 50 must not incur extra RTTs for _timestamp pt or Stripe 0 source_dir (got {select_star_rtts} fetches)"
@@ -1297,7 +1229,6 @@ fn v4_meta_v2_wide_schema_compact_size_and_1rtt_select_star() {
         "v2 SELECT * LIMIT 50 must clip to Page 0's first micro-block (<64 KiB, got {select_star_data_bytes} B)"
     );
 
-    // Read Stripe 1 (pages 2..4) -> lazy Stripe 1 `source_dir_v4` load -> exact match!
     let mut s1_sources = Vec::new();
     rdr_v2
         .scan_page_range(
@@ -1323,7 +1254,6 @@ fn v4_meta_v2_wide_schema_compact_size_and_1rtt_select_star() {
         .unwrap();
     assert_eq!(s1_sources, sources[16_384..]);
 
-    // Verify v1 lazy decode and v2 selective 3-column page-table load match byte-for-byte!
     let read_3 = |rdr: &VixDocsV4| {
         let mut out: Vec<(String, Option<String>, Option<String>)> = Vec::with_capacity(n);
         rdr.scan_page_range(
@@ -1375,7 +1305,6 @@ fn v4_meta_v2_wide_schema_compact_size_and_1rtt_select_star() {
 
 #[test]
 fn v4_mixed_v1_v2_passthrough_merge_and_adaptive_micro_blocks() {
-    // Input A: v1, 12,000 narrow VPC-flow-like rows (~160 B each) -> adaptive micro-blocks scale up to 256 rows/block!
     let n_a = 12_000usize;
     let schema_a = Arc::new(Schema::new(vec![
         Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
@@ -1424,14 +1353,12 @@ fn v4_mixed_v1_v2_passthrough_merge_and_adaptive_micro_blocks() {
     let bytes_file_a = Bytes::from(wa.finish().unwrap().output.to_bytes().unwrap());
     let rdr_a = VixDocsV4::open(bytes_file_a.clone()).unwrap();
     assert_eq!(rdr_a.meta().meta_version, META_VERSION_V1);
-    // Adaptive micro-blocks on ~80B rows must scale up to 256 rows/block (<= 48 blocks vs 188 at fixed 64!).
     assert!(
         rdr_a.meta().source_blocks.len() <= 50,
         "narrow rows should adaptively widen source_block_rows to 256 (got {} blocks)",
         rdr_a.meta().source_blocks.len()
     );
 
-    // Input B: v2, 10,000 wide JSON rows (~2 KB each) + widened column `extra_v2` -> stays at 64 rows/block!
     let n_b = 10_000usize;
     let schema_b = Arc::new(Schema::new(vec![
         Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
@@ -1488,7 +1415,6 @@ fn v4_mixed_v1_v2_passthrough_merge_and_adaptive_micro_blocks() {
         rdr_b.meta().stripes[0].source_block_count
     );
 
-    // Merge [A(v1, 256-row blocks), B(v2, 64-row blocks)] -> emit v2, AND [B, A] -> emit v1!
     let merged_v2_fin =
         merge_v4_passthrough_with_meta_version(&[rdr_a, rdr_b], None, META_VERSION_V2).unwrap();
     let merged_v2_bytes = Bytes::from(merged_v2_fin.output.to_bytes().unwrap());
@@ -1511,7 +1437,6 @@ fn v4_mixed_v1_v2_passthrough_merge_and_adaptive_micro_blocks() {
     assert_eq!(rdr_mv1.meta().meta_version, META_VERSION_V1);
     assert_eq!(rdr_mv1.row_count(), (n_a + n_b) as u64);
 
-    // Verify EVERY SINGLE ROW of `merged_v2` (`[A, B]`): full scan + straddling point reads!
     let mut expected_ts = ts_a.clone();
     expected_ts.extend_from_slice(&ts_b);
     let mut expected_src = src_a.clone();
@@ -1556,7 +1481,6 @@ fn v4_mixed_v1_v2_passthrough_merge_and_adaptive_micro_blocks() {
     assert_eq!(got_src, expected_src);
     assert_eq!(got_ext, expected_ext);
 
-    // Point reads straddling the v1(256-row) / v2(64-row) boundary!
     let pt_ids = [0u64, 255, 256, 11_999, 12_000, 12_063, 12_064, 21_999];
     let pt_ts_arr = rdr_mv2.read_column_rows(TIMESTAMP_COL_NAME, &pt_ids).unwrap();
     let pt_ts = pt_ts_arr.as_any().downcast_ref::<Int64Array>().unwrap();
@@ -1568,7 +1492,6 @@ fn v4_mixed_v1_v2_passthrough_merge_and_adaptive_micro_blocks() {
         assert_eq!(pt_s[i], expected_src[id as usize]);
     }
 
-    // Also verify `[B, A]` merged into v1 matches exact order!
     let pt_v1_s = rdr_mv1
         .read_source_rows(&[0, 9_999, 10_000, 21_999], &VixV4ScanOptions::default())
         .unwrap();
@@ -1580,7 +1503,6 @@ fn v4_mixed_v1_v2_passthrough_merge_and_adaptive_micro_blocks() {
 
 #[test]
 fn v4_shared_cache_rebind_concurrent_multi_file_and_edge_bounds() {
-    // Edge values covering i64::MIN/MAX, u64::MIN/MAX, f64 NaN/-0.0/+inf/-inf, nulls, and DictUtf8.
     let n = 16_384usize;
     let schema = Arc::new(Schema::new(vec![
         Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
@@ -1645,17 +1567,14 @@ fn v4_shared_cache_rebind_concurrent_multi_file_and_edge_bounds() {
     w.push_batch(batch, sources.clone(), None).unwrap();
     let bytes = Bytes::from(w.finish().unwrap().output.to_bytes().unwrap());
 
-    // 1. Test `VixDocsV4Shared` decoupling & zero-open-RTT cache rebinding onto a fresh source.
     let shared = {
         let src1 = CountingRangeSource::new(bytes.clone());
         let r1 = VixDocsV4::open_ranged(Arc::clone(&src1) as Arc<dyn VixRangeSource>).unwrap();
-        // Warm `svc` page table and Stripe 0 `source_dir_v4` on r1.
         let _ = r1.read_column_rows("svc", &[0, 100]).unwrap();
         let _ = r1
             .read_source_rows(&[0, 100], &VixV4ScanOptions::default())
             .unwrap();
         r1.shared()
-        // r1 + src1 dropped here!
     };
     let src2 = CountingRangeSource::new(bytes.clone());
     let r2 = VixDocsV4::from_shared(Arc::clone(&shared), Arc::clone(&src2) as Arc<dyn VixRangeSource>);
@@ -1668,7 +1587,6 @@ fn v4_shared_cache_rebind_concurrent_multi_file_and_edge_bounds() {
     assert_eq!(pt_svc.value(0), svc_vals[1].as_deref().unwrap());
     assert_eq!(pt_src[1], sources[500]);
 
-    // 2. Test 16 concurrent multi-file scans with `decode_threads = 0` + error-path RAII cleanup.
     std::thread::scope(|s| {
         let mut handles = Vec::new();
         for tid in 0..16usize {
@@ -1677,7 +1595,6 @@ fn v4_shared_cache_rebind_concurrent_multi_file_and_edge_bounds() {
             handles.push(s.spawn(move || {
                 let r = VixDocsV4::from_shared(sh, CountingRangeSource::new(b));
                 if tid == 15 {
-                    // Early error in callback must cleanly decrement ACTIVE_V4_SCANS!
                     let err = r.scan_page_range(
                         0..r.page_count(),
                         &[TIMESTAMP_COL_NAME, "svc"],
@@ -1722,7 +1639,6 @@ fn v4_shared_cache_rebind_concurrent_multi_file_and_edge_bounds() {
         "ACTIVE_V4_SCANS must return to 0 after concurrent scans and early errors"
     );
 
-    // 3. Hoisted numeric bound edge cases & DictUtf8 filter+projection zero-copy reuse!
     let count_with_bound = |col: &str, bound: ColumnBound| -> usize {
         let mut cnt = 0usize;
         r2.scan_page_range(
@@ -1741,7 +1657,6 @@ fn v4_shared_cache_rebind_concurrent_multi_file_and_edge_bounds() {
         .unwrap();
         cnt
     };
-    // Int64 edge bounds: > i64::MAX -> 0; < i64::MIN -> 0; >= i64::MIN && <= i64::MAX -> all non-null
     assert_eq!(
         count_with_bound(
             "i_edge",
@@ -1776,7 +1691,6 @@ fn v4_shared_cache_rebind_concurrent_multi_file_and_edge_bounds() {
         i_vals.iter().filter(|v| v.is_some()).count()
     );
 
-    // UInt64 edge bounds: > u64::MAX -> 0; <= -1 -> 0; >= -1 -> all non-null; < 0 -> 0
     assert_eq!(
         count_with_bound(
             "u_edge",
@@ -1811,7 +1725,6 @@ fn v4_shared_cache_rebind_concurrent_multi_file_and_edge_bounds() {
         u_vals.iter().filter(|v| v.is_some()).count()
     );
 
-    // Float64 edge bounds: NaN must be excluded from `>= -inf && <= +inf` and `> 0.0`!
     assert_eq!(
         count_with_bound(
             "f_edge",
@@ -1841,7 +1754,6 @@ fn v4_shared_cache_rebind_concurrent_multi_file_and_edge_bounds() {
             .count()
     );
 
-    // DictUtf8 column used as BOTH filter bound AND projection -> zero-copy StringViewArray reuse!
     let mut matched_svcs = Vec::new();
     r2.scan_page_range(
         0..r2.page_count(),
@@ -1878,9 +1790,6 @@ fn v4_shared_cache_rebind_concurrent_multi_file_and_edge_bounds() {
 
 #[test]
 fn v4_regex_pushdown_sparse_mask_and_progressive_concat_waves() {
-    // 64K rows (8 pages) covering all 5 string codecs:
-    // AllNull (`all_null`), Constant (`const_col`), DictUtf8 (`dict_col`),
-    // Sparse (`sparse_col`), and Zstd1Utf8 (`body`), plus large `_source` payloads.
     let n = 65_536usize;
     let schema = Arc::new(Schema::new(vec![
         Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
@@ -1940,7 +1849,6 @@ fn v4_regex_pushdown_sparse_mask_and_progressive_concat_waves() {
     let re_const = Arc::new(regex::Regex::new("querier").unwrap());
     let re_sparse = Arc::new(regex::Regex::new("rare-code-[0-9]+").unwrap());
 
-    // 1. Verify regex match + negated regex across all 5 codecs with NULL rejection!
     let rdr = VixDocsV4::open(bytes.clone()).unwrap();
     assert!(
         rdr.eval_str_predicate_rows(
@@ -1994,8 +1902,6 @@ fn v4_regex_pushdown_sparse_mask_and_progressive_concat_waves() {
     let exp_sparse: Vec<u64> = (0..n as u64).filter(|&i| sparse_col[i as usize].is_some()).collect();
     assert_eq!(sparse_hits, exp_sparse);
 
-    // 2. Verify sparse `active_mask` combined with case-insensitive substring (`P4a` shape)
-    //    AND regex (`P7` shape)!
     let sparse_sel: Vec<u64> = (0..n as u64).filter(|&i| i % 50 == 3 || i == 12 || i == 40_005).collect();
     let mut ci_got = Vec::new();
     rdr.scan_page_range(
@@ -2027,8 +1933,6 @@ fn v4_regex_pushdown_sparse_mask_and_progressive_concat_waves() {
         .collect();
     assert_eq!(ci_got, exp_ci);
 
-    // 3. Concat 2-file passthrough merge -> `re_match` on `body` MUST skip `_source` IO on
-    //    0-hit pages AND ramp waves progressively (dramatically fewer fetches than 16 serial pages)!
     let v4_a = VixDocsV4::open(bytes.clone()).unwrap();
     let v4_b = VixDocsV4::open(bytes.clone()).unwrap();
     let merged = crate::v4::writer::merge_v4_passthrough(&[v4_a, v4_b], None).unwrap();
@@ -2068,7 +1972,6 @@ fn v4_regex_pushdown_sparse_mask_and_progressive_concat_waves() {
         "re_match pushdown must skip _source on 0-hit pages: fetched {scan_bytes} vs merged {}",
         merged_bytes.len()
     );
-    // 16 total pages across 2 regions -> progressive 4 -> 8 waves should stay far below 16!
     assert!(
         scan_fetches <= 12,
         "progressive waves on Concat must avoid 1-page-at-a-time RTTs (got {scan_fetches} fetches)"
@@ -2077,7 +1980,6 @@ fn v4_regex_pushdown_sparse_mask_and_progressive_concat_waves() {
 
 #[test]
 fn v4_empty_file_and_v2_original_dir_roundtrip() {
-    // 1. Empty v2 file (0 rows, 0 stripes, 0 pages).
     let schema = Arc::new(Schema::new(vec![
         Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
         Field::new("msg", DataType::Utf8, true),
@@ -2108,7 +2010,6 @@ fn v4_empty_file_and_v2_original_dir_roundtrip() {
         .unwrap();
     assert_eq!(seen_batches, 0);
 
-    // 2. v2 file with `has_original = true` + passthrough merge into v2 -> verify exact original_dir offsets!
     let n = 300usize;
     let ts: Vec<i64> = (0..n).map(|i| 1_796_000_000_000_000 - i as i64).collect();
     let msg: Vec<String> = (0..n).map(|i| format!("m_{i}")).collect();
@@ -2151,9 +2052,6 @@ fn v4_empty_file_and_v2_original_dir_roundtrip() {
 
 #[test]
 fn v4_lazy_schema_retained_bytes_detached_stripe0_and_vix_reader_seed_sharing() {
-    // 1. Wide 500-col v2 file: verify `schema` is built lazily, `retained_bytes()` accounts for
-    //    it once touched, and detached `stripe0_source_dir_comp` gives 0-extra-RTT SELECT *
-    //    even AFTER `tail_bytes` is released and `VixDocsV4Shared` is rebound to a fresh source!
     let n = 4_096usize;
     let mut fields = vec![
         Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
@@ -2183,7 +2081,6 @@ fn v4_lazy_schema_retained_bytes_detached_stripe0_and_vix_reader_seed_sharing() 
     let fin = w.finish().unwrap();
     let data_bytes = Bytes::from(fin.output.to_bytes().unwrap());
 
-    // Build a matching `.vxi` v2 sidecar so we can test `VixReader` bidirectional sharing!
     let mut idx_opts = crate::VixWriterOptions::default();
     idx_opts.docs_passthrough = true;
     idx_opts.vxi_v2 = true;
@@ -2195,7 +2092,6 @@ fn v4_lazy_schema_retained_bytes_detached_stripe0_and_vix_reader_seed_sharing() 
     let (idx_bytes, _) = iw.finish_index_sidecar(n as u64).unwrap();
     let idx_bytes = Bytes::from(idx_bytes);
 
-    // Open on source #1 without touching `schema()` or `_source` -> verify lazy schema & accurate accounting.
     let shared = {
         let src1 = CountingRangeSource::new(data_bytes.clone());
         let v4 = VixDocsV4::open_ranged(Arc::clone(&src1) as Arc<dyn VixRangeSource>).unwrap();
@@ -2208,11 +2104,8 @@ fn v4_lazy_schema_retained_bytes_detached_stripe0_and_vix_reader_seed_sharing() 
             "lazy schema must only allocate when touched and be counted in retained_bytes ({bytes_before_schema} -> {bytes_after_schema})"
         );
         v4.shared()
-        // Drop `v4` and `src1` (including the 768 KiB `tail_bytes`)!
     };
 
-    // Rebind `shared` to a fresh source #2 (empty `tail_bytes`!) -> SELECT * LIMIT 50 must still
-    // decode Stripe 0 `source_dir_v4` with 0 extra RTT via detached `stripe0_source_dir_comp`!
     let src2 = CountingRangeSource::new(data_bytes.clone());
     let v4_rebound = VixDocsV4::from_shared(
         Arc::clone(&shared),
@@ -2251,8 +2144,6 @@ fn v4_lazy_schema_retained_bytes_detached_stripe0_and_vix_reader_seed_sharing() 
         src2.fetches()
     );
 
-    // 2. Test `VixReader` bidirectional sharing:
-    // (a) Seed `VixReader` from `shared` -> docs point read incurs 0 data-file open RTT!
     let data_src_a = CountingRangeSource::new(data_bytes.clone());
     let idx_src_a = CountingRangeSource::new(idx_bytes.clone());
     let rdr_a = crate::VixReader::open_ranged_with_index_sidecar_first(
@@ -2277,15 +2168,12 @@ fn v4_lazy_schema_retained_bytes_detached_stripe0_and_vix_reader_seed_sharing() 
             .value(1),
         sources[25]
     );
-    // Only `_timestamp` page + `_source` micro-block fetches (0 open tail fetch, 0 source_dir fetch!)
     assert!(
         data_src_a.fetches() <= 2,
         "seeded VixReader docs read must skip data open tail fetch (got {} fetches)",
         data_src_a.fetches()
     );
 
-    // (b) Reverse direction: unseeded `VixReader` lazily opens v4 docs -> releases 768 KiB tail
-    //     and exposes `VixDocsV4Shared` for `V4_DOCS_CACHE` / `VixDocsV4::from_shared` reuse!
     let data_src_b = CountingRangeSource::new(data_bytes.clone());
     let idx_src_b = CountingRangeSource::new(idx_bytes);
     let rdr_b = crate::VixReader::open_ranged_with_index_sidecar_first(
@@ -2303,7 +2191,6 @@ fn v4_lazy_schema_retained_bytes_detached_stripe0_and_vix_reader_seed_sharing() 
     let v4_from_rdr =
         VixDocsV4::from_shared(published, Arc::clone(&src3) as Arc<dyn VixRangeSource>);
     assert_eq!(src3.fetches(), 0);
-    // `svc` page table was ALREADY loaded by `rdr_b` -> reading `svc` via `v4_from_rdr` needs only 1 data fetch!
     let svc_all = v4_from_rdr.read_column_all("svc").unwrap();
     assert_eq!(svc_all.len(), n);
     assert_eq!(
@@ -2314,13 +2201,10 @@ fn v4_lazy_schema_retained_bytes_detached_stripe0_and_vix_reader_seed_sharing() 
     );
 }
 
-/// Verify direct `DataType::Utf8` (`utf8_as_view = false`) decoding across all UTF-8 codecs
-/// (`AllNull`, `Constant`, `DictUtf8`, `Zstd1Utf8`, `Sparse`, and `_source`), sparse row-selection
-/// fast paths, and `64 KiB` tight column coalescing gap.
 #[test]
 fn v4_direct_utf8_sparse_selection_and_tight_gap_parity() {
     assert_eq!(VixV4ScanOptions::default().coalesce_gap_bytes, 64 * 1024);
-    let n = 10_000usize; // spans 2 pages (8192 + 1808)
+    let n = 10_000usize;
     let schema = Arc::new(Schema::new(vec![
         Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
         Field::new("const_col", DataType::Utf8, true),
@@ -2449,9 +2333,6 @@ fn v4_direct_utf8_sparse_selection_and_tight_gap_parity() {
 
 #[test]
 fn v4_interned_wide_meta_lazy_docs_and_compact_single_row_slice() {
-    // 1. Wide 1,000-column file: verify interned `ColDirEntry` + boxed stats keeps `retained_bytes`
-    //    compact (~56B/col + stats only on non-null cols) and `VixDocs::from_v4` keeps `schema`
-    //    unmaterialized during `field_by_name` / `column_non_null_count` lookups!
     let n_cols = 1_000usize;
     let mut fields = Vec::with_capacity(n_cols + 1);
     fields.push(Field::new("_timestamp", DataType::Int64, false));
@@ -2508,8 +2389,6 @@ fn v4_interned_wide_meta_lazy_docs_and_compact_single_row_slice() {
         "VixDocs::from_v4 or field_by_name eagerly materialized v4 Arrow Schema!"
     );
 
-    // 2. Single-row sparse selection (`s.len() == 1`) on an 8,192-row long-string Zstd1Utf8 page
-    //    must compact via `Take` instead of decoding all 8,192 rows and pinning a ~4 MiB buffer!
     let page_rows = 8_192usize;
     let body_schema = Arc::new(Schema::new(vec![
         Field::new("_timestamp", DataType::Int64, false),
@@ -2570,9 +2449,6 @@ fn v4_interned_wide_meta_lazy_docs_and_compact_single_row_slice() {
 
 #[test]
 fn v4_partial_agg_selection_on_non_uniform_merged_concat_pages() {
-    // Passthrough-merge two files whose page 0 has 384 rows (< 8,192) and page 1 has 500 rows:
-    // reproduces the exact non-uniform `page_row_starts` layout that panicked on P3 when
-    // `doc_id / page_rows` was used instead of `locate_page(doc_id)`.
     let make_file = |n: usize, op: &str, dur_base: i64| {
         let schema = Arc::new(Schema::new(vec![
             Field::new("_timestamp", DataType::Int64, false),
@@ -2609,7 +2485,6 @@ fn v4_partial_agg_selection_on_non_uniform_merged_concat_pages() {
     assert_eq!(dm.meta().zones[0].row_count, 384);
     assert_eq!(dm.meta().zones[1].row_count, 500);
 
-    // Selection includes doc_ids >= 384 (page 1) and < 8,192 (which `doc_id / 8192` misrouted to page 0!).
     let sel: Vec<u64> = vec![0, 383, 384, 385, 500, 883];
     let keys = vec![
         V4GroupKeySpec {
@@ -2648,7 +2523,6 @@ fn v4_partial_agg_selection_on_non_uniform_merged_concat_pages() {
 
 #[test]
 fn v4_review_fixes_dedup_sel_two_phase_agg_and_step5b_byte_cap() {
-    // 1. Item 4: duplicate / unsorted doc_ids in `partial_aggregate_into` must be deduplicated!
     let tiny_schema = Arc::new(Schema::new(vec![
         Field::new("_timestamp", DataType::Int64, false),
         Field::new("svc", DataType::Utf8View, true),
@@ -2697,8 +2571,6 @@ fn v4_review_fixes_dedup_sel_two_phase_agg_and_step5b_byte_cap() {
     };
     assert_eq!(cnts.iter().sum::<u64>(), 2, "duplicate selection must dedup to 2 rows");
 
-    // 2. Item 8: selective `column_bounds` in `v4::agg` uses 64 KiB gap + two-phase late fetch
-    //    (skipping `action`/`bytes` on the 15/16 pages where `dstport=443` has 0 matching rows).
     struct GapAwareSource {
         data: Bytes,
         coalesced_bytes: AtomicUsize,
@@ -2844,10 +2716,8 @@ fn v4_review_fixes_dedup_sel_two_phase_agg_and_step5b_byte_cap() {
     let V4AggColState::Count(c8) = &t8.agg_cols[0] else {
         unreachable!()
     };
-    assert_eq!(c8.iter().sum::<u64>(), 98); // r in 2..100 on page 0
+    assert_eq!(c8.iter().sum::<u64>(), 98);
 
-    // 3. Item 10: narrow `str_filter_cols` (`level`) + wide projected column (`body`) must cap
-    //    Step 5b `fetch_many` waves to <= 6 MiB (solo) + 1 page slack instead of bursting > 12 MiB!
     let pages10 = 96usize;
     let rows10 = pages10 * 8_192;
     let pad10 = "Z".repeat(400);
@@ -2921,7 +2791,7 @@ fn v4_review_fixes_dedup_sel_two_phase_agg_and_step5b_byte_cap() {
 #[test]
 fn v4_scan_page_range_gated_and_shared_all_null_arrays() {
     let page_rows = 1_024usize;
-    let total_rows = page_rows * 3; // 3 full v4 pages
+    let total_rows = page_rows * 3;
     let mut fields = vec![
         Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
         Field::new("msg", DataType::Utf8, true),
@@ -3045,9 +2915,6 @@ fn v4_scan_page_range_gated_and_shared_all_null_arrays() {
 
 #[test]
 fn v4_page_filter_prunes_source_reads_and_streams_broad_source_waves() {
-    // 20 pages x 1,000 rows = 20,000 rows with ~1.5 KiB `_source` payloads so
-    // both sparse pruning, broad `> 8,192`-row `SelectedStreaming`, and full-page
-    // `WaveSourceBytes::Full` streaming are exercised across multi-page waves.
     let schema = Arc::new(Schema::new(vec![
         Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
         Field::new("tag", DataType::Utf8, true),
@@ -3134,8 +3001,6 @@ fn v4_page_filter_prunes_source_reads_and_streams_broad_source_waves() {
         }
     };
 
-    // Baseline: full unfiltered `_source` scan (exercises `WaveSourceBytes::Full` streaming)
-    // under both 1-thread and 4-thread decode, and both `Utf8` and `Utf8View`.
     let mut baseline_bytes = 0usize;
     for (decode_threads, utf8_as_view) in [(1, false), (4, false), (4, true)] {
         let src = CountingRangeSource::new(data.clone());
@@ -3173,8 +3038,6 @@ fn v4_page_filter_prunes_source_reads_and_streams_broad_source_waves() {
         }
     }
 
-    // Case A: Sparse `VixV4PageFilter` matching only 5 rows across 2 of 20 pages must
-    // skip `_source` IO on the other 18 pages!
     {
         let src = CountingRangeSource::new(data.clone());
         let reader = VixDocsV4::open_ranged(src.clone()).unwrap();
@@ -3227,8 +3090,6 @@ fn v4_page_filter_prunes_source_reads_and_streams_broad_source_waves() {
         );
     }
 
-    // Case B: Broad `VixV4PageFilter` matching 10,000 rows (> 8,192 `SelectedStreaming`
-    // threshold!) across all 20 pages under both 1-thread and 4-thread decode + both Utf8/Utf8View.
     for (decode_threads, utf8_as_view) in [(1, false), (4, false), (4, true)] {
         let src = CountingRangeSource::new(data.clone());
         let reader = VixDocsV4::open_ranged(src.clone()).unwrap();
@@ -3291,7 +3152,6 @@ fn v4_page_filter_prunes_source_reads_and_streams_broad_source_waves() {
         }
     }
 
-    // Case C: `VixV4PageFilter` refining a prior `row_selection` + `limit` early-stop.
     {
         let src = CountingRangeSource::new(data.clone());
         let reader = VixDocsV4::open_ranged(src.clone()).unwrap();
@@ -3340,7 +3200,6 @@ fn v4_page_filter_prunes_source_reads_and_streams_broad_source_waves() {
         }
     }
 
-    // Case D: Zero-hit `VixV4PageFilter` skips 100% of `_source` micro-blocks.
     {
         let src = CountingRangeSource::new(data.clone());
         let reader = VixDocsV4::open_ranged(src.clone()).unwrap();
@@ -3377,8 +3236,6 @@ fn v4_page_filter_prunes_source_reads_and_streams_broad_source_waves() {
         );
     }
 
-    // Case E: `VixV4PageFilterDecision::Disable` mid-scan fails open for the triggering page and
-    // all subsequent pages/waves, and never invokes `eval` again on subsequent waves.
     {
         let src = CountingRangeSource::new(data.clone());
         let reader = VixDocsV4::open_ranged(src.clone()).unwrap();
@@ -3430,8 +3287,6 @@ fn v4_page_filter_prunes_source_reads_and_streams_broad_source_waves() {
 
 #[test]
 fn v4_demote_releases_shared_handle_page_meta_heap_bytes_and_lazy_field_lookup() {
-    // 32 pages x 128 rows with string columns so `PageMeta.min/max` carry `StatScalar::Str`
-    // heap allocations, plus 300 extra columns so materializing full Arrow `Schema` is obvious.
     let page_rows = 128usize;
     let n_pages = 32usize;
     let n_rows = page_rows * n_pages;
@@ -3502,8 +3357,6 @@ fn v4_demote_releases_shared_handle_page_meta_heap_bytes_and_lazy_field_lookup()
     )
     .unwrap();
 
-    // 1. Both `DocsPointReader::field_by_name` and `VixReader::docs_field_by_name` must resolve
-    //    stored field types WITHOUT materializing the full Arrow Schema.
     let detached = rdr.detached_docs();
     let f1 = detached.field_by_name("service").unwrap().unwrap();
     assert_eq!(f1.data_type(), &DataType::Utf8View);
@@ -3518,8 +3371,6 @@ fn v4_demote_releases_shared_handle_page_meta_heap_bytes_and_lazy_field_lookup()
         "field_by_name must never eagerly materialize full v4 Arrow Schema"
     );
 
-    // 2. Loading string column page tables must account for `StatScalar::Str` heap bytes
-    //    inside `PageMeta.min/max`, strictly exceeding raw `n_pages * size_of::<PageMeta>()`.
     let bytes_before_pt = shared.retained_bytes();
     let _ = rdr.read_docs_columns_rows(&["service", "pod"], &[0, 500]).unwrap();
     let bytes_after_pt = shared.retained_bytes();
@@ -3531,8 +3382,6 @@ fn v4_demote_releases_shared_handle_page_meta_heap_bytes_and_lazy_field_lookup()
         bytes_after_pt.saturating_sub(bytes_before_pt)
     );
 
-    // 3. `VixReader::demote()` must release its strong reference to `VixDocsV4Shared` so
-    //    `V4_DOCS_CACHE` evictions actually free memory, while subsequent reads still work.
     assert_eq!(Arc::strong_count(&shared), 2);
     let _ = rdr.demote();
     assert!(
@@ -3566,7 +3415,7 @@ fn v4_streaming_page_encode_unaligned_batches_and_threads_byte_identical() {
         Field::new("bin_col", DataType::Binary, true),
     ]));
 
-    let total_rows = 2_317usize; // 4 full pages of 512 + 1 partial tail page of 269
+    let total_rows = 2_317usize;
     let page_rows = 512usize;
     let mut state = 0x1234_5678_9abc_def0u64;
     let mut next_u64 = || -> u64 {
@@ -3631,7 +3480,6 @@ fn v4_streaming_page_encode_unaligned_batches_and_threads_byte_identical() {
         .map(|r| format!("orig-line-{r}"))
         .collect();
 
-    // Verify reusable `PageEncodeScratch` matches fresh `encode_column_page` byte-for-byte.
     let mut scratch = super::codec::PageEncodeScratch::default();
     for (idx, field) in schema.fields().iter().enumerate() {
         let dtype = super::meta::ColDType::from_arrow(field.data_type()).unwrap();
@@ -3648,7 +3496,6 @@ fn v4_streaming_page_encode_unaligned_batches_and_threads_byte_identical() {
         assert_eq!(fresh.max, reused.max);
     }
 
-    // A: Single monolithic batch, 1 encode thread.
     let opts_1t = VixV4WriteOptions {
         page_rows,
         stripe_pages: 2,
@@ -3664,7 +3511,6 @@ fn v4_streaming_page_encode_unaligned_batches_and_threads_byte_identical() {
     assert_eq!(fin_mono.stripe_count, 3);
     let bytes_mono = fin_mono.output.to_bytes().unwrap();
 
-    // B: Odd unaligned slices via `push_batch_with_source_array`, 4 encode threads.
     let opts_4t = VixV4WriteOptions {
         page_rows,
         stripe_pages: 2,
@@ -3695,7 +3541,6 @@ fn v4_streaming_page_encode_unaligned_batches_and_threads_byte_identical() {
         "unaligned 4-thread streaming v4 write must be byte-identical to monolithic 1-thread write"
     );
 
-    // C: Page-aligned slices via `push_batch`, 4 encode threads.
     let mut w_aligned = VixV4Writer::new(&schema, opts_4t, true).unwrap();
     let mut off = 0usize;
     while off < total_rows {
@@ -3722,7 +3567,6 @@ fn v4_streaming_page_encode_unaligned_batches_and_threads_byte_identical() {
         "aligned 4-thread streaming v4 write must be byte-identical"
     );
 
-    // Verify full readback including `_timestamp`, `_source`, `_original`, and analytical columns.
     let reader = VixDocsV4::open(Bytes::from(bytes_unaligned)).unwrap();
     assert_eq!(reader.row_count(), total_rows as u64);
     assert_eq!(reader.page_count(), 5);
@@ -3780,9 +3624,6 @@ fn v4_streaming_wide_sparse_interleaved_keeps_memory_bounded_and_single_stripe()
         buffer::{BooleanBuffer, MutableBuffer, NullBuffer, ScalarBuffer},
     };
 
-    // 100 interleaved schemas x 10 Int64 cols = 1,000 analytical cols, 16 pages x 1,024 rows.
-    // Expanded dense value slots across 16 pages would be 128 MiB; streaming page-by-page
-    // encoding immediately compresses each 1%-density page with `PageCodec::Sparse`.
     const N_GROUPS: usize = 100;
     const COLS_PER_GROUP: usize = 10;
     const N_COLS: usize = N_GROUPS * COLS_PER_GROUP;
@@ -3856,7 +3697,6 @@ fn v4_streaming_wide_sparse_interleaved_keeps_memory_bounded_and_single_stripe()
     assert_eq!(fin.row_count, (PAGES * PAGE_ROWS) as u64);
 
     let reader = VixDocsV4::open(Bytes::from(fin.output.to_bytes().unwrap())).unwrap();
-    // Spot-check columns from first, middle, and last schema groups across all pages.
     let mut rows_checked = 0usize;
     reader
         .scan_page_range_with_filter(
@@ -3899,7 +3739,7 @@ fn v4_stripe_max_encoded_bytes_splits_dense_wide_table_on_page_boundaries() {
 
     const N_COLS: usize = 64;
     const PAGE_ROWS: usize = 512;
-    const PAGES: usize = 8; // 8 x 256 KiB = 2 MiB of incompressible Float64 pages
+    const PAGES: usize = 8;
 
     let mut fields = Vec::with_capacity(N_COLS + 1);
     fields.push(Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false));
@@ -3912,7 +3752,6 @@ fn v4_stripe_max_encoded_bytes_splits_dense_wide_table_on_page_boundaries() {
         VixV4WriteOptions {
             page_rows: PAGE_ROWS,
             stripe_pages: 64,
-            // ~256 KiB/page encoded -> flush every 2 pages cleanly on page boundaries.
             stripe_max_encoded_bytes: 512 * 1024,
             encode_threads: 4,
             ..Default::default()
@@ -4032,9 +3871,6 @@ fn v4_writer_drop_without_finish_shuts_down_worker_pool_cleanly() {
 fn v4_page_encode_scratch_grows_buffer_across_increasing_incompressible_pages() {
     use arrow::array::{ArrayRef, BinaryArray};
 
-    // Reproduces the `Vec::reserve` after `clear()` trap: when a worker compresses an
-    // incompressible page of size `S` and then one of size `~1.5 * S` (`old_cap < bound < 2 * old_cap`),
-    // the reused scratch buffer must grow to at least `compress_bound(new_len)`.
     let mut state = 0xa5a5_5a5a_1357_9bdfu64;
     let mut make_incompressible_bin_page = |bytes_per_row: usize| -> ArrayRef {
         let rows = 512usize;
@@ -4112,15 +3948,12 @@ fn v4_concurrent_page_table_preload_coalesces_v1_and_v2() {
         w.push_batch(batch.clone(), src.clone(), None).unwrap();
         let data = Bytes::from(w.finish().unwrap().output.to_bytes().unwrap());
 
-        // Open once, detach `shared` (empty `tail_bytes` on rebound handles so v2 MUST fetch
-        // `page_tables_v4` from the range source).
         let open_src = CountingRangeSource::new(data.clone());
         let opener =
             VixDocsV4::open_ranged(Arc::clone(&open_src) as Arc<dyn VixRangeSource>).unwrap();
         assert_eq!(opener.meta().meta_version, meta_version);
         let shared = opener.shared();
 
-        // Race 8 concurrent threads calling `preload_columns_by_name` on the cold `shared`.
         let rebound_src = CountingRangeSource::new(data);
         let barrier = Arc::new(std::sync::Barrier::new(8));
         std::thread::scope(|s| {

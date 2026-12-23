@@ -82,8 +82,6 @@ use super::{
 };
 use crate::vix::source::{FetchStats, ReadOperation, VixReadMode, vix_read_mode};
 
-/// Minimum compressed object bytes per intra-file slice when splitting `.vix` v4 files
-/// across `V4PartialAggExec` partitions (avoids over-fragmenting small files).
 const MIN_BYTES_PER_V4_SLICE: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -99,16 +97,14 @@ type SharedOpenMap = Arc<
     >,
 >;
 
-/// Physical optimizer pass for follower plans (invoked after `ProjectionPushdown` and
-/// `aggregate_optimize_rewrite`).
 #[cfg(test)]
 pub fn push_v4_partial_agg(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
     push_v4_partial_agg_with_options(plan, None, true)
 }
 
-/// Variant of [`push_v4_partial_agg`] that accepts an explicit DataFusion `target_partitions`
-/// budget so single/few-file v4 scans can split across cores even when no `RoundRobinBatch`
-/// repartition sits below `AggregateExec(Partial)`.
+/// Rewrite eligible partial aggregates over `VixCoreSource` into `V4PartialAggExec`,
+/// using an explicit DataFusion `target_partitions` budget so single/few-file v4 scans
+/// can split across cores even when no `RoundRobinBatch` sits below `AggregateExec(Partial)`.
 pub fn push_v4_partial_agg_with_target_partitions(
     plan: Arc<dyn ExecutionPlan>,
     target_partitions: usize,
@@ -116,8 +112,6 @@ pub fn push_v4_partial_agg_with_target_partitions(
     push_v4_partial_agg_with_options(plan, Some(target_partitions), true)
 }
 
-/// Configurable entry point (used by tests and A/B benchmarks to compare unsliced vs sliced
-/// `V4PartialAggExec` execution on identical plans).
 fn push_v4_partial_agg_with_options(
     plan: Arc<dyn ExecutionPlan>,
     target_partitions: Option<usize>,
@@ -131,8 +125,6 @@ fn push_v4_partial_agg_with_options(
             return Ok(Transformed::no(node));
         }
 
-        // Case 1: `AggregateExec(Partial)` directly over `DataSourceExec(VixCoreSource)`.
-        // Case 1: `AggregateExec(Partial)` over `[ProjectionExec] -> [RepartitionExec(RoundRobin)] -> DataSourceExec(VixCoreSource)`.
         let (top_proj, after_top_proj) =
             if let Some(proj) = agg.input().downcast_ref::<ProjectionExec>() {
                 (Some(proj), proj.input())
@@ -149,9 +141,6 @@ fn push_v4_partial_agg_with_options(
             return Ok(Transformed::yes(rewritten));
         }
 
-        // Case 2: `AggregateExec(Partial)` over `[ProjectionExec] -> UnionExec` where >= 1 child
-        // is a vix `DataSourceExec` (e.g. P1 with late WAL rows under `ProjectionExec -> UnionExec`,
-        // or P3 indexed `DataSourceExec` + unindexed `FilterExec -> DataSourceExec`).
         if let Some(union_exec) = after_top_proj.downcast_ref::<UnionExec>()
             && union_exec.children().len() >= 2
         {
@@ -214,7 +203,6 @@ fn is_agg_candidate(agg: &AggregateExec) -> bool {
 enum ScanColOrigin {
     Direct { name: String, dt: DataType },
     CastToF64 { name: String, src_dt: DataType },
-    /// CSE-factored `col = 'lit'` pushed into `DataSourceExec` / `ProjectionExec`.
     EqStr { name: String, lit: String },
     Unsupported,
 }
@@ -277,8 +265,6 @@ fn try_rewrite_single_input(
     let Some(dse) = leaf.downcast_ref::<DataSourceExec>() else {
         return Ok(None);
     };
-    // Determine how many partitions we may split few-file v4 scans into without breaking
-    // upstream `SinglePartition` expectations.
     let slice_budget = if !enable_v4_slicing {
         None
     } else if let Some(n) = round_robin_parts {
@@ -297,10 +283,8 @@ fn try_rewrite_single_input(
     let exec_arc: Arc<dyn ExecutionPlan> = Arc::new(exec);
     if let Some(n) = round_robin_parts {
         if produced_parts == n {
-            // Intra-file slicing already produced the exact `n` partitions expected upstream.
             Ok(Some(exec_arc))
         } else {
-            // Preserve exact output partition count expected by upstream operators.
             let repart = RepartitionExec::try_new(exec_arc, Partitioning::RoundRobinBatch(n))?;
             Ok(Some(Arc::new(repart)))
         }
@@ -309,8 +293,6 @@ fn try_rewrite_single_input(
     }
 }
 
-/// Resolve one `ProjectionExpr` expression against an input column table (shared between
-/// `VixCoreSource.projection_exprs()` and an outer `ProjectionExec` above `DataSourceExec` / `UnionExec`).
 fn resolve_proj_expr(
     expr: &dyn PhysicalExpr,
     lookup: &dyn Fn(&Column) -> Option<ScanColOrigin>,
@@ -433,7 +415,6 @@ fn scalar_as_i64(sv: &ScalarValue) -> Option<i64> {
     }
 }
 
-/// Match `CASE WHEN col = 'lit' THEN then_i64 [ELSE else_i64] END` (and `CASE col WHEN 'lit' ...`).
 fn match_case_eq_str(
     expr: &Arc<dyn PhysicalExpr>,
     scan_cols: &[ScanColOrigin],
@@ -510,14 +491,10 @@ struct LoweredAggSpec {
     keys: Vec<V4GroupKeySpec>,
     key_out_types: Vec<DataType>,
     aggs: Vec<V4AggExprSpec>,
-    /// Output Arrow DataTypes of each lowered aggregate's partial-state column(s).
     agg_state_types: Vec<Vec<DataType>>,
-    /// For `CollectF64` (`__oo_shared_percentiles`) slots: `Some(max_centroids)`.
     tdigest_max_centroids: Vec<Option<usize>>,
 }
 
-/// Split `file_scan_config.file_groups` across up to `target_partitions` partitions by attaching
-/// disjoint [`VixV4ScanSlice`] ranges to large `.vix` files when `file_count < target_partitions`.
 fn split_v4_file_groups(
     file_scan_config: &FileScanConfig,
     target_partitions: usize,
@@ -540,7 +517,6 @@ fn split_v4_file_groups(
         return file_scan_config.clone();
     }
 
-    // Determine per-file max slice cap (bytes threshold, plus exact page count if already warm).
     let mut cached_pages: Vec<Option<usize>> = Vec::with_capacity(files.len());
     let mut max_slices: Vec<usize> = Vec::with_capacity(files.len());
     for file in &files {
@@ -560,14 +536,12 @@ fn split_v4_file_groups(
         max_slices.push(bytes_cap.min(pages_cap).clamp(1, target_partitions));
     }
 
-    // D'Hondt size-proportional slice allocation starting from 1 slice per file.
     let mut alloc: Vec<usize> = vec![1; files.len()];
     let mut remaining = target_partitions.saturating_sub(files.len());
     while remaining > 0 {
         let best = (0..files.len())
             .filter(|&i| alloc[i] < max_slices[i])
             .max_by(|&a, &b| {
-                // Compare `size_a / alloc_a` vs `size_b / alloc_b` without float rounding.
                 let lhs = u128::from(files[a].object_meta.size) * (alloc[b] as u128);
                 let rhs = u128::from(files[b].object_meta.size) * (alloc[a] as u128);
                 lhs.cmp(&rhs).then_with(|| b.cmp(&a))
@@ -607,10 +581,6 @@ fn split_v4_file_groups(
         .build()
 }
 
-/// Collect all logical column names needed by `lowered`, `column_bounds`, `str_predicates`,
-/// and optional `timestamp_filter` so the primary cold-open handle (which still carries
-/// `tail_bytes`) can warm `page_tables_cache` once for all concurrent slices on both
-/// `META_VERSION_V1` and `META_VERSION_V2`.
 fn collect_preload_col_names<'a>(
     lowered: &'a LoweredAggSpec,
     timestamp_filter: Option<(i64, i64)>,
@@ -652,7 +622,6 @@ fn collect_preload_col_names<'a>(
     cols
 }
 
-/// Clear intra-file page slicing before handing a file to the whole-file DataFusion fallback.
 fn clear_v4_slice_range(mut file: PartitionedFile) -> PartitionedFile {
     if file.extensions.get::<VixV4ScanSlice>().is_some() {
         file.extensions.insert(VixV4ScanSlice::default());
@@ -697,7 +666,6 @@ fn try_build_v4_partial_agg(
     };
     let out_schema = agg.schema();
 
-    // 1. Lower GROUP BY keys.
     let mut keys = Vec::with_capacity(agg.group_expr().expr().len());
     let mut key_out_types = Vec::with_capacity(agg.group_expr().expr().len());
     for (k_idx, (g_expr, _name)) in agg.group_expr().expr().iter().enumerate() {
@@ -732,7 +700,6 @@ fn try_build_v4_partial_agg(
         key_out_types.push(out_dt);
     }
 
-    // 2. Lower AggregateFunctionExprs and validate exact partial-state schema alignment!
     let mut aggs = Vec::with_capacity(agg.aggr_expr().len());
     let mut agg_state_types: Vec<Vec<DataType>> = Vec::with_capacity(agg.aggr_expr().len());
     let mut tdigest_max_centroids: Vec<Option<usize>> = Vec::with_capacity(agg.aggr_expr().len());
@@ -773,8 +740,6 @@ fn try_build_v4_partial_agg(
                 } else if let Some((ScanColOrigin::Direct { name, dt }, cast_dt)) =
                     resolve_expr_to_scan_col(&args[0], &scan_cols)
                 {
-                    // Only lossless casts can preserve exact nullness and never error (e.g. reject
-                    // `COUNT(CAST(str_col AS Int64))`).
                     if let Some(cdt) = &cast_dt
                         && !(is_utf8_dt(dt) && is_utf8_dt(cdt))
                     {
@@ -992,12 +957,7 @@ fn try_build_v4_partial_agg(
     }))
 }
 
-/// Partition-local buffered TDigest sink for `__oo_shared_percentiles`.
-/// Buffers up to `PER_GROUP_FLUSH_LEN` f64s per group (capped at `PARTITION_MAX_BUFFERED`
-/// across all groups in the partition) before sorting + merging into `TDigest`, cutting
-/// TDigest merge frequency 10–40x vs DataFusion's per-batch `GroupsAccumulator`.
 struct TDigestF64Sink {
-    /// Indexed by `agg_idx`; `Some(...)` for `CollectF64` slots.
     slots: Vec<Option<TDigestSlot>>,
 }
 
@@ -1009,9 +969,7 @@ struct TDigestSlot {
 }
 
 const PER_GROUP_FLUSH_LEN: usize = 16_384;
-const PARTITION_MAX_BUFFERED: usize = 131_072; // 1 MiB cap per partition
-/// Per-partition group cap before early-emitting a Partial batch and clearing `V4AggTable`,
-/// bounding memory tightly even on high-cardinality `GROUP BY trace_id` queries.
+const PARTITION_MAX_BUFFERED: usize = 131_072;
 const MAX_GROUPS_BEFORE_EARLY_EMIT: usize = 32_768;
 
 impl TDigestSlot {
@@ -1157,7 +1115,6 @@ impl V4F64Sink for TDigestF64Sink {
     }
 }
 
-/// Convert accumulated `V4AggTable` + `TDigestF64Sink` into a DataFusion Partial-mode `RecordBatch`.
 fn build_partial_batch(
     schema: &SchemaRef,
     lowered: &LoweredAggSpec,
@@ -1171,7 +1128,6 @@ fn build_partial_batch(
 
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
 
-    // 1. Key columns.
     for (k_idx, out_dt) in lowered.key_out_types.iter().enumerate() {
         let vals = &table.key_cols[k_idx];
         let arr: ArrayRef = match out_dt {
@@ -1289,7 +1245,6 @@ fn build_partial_batch(
         columns.push(arr);
     }
 
-    // 2. Partial aggregate state columns.
     for (agg_idx, state) in table.agg_cols.iter().enumerate() {
         let st_types = &lowered.agg_state_types[agg_idx];
         match state {
@@ -1409,7 +1364,6 @@ fn build_partial_batch(
     Ok(Some(RecordBatch::try_new(Arc::clone(schema), columns)?))
 }
 
-/// Minimal `VixReadOperation` forwarding cancellation from `ReadOperation` into `VixDocsV4`.
 struct V4AggReadOp {
     io: Arc<ReadOperation>,
 }
@@ -1434,8 +1388,6 @@ pub struct V4PartialAggExec {
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
-    /// Coalesces cold `VixDocs::open_ranged` calls across sibling slices of the same file so
-    /// `K` partitions never pay `K` redundant footer/metadata reads.
     shared_opens: SharedOpenMap,
 }
 
@@ -1574,8 +1526,6 @@ impl ExecutionPlan for V4PartialAggExec {
                 io: Arc::clone(&io_operation),
             });
 
-            // Prepare range sources / whole-object bytes for each file asynchronously where needed,
-            // then run the tight v4 aggregation loop on `VORTEX_RUNTIME`.
             enum PreparedFile {
                 Ranged {
                     file: PartitionedFile,
@@ -1636,8 +1586,6 @@ impl ExecutionPlan for V4PartialAggExec {
             let skip_c = v4_files_skip.clone();
             let elapsed_c = elapsed_compute.clone();
 
-            // Stream partial batches over a bounded channel so high-cardinality GROUP BY
-            // early-emits incrementally with backpressure and never buffers unbounded output!
             let (tx, rx) = tokio::sync::mpsc::channel::<Result<RecordBatch>>(2);
             let (fb_tx, fb_rx) = tokio::sync::oneshot::channel::<Vec<PartitionedFile>>();
             let rows_metric_bg = output_rows.clone();
@@ -1667,7 +1615,6 @@ impl ExecutionPlan for V4PartialAggExec {
                                     let slice = full.slice(off, len);
                                     rows_metric_bg.add(slice.num_rows());
                                     if tx.blocking_send(Ok(slice)).is_err() {
-                                        // Downstream cancelled/dropped.
                                         table.clear();
                                         sink.clear();
                                         resv.resize(0);
@@ -1736,16 +1683,12 @@ impl ExecutionPlan for V4PartialAggExec {
                                             )),
                                             Some(CoalescedOpen::NonV4) => {
                                                 if is_primary_slice {
-                                                    // Primary slice delegates whole non-v4 file to fallback.
                                                     None
                                                 } else {
-                                                    // Sibling slices skip non-v4 file cleanly (zero duplication).
                                                     continue;
                                                 }
                                             }
                                             Some(CoalescedOpen::NotFound) => {
-                                                // Already logged and scheduled for stale-row cleanup
-                                                // by the sibling slice that observed NotFound.
                                                 continue;
                                             }
                                             None => {
@@ -1772,9 +1715,6 @@ impl ExecutionPlan for V4PartialAggExec {
                                                                     )
                                                                     .is_some();
                                                                 if !skippable {
-                                                                    // Warm page tables while `v4` still holds
-                                                                    // `tail_bytes` (0-RTT v2 tail hit or 1
-                                                                    // coalesced fetch; 1 v1 zstd decode).
                                                                     let preload_cols =
                                                                         collect_preload_col_names(
                                                                             &lowered_clone,
@@ -1842,7 +1782,6 @@ impl ExecutionPlan for V4PartialAggExec {
                             };
 
                             let Some(docs_res) = docs_res else {
-                                // Primary slice notified via coalesced open that file is non-v4.
                                 fb_c.add(1);
                                 fallback_files.push(clear_v4_slice_range(file));
                                 continue;
@@ -1994,7 +1933,6 @@ impl ExecutionPlan for V4PartialAggExec {
             ));
             let fb_out_schema = Arc::clone(&out_schema);
             let fb_tail = stream::once(async move {
-                // Keep `_op_owner` alive until the stream finishes or is cancelled/dropped.
                 let _keep_op_owner = _op_owner;
                 if let Err(join_err) = producer.await {
                     return Err(DataFusionError::Execution(format!(
@@ -2277,7 +2215,7 @@ mod tests {
         let base_map = extract(&baseline_batches);
         let v4_map = extract(&v4_batches);
         assert_eq!(base_map.len(), v4_map.len());
-        assert_eq!(base_map.len(), 5); // NULL, svc-a, svc-b, svc-c, svc-v3
+        assert_eq!(base_map.len(), 5);
         for (k, bv) in &base_map {
             let vv = v4_map.get(k).expect("missing group in v4 output");
             assert_eq!(bv.0, vv.0, "COUNT(*) mismatch for {k:?}");
@@ -2302,10 +2240,6 @@ mod tests {
     #[tokio::test]
     async fn v4_partial_agg_all_null_group_two_key_zero_key_and_direct_dse() {
         let store = Arc::new(InMemory::new());
-        // Build a v4 file with:
-        // - group "all-null": all value columns are NULL (tests AVG/SUM/MIN/MAX/CASE/TDigest nullability)
-        // - group "no-err": span_status is constant "OK" (tests Dict/Const 0-error CASE ELSE 0 vs no-ELSE NULL)
-        // - group "mix": mixed values + NULLs
         let schema = Arc::new(Schema::new(vec![
             Field::new("_timestamp", DataType::Int64, false),
             Field::new("service_name", DataType::Utf8View, true),
@@ -2361,8 +2295,6 @@ mod tests {
                 .unwrap();
         }
 
-        // target_partitions = 2 with 3 files -> direct `AggregateExec(Partial) -> DataSourceExec`
-        // (no `RoundRobinBatch`), matching prod P1 / vpc plans!
         let session_cfg = datafusion::prelude::SessionConfig::new().with_target_partitions(2);
         let ctx = SessionContext::new_with_config(session_cfg);
         ctx.register_udaf(
@@ -2396,7 +2328,6 @@ mod tests {
         )
         .unwrap();
 
-        // 1. All-NULL group + CASE ELSE 0 vs CASE without ELSE + AVG + TDigest
         let sql1 = "SELECT service_name, \
             COUNT(*) AS c, \
             COUNT(bytes) AS cb, \
@@ -2417,7 +2348,6 @@ mod tests {
             arrow::util::pretty::pretty_format_batches(&v4_1_out).unwrap().to_string()
         );
 
-        // 2. Two-key GROUP BY (DictUtf8 x DictUtf8, like P3)
         let sql2 = "SELECT service_name, span_status, COUNT(*) AS c, AVG(duration) AS av \
             FROM t GROUP BY service_name, span_status ORDER BY service_name, span_status";
         let base2 = ctx.sql(sql2).await.unwrap().create_physical_plan().await.unwrap();
@@ -2430,7 +2360,6 @@ mod tests {
             arrow::util::pretty::pretty_format_batches(&v4_2_out).unwrap().to_string()
         );
 
-        // 3. Zero-key global aggregation
         let sql3 = "SELECT COUNT(*) AS c, SUM(bytes) AS sb, AVG(duration) AS av, \
             MIN(duration) AS mi, MAX(duration) AS ma FROM t";
         let base3 = ctx.sql(sql3).await.unwrap().create_physical_plan().await.unwrap();
@@ -2443,7 +2372,6 @@ mod tests {
             arrow::util::pretty::pretty_format_batches(&v4_3_out).unwrap().to_string()
         );
 
-        // 4. Exact P1 live-dev shape: `AggregateExec(Partial) -> ProjectionExec(CAST duration) -> UnionExec([vix DataSourceExec, WAL MemoryTable])`!
         let wal_batch = RecordBatch::try_new(
             Arc::new(Schema::new(vec![
                 Field::new("_timestamp", DataType::Int64, false),
@@ -2488,7 +2416,6 @@ mod tests {
             arrow::util::pretty::pretty_format_batches(&v4_4_out).unwrap().to_string()
         );
 
-        // 5. CSE EqStr inside `ProjectionExec -> UnionExec` (Item 5: 2x CASE WHEN span_status = 'ERROR')
         let sql5 = "SELECT service_name, \
             SUM(CASE WHEN span_status = 'ERROR' THEN 1 ELSE 0 END) AS e0, \
             SUM(CASE WHEN span_status = 'ERROR' THEN 1 END) AS e1 \
@@ -2514,8 +2441,6 @@ mod tests {
         use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
         use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 
-        // 1. Item 1: High-cardinality GROUP BY (100k unique keys across 2 files) respects
-        //    a tight 4 MiB MemoryPool via early-emit flushing and releases all memory on drop.
         let rows = 60_000usize;
         let hc_schema = Arc::new(Schema::new(vec![
             Field::new("_timestamp", DataType::Int64, false),
@@ -2596,12 +2521,9 @@ mod tests {
         let out = collect(leaf, ctx.task_ctx()).await.unwrap();
         let total_rows: usize = out.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(total_rows, rows * 2);
-        // Early-emit must have split the 60k unique keys per partition into multiple flushed batches!
         assert!(out.len() >= 2, "expected early-emit multiple batches, got {}", out.len());
         assert_eq!(pool.reserved(), 0, "MemoryPool reservation leaked after stream completion");
 
-        // 2. Item 2: COUNT(CAST(str_col AS BIGINT)) must NOT be rewritten into V4PartialAggExec,
-        //    so invalid numeric strings still surface DataFusion's cast error!
         let bad_schema = Arc::new(Schema::new(vec![
             Field::new("_timestamp", DataType::Int64, false),
             Field::new("grp", DataType::Utf8View, true),
@@ -2632,7 +2554,6 @@ mod tests {
             ObjectStoreUrl::parse("mem://cast_fix/").unwrap().as_ref(),
             Arc::clone(&store2) as Arc<dyn ObjectStore>,
         );
-        // Register logical schema with `k: Int32` (Item 3!) and `str_col: Utf8View` (Item 2!)
         let bad_logical = Arc::new(Schema::new(vec![
             Field::new("_timestamp", DataType::Int64, false),
             Field::new("grp", DataType::Utf8View, true),
@@ -2671,8 +2592,6 @@ mod tests {
             "invalid string cast must still error"
         );
 
-        // 3. Item 3: Int32 logical schema over widened Int64 physical file (5_000_000_000 > i32::MAX)
-        //    must fall back to DataFusion checked cast and error instead of silently truncating to 705032704!
         let p_i32 = ctx2
             .sql("SELECT k, COUNT(*), MIN(k), MAX(k) FROM t_bad GROUP BY k")
             .await
@@ -2716,7 +2635,6 @@ mod tests {
             svc.push(Some(svcs[i % svcs.len()]));
             status.push(Some(if i % 7 == 0 { "ERROR" } else { "OK" }));
             dur.push(Some(((i * 19) % 5000) as i64));
-            // High-entropy per-row payload so compressed file reliably exceeds MIN_BYTES_PER_V4_SLICE.
             let pad = next_pad(pad_bytes);
             src.push(format!("{{\"id\":{i},\"p\":\"{pad}\"}}"));
         }
@@ -2812,7 +2730,6 @@ mod tests {
 
     #[tokio::test]
     async fn v4_partial_agg_intra_file_slicing_cold_warm_and_mixed_v3_parity() {
-        // Build >=8 MiB v4 file (32 pages of 1024 rows) and >=4 MiB v3 file so 4-way slicing triggers.
         let big_v4 = build_padded_v4_file(32 * 1024, 1_000, 512);
         assert!(
             big_v4.len() as u64 >= MIN_BYTES_PER_V4_SLICE * 4,
@@ -2834,7 +2751,6 @@ mod tests {
             Field::new("_source", DataType::Utf8View, false),
         ]));
 
-        // Case A: Single large v4 file, target_partitions = 4 (cold first run, then warm second run).
         let store1 = Arc::new(InMemory::new());
         store1
             .put(&ObjPath::from("single_big_v4.vix"), big_v4.clone().into())
@@ -2875,7 +2791,6 @@ mod tests {
             .await
             .unwrap();
 
-        // Cold run (file not in V4_DOCS_CACHE when plan is rewritten -> logical_slice path + coalesced open).
         let sliced_cold = push_v4_partial_agg(Arc::clone(&base_plan)).unwrap();
         let cold_str = displayable(sliced_cold.as_ref()).indent(true).to_string();
         assert!(
@@ -2896,7 +2811,6 @@ mod tests {
                 .to_string()
         );
 
-        // Warm run (file is now in V4_DOCS_CACHE -> eager page_range path).
         let sliced_warm = push_v4_partial_agg(base_plan).unwrap();
         let warm_out = collect(sliced_warm, ctx1.task_ctx()).await.unwrap();
         assert_eq!(
@@ -2908,9 +2822,6 @@ mod tests {
                 .to_string()
         );
 
-        // Case B: Mixed large v3 + large v4 files with target_partitions = 4.
-        // Both files receive >1 slices, verifying coalesced NonV4 detection and primary-only fallback
-        // produce ZERO duplicate rows.
         let store2 = Arc::new(InMemory::new());
         store2
             .put(&ObjPath::from("mix_v4.vix"), big_v4.into())
@@ -3003,7 +2914,6 @@ mod tests {
             ts.push(ts_base + (i as i64) * 10);
             svc.push(Some(svcs[i % svcs.len()]));
             status.push(Some(if i % 7 == 0 { "ERROR" } else { "OK" }));
-            // Sparse column: NULL on 3 out of every 4 pages so MetaV4 v2 sparse bitmap is exercised.
             let page = i / 1024;
             sparse.push(if page % 4 == 1 {
                 Some(if i % 2 == 0 { "hot" } else { "cold" })
@@ -3155,7 +3065,6 @@ mod tests {
         assert!(v4_m2.len() as u64 >= MIN_BYTES_PER_V4_SLICE * 4);
         assert!(v3_file.len() as u64 >= MIN_BYTES_PER_V4_SLICE * 2);
 
-        // Verify actual MetaV4 versions of the generated files.
         assert_eq!(
             VixDocs::open(v4_m1.clone()).unwrap().as_v4().unwrap().meta().meta_version,
             1
@@ -3179,8 +3088,6 @@ mod tests {
                    SUM(CASE WHEN span_status = 'ERROR' THEN 1 ELSE 0 END) AS errs \
                    FROM t GROUP BY service_name, sparse_tag ORDER BY service_name, sparse_tag";
 
-        // 1. Cold MetaV4 v2 single-file 4-way slicing: verify exact parity AND coalesced cold open
-        //    + page-table fetch (zero bytes amplification vs unsliced!).
         let raw_u = Arc::new(InMemory::new());
         raw_u
             .put(&ObjPath::from("cold_v2_unsliced.vix"), v4_m2.clone().into())
@@ -3274,9 +3181,6 @@ mod tests {
                 .to_string(),
             "MetaV4 v2 sliced vs unsliced parity mismatch"
         );
-        // Coalesced open + coalesced v2 page_tables_v4 preload: 4 slices must perform strictly
-        // 1 open GET and 0 duplicate page-table GETs (at most 1 data GET per slice on a 1-stripe
-        // file, never 4x open/metadata fetches).
         assert!(
             gets_s <= gets_u + 3,
             "cold MetaV4 v2 sliced GETs not coalesced: sliced={gets_s} ({bytes_s}B) vs unsliced={gets_u} ({bytes_u}B)"
@@ -3286,8 +3190,6 @@ mod tests {
             "cold MetaV4 v2 sliced bytes unexpectedly high: sliced={bytes_s}B vs unsliced={bytes_u}B"
         );
 
-        // 2. Three-way mixed table: MetaV4 v1 + MetaV4 v2 + legacy v3 in one query, target_partitions=8
-        //    (cold first run, then warm second run).
         let store_mix = Arc::new(InMemory::new());
         store_mix
             .put(&ObjPath::from("mix_m1.vix"), v4_m1.clone().into())
@@ -3332,7 +3234,6 @@ mod tests {
         let mix_base_out = collect(Arc::clone(&mix_base_plan), ctx_mix.task_ctx())
             .await
             .unwrap();
-        // Cold sliced run
         let mix_cold = push_v4_partial_agg(Arc::clone(&mix_base_plan)).unwrap();
         let mix_cold_str = displayable(mix_cold.as_ref()).indent(true).to_string();
         assert!(
@@ -3349,7 +3250,6 @@ mod tests {
                 .to_string(),
             "mixed v1+v2+v3 cold sliced parity mismatch"
         );
-        // Warm sliced run
         let mix_warm = push_v4_partial_agg(mix_base_plan).unwrap();
         let mix_warm_out = collect(mix_warm, ctx_mix.task_ctx()).await.unwrap();
         assert_eq!(
@@ -3362,7 +3262,6 @@ mod tests {
             "mixed v1+v2+v3 warm sliced parity mismatch"
         );
 
-        // 3. `.vxi` v1/v2 `VixScanSelection` bitmap parity across sliced MetaV4 v1 + MetaV4 v2 files.
         let store_sel = Arc::new(InMemory::new());
         store_sel
             .put(&ObjPath::from("sel_m1.vix"), v4_m1.into())
@@ -3393,7 +3292,6 @@ mod tests {
                 Arc::new(datafusion::datasource::listing::ListingTable::try_new(cfg_sel).unwrap()),
             )
             .unwrap();
-        // Attach a sparse RowIdBitmap (crossing every page/slice boundary) to both files' DataSourceExec.
         let selected_rows: Vec<u32> = (0..(32 * 1024) as u32).filter(|r| r % 13 == 3).collect();
         let bitmap = Arc::new(config::meta::stream::RowIdBitmap::from_row_ids(
             32 * 1024,
@@ -3487,8 +3385,6 @@ mod tests {
             Field::new("_source", DataType::Utf8View, false),
         ]));
 
-        // Canonical 9-segment `files/.../*.vix` path so `stale_row_cleanup_key` recognizes it as
-        // a tracked data file whose external 404 degrades to empty.
         let obj_path =
             ObjPath::from("files/org1/logs/s1/2026/12/21/00/deleted_sliced_v4_test.vix");
         let raw = Arc::new(InMemory::new());
@@ -3529,7 +3425,6 @@ mod tests {
             "expected 4-partition sliced V4PartialAggExec:\n{plan_str}"
         );
 
-        // Simulate external deletion (e.g. lifecycle expiry / compaction GC) before execution.
         raw.delete(&obj_path).await.unwrap();
         store.reset();
 
@@ -3545,8 +3440,6 @@ mod tests {
 
     #[tokio::test]
     async fn v4_partial_agg_sliced_cold_pruned_file_skips_page_table_preload() {
-        // MetaV4 v1 stores page tables compressed in `V1Zstd`; preloading decodes them into
-        // `VixDocsV4Shared.page_tables_cache`, measurably increasing `retained_bytes()`.
         let v4_m1 = build_padded_v4_file_ver(32 * 1024, 1_000, 512, 1);
         assert!(v4_m1.len() as u64 >= MIN_BYTES_PER_V4_SLICE * 4);
         let fresh_unloaded_bytes = VixDocs::open(v4_m1.clone())
@@ -3579,10 +3472,6 @@ mod tests {
             ListingTableUrl::parse("mem://v4pruned/").unwrap(),
         )
         .with_listing_options(
-            // File timestamps are ~1_000..340_000; push a disjoint time window directly into
-            // `VixCoreFormat` (matching real OpenObserve scans) so the plan rewrites to
-            // 4-partition `V4PartialAggExec` and `file_provably_skippable` prunes the file from
-            // footer stats alone.
             datafusion::datasource::listing::ListingOptions::new(Arc::new(VixCoreFormat::new(
                 Some((999_999_999, 2_000_000_000)),
             )))

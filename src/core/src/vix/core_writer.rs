@@ -665,7 +665,6 @@ impl RebuildGate {
         if self.headroom_bytes == 0 || rss == 0 || self.envelope_bytes == 0 {
             return true;
         }
-        // Conservative 4x expansion margin per small rebuild, capped by heavy headroom.
         let per_small = input_bytes
             .saturating_mul(4)
             .max(64 * 1024 * 1024)
@@ -753,10 +752,6 @@ impl RebuildGate {
             {
                 break;
             }
-            // Timed wait so a rising-then-falling RSS (no permit dropped, just
-            // memory freed by a query or flush) is still re-checked within 1s,
-            // and cancellation is observed promptly without adding a global
-            // registry.
             self.cv
                 .wait_for(&mut state, std::time::Duration::from_secs(1));
         }
@@ -991,10 +986,6 @@ fn build_encode_threads() -> usize {
         if cluster::LOCAL_NODE.is_ingester() && !cluster::LOCAL_NODE.is_compactor() {
             cpus
         } else if cluster::LOCAL_NODE.is_compactor() {
-            // Dedicated compactors execute ~75% of L0 segment builds; using
-            // 1 thread starved each build to 40-65 s wall time and stretched
-            // the unbuilt WAL tail. Cap at 2-4 threads so builds finish 3-4x
-            // faster without starving concurrent compaction merge workers.
             (cpus / 3).clamp(2, 4).min(cpus)
         } else {
             1
@@ -2132,8 +2123,6 @@ pub enum CoreMergeMode {
     /// Refuse every rebuild fallback. Used by batches above the safe rebuild
     /// size ceiling.
     IndexedOnly,
-    /// M31b shape-D non-final hop: merge docs only without building an interim
-    /// inverted index sidecar (index will be built once on the final/settled hop).
     IndexOff,
 }
 
@@ -4126,9 +4115,7 @@ fn merge_core_files_indexed(
 /// and carry per-row byte sizes for the window accounting.
 struct MergeChunk {
     timestamps: Int64Array,
-    /// Sparse preserved columns present in this input, aligned 1:1 with `present_preserved`.
     cs: Vec<ArrayRef>,
-    /// Sorted indices into `plan.preserved` for the columns stored in `cs`.
     present_preserved: Arc<[usize]>,
     source: StringArray,
     /// All-null when the input has no `_original` column; ignored when the
@@ -4386,9 +4373,6 @@ fn normalize_merge_chunk(
         Some(index) => as_string_array(batch.column(index))?,
         None => StringArray::new_null(rows),
     };
-    // Store ONLY columns physically present in this input file (~5-10% of union width
-    // on wide OTel streams). Absent/known-empty columns are omitted from chunks and
-    // cursors and shared as O(1) null arrays only when materializing output windows.
     let mut cs = Vec::with_capacity(scan.present_preserved.len());
     for (&preserved_idx, &input_index) in scan
         .present_preserved
@@ -4407,10 +4391,6 @@ fn normalize_merge_chunk(
     for column in &cs {
         accessors.push(VarBytes::new(column.as_ref()));
     }
-    // At the window peak both staged and interleaved value buffers are
-    // live. Charge fixed overhead ONLY for columns present in this input
-    // (absent columns share one cached null array at output time), preventing
-    // wide sparse unions from shattering 8192-row windows into ~500-row micro-windows.
     let resident_fixed = 16usize // timestamp's 8 bytes, counted twice
         .saturating_add(48usize.saturating_mul(accessors.len() + 1));
     let mut row_bytes = vec![resident_fixed; rows];
@@ -4451,10 +4431,7 @@ struct MergeScanPlan {
     timestamp_index: usize,
     source_index: Option<usize>,
     original_index: Option<usize>,
-    /// Sorted indices into `plan.preserved` for columns physically present and non-empty
-    /// in this input file.
     present_preserved: Arc<[usize]>,
-    /// Aligned 1:1 with `present_preserved`: column index inside the decoded `RecordBatch`.
     present_batch_indices: Vec<usize>,
 }
 
@@ -4591,9 +4568,6 @@ fn deep_copy_array(array: &dyn Array) -> Result<ArrayRef, anyhow::Error> {
     Ok(arrow::compute::take(array, &indices, None)?)
 }
 
-/// Decouple `array` from any decoded backing batch buffers, sharing an O(1)
-/// cached null array when every row in the slice is null (avoiding both
-/// `arrow::compute::take` CPU and duplicate null offset buffers on wide logs).
 fn deep_copy_or_null(
     array: &ArrayRef,
     null_cache: &mut NullArrayCache,
@@ -4650,12 +4624,6 @@ fn stream_input_row_ranges(
     let scan = build_merge_scan_plan(docs.schema(), docs.column_presence(), plan);
     let max_unit_rows = ranged_unit_rows(plan.caps);
     if let Some(v4) = docs.as_v4() {
-        // v4 pages are independently encoded <=8,192-row units. Scanning wide
-        // v4 files via ~400-row `scan_docs_row_range` windows re-resolves all
-        // column page tables and re-decodes every page 16–20x. Stream each v4
-        // page ONCE (1-page wave, single inline thread, Utf8 directly), parking
-        // on `gate` BEFORE each page fetch/decode so a parked producer holds
-        // zero decoded page buffers.
         let proj_refs: Vec<&str> = scan.projection.iter().map(String::as_str).collect();
         let v4_opts = vortex_index::v4::VixV4ScanOptions {
             decode_threads: 1,
@@ -4731,7 +4699,6 @@ fn stream_input_row_ranges(
                     }
                     chunks.push(chunk);
                 }
-                // Drop the decoded page batch before potentially blocking on `tx.send`.
                 drop(batch);
                 if let Some(last) = chunks.last_mut() {
                     last.last_in_unit = true;
@@ -4796,7 +4763,6 @@ fn stream_input_row_ranges(
                     continue; // fully cleansed part (order skipped the rows)
                 }
                 // decouple the unit from the decode's backing buffers.
-                // All entries in `chunk.cs` are physically present decoded columns.
                 chunk.timestamps = as_int64_array(&deep_copy_array(&chunk.timestamps)?)?;
                 chunk.source = as_string_array(&deep_copy_array(&chunk.source)?)?;
                 let orig_ref: ArrayRef = Arc::new(chunk.original);
@@ -4862,7 +4828,6 @@ struct InputCursor {
 /// One input's contribution to one merge window (the interleave sources).
 struct StagedInput {
     timestamps: ArrayRef,
-    /// Sparse present columns aligned 1:1 with `present_preserved`.
     cs: Vec<ArrayRef>,
     present_preserved: Arc<[usize]>,
     source: ArrayRef,
@@ -5016,8 +4981,6 @@ impl InputCursor {
         let present_preserved = Arc::clone(&front.present_preserved);
         let num_present = present_preserved.len();
         let front_avail = front.rows() - self.consumed;
-        // Common single-chunk fast path: slice present columns directly without
-        // allocating per-column inner `Vec<ArrayRef>` wrappers.
         if remaining <= front_avail {
             let start = self.consumed;
             let len = remaining;
@@ -5275,10 +5238,6 @@ fn stream_merge_windows(
             } else {
                 None
             };
-            // Register only non-null contributing inputs per preserved column.
-            // Absent or all-null columns are materialized in O(1) via shared
-            // `null_cache`, and sparse columns interleave ONLY their K present
-            // inputs in O(present_rows) instead of scanning all `window_rows` nulls.
             for (s_idx, s) in staged.iter().enumerate() {
                 for (local_idx, &preserved_col) in s.present_preserved.iter().enumerate() {
                     let arr = s.cs[local_idx].as_ref();
@@ -5289,8 +5248,6 @@ fn stream_merge_windows(
             }
             let window_rows = indices.len();
             let num_staged = staged.len();
-            // Group output row positions by staged input once per window (<20us)
-            // so sparse column builders visit only rows from contributing inputs.
             for rows in &mut input_out_rows[..num_staged] {
                 rows.clear();
             }
@@ -5298,10 +5255,6 @@ fn stream_merge_windows(
                 input_out_rows[s_idx].push((out_row as u32, row_pos as u32));
             }
 
-            // Pre-populate shared null arrays for all types in this window so parallel
-            // column workers can share them read-only without contention.
-            // Keep only the current `window_rows` entry cached so variable-sized
-            // byte-capped windows never retain stale null arrays across the merge.
             if cached_window_nulls.0 != window_rows || cached_window_nulls.1.is_empty() {
                 cached_window_nulls.0 = window_rows;
                 cached_window_nulls.1.clear();
@@ -5707,9 +5660,6 @@ fn drain_input_cursor(
     Ok(batches)
 }
 
-/// Expand a sparse [`MergeChunk`]'s present columns to the full `plan.preserved`
-/// order, slicing each present column to `start..start + len` and sharing a
-/// cached all-null array for every column absent from this input.
 fn materialize_chunk_cs_columns(
     plan: &MergePlan,
     chunk: &MergeChunk,
@@ -5806,10 +5756,6 @@ fn interleave_preserved_range(
     Ok((out, interleaved_cols))
 }
 
-/// O(present_rows) sparse interleave for common analytical column types
-/// (`Utf8`, `Int64`, `Float64`, `Int32`, `UInt64`, `Float32`). Visits only the
-/// rows belonging to the `K` contributing inputs instead of scanning all
-/// `window_rows` NULL slots from absent inputs.
 fn try_sparse_interleave(
     target_type: &DataType,
     contribs: &[(usize, usize)],
@@ -5824,7 +5770,6 @@ fn try_sparse_interleave(
     }
     match target_type {
         DataType::Utf8 => {
-            // Fast check: all contributing arrays must be StringArray (Utf8).
             let mut src_arrays: Vec<&StringArray> = Vec::with_capacity(contribs.len());
             for &(s_idx, local_idx) in contribs {
                 let Some(sa) = staged[s_idx].cs[local_idx]
@@ -6304,13 +6249,6 @@ fn scan_bloom_coverage(
 /// chunks are copied verbatim instead (docs re-compression is ~2/3 of a
 /// heal's CPU). Any failure after qualification restarts the standard
 /// rebuild from scratch with a fresh writer (never a partial output).
-/// Format Version 4 compaction merge (`ZO_VIX_DATA_FORMAT_VERSION=4`):
-/// - Uses zero-decode `merge_v4_passthrough` when ALL inputs are v4, share compatible column
-///   dtypes, carry zero degenerate `ts <= 0` rows, and meet the anti-bloat sliver floor
-///   (`avg_rows >= 4,096`).
-/// - Otherwise (mixed v3+v4 during migration, tiny slivers `< 4,096` rows/file, dtype flips,
-///   or degenerate-ts cleansing) streams decoded normalized batches into `VixV4Writer` to
-///   compact slivers into full 8,192-row pages and 1 shared 64 KiB dict per 524k-row stripe.
 fn merge_core_files_v4(
     inputs: &[MergeInput],
     sources: &[MergeSource],
@@ -6321,9 +6259,6 @@ fn merge_core_files_v4(
     const V4_PASSTHROUGH_MIN_AVG_ROWS: u64 = 4_096;
     let started = std::time::Instant::now();
 
-    // Check sidecar/index merge eligibility BEFORE any docs/timestamp reads so
-    // preflight refusals (IndexedOnly / capability conflicts) stay zero-docs-IO
-    // and hand off cleanly to `NeedsRebuild` / `REBUILD_GATE`.
     let index_eligible = if !plan.opts.index_enabled {
         false
     } else if let Some(readers) = readers_opt {
@@ -6356,10 +6291,6 @@ fn merge_core_files_v4(
     let any_concat_input = sources
         .iter()
         .any(|s| s.row_order() == vortex_index::RowOrder::Concat);
-    // When caller disables passthrough/concat (`force_decode`) over overlapping
-    // non-concat inputs, interleave rows in global `_timestamp DESC` order
-    // while still merging sidecar indexes via `DocIdMap::Table` (keeping the
-    // index-merge fast path without re-deriving terms from `_source`).
     let interleave_sorted = !is_disjoint && !any_concat_input && plan.caps.force_decode;
     if interleave_sorted && !can_index_merge && !plan.opts.index_enabled {
         return Ok(None);
@@ -6412,10 +6343,6 @@ fn merge_core_files_v4(
         );
     }
     let interleave_maps = interleave_sorted.then(|| merge_order(&clean_timestamps));
-    // Gate heavy non-passthrough decode+reencode merges (e.g., 4-8 GB v4 format
-    // upgrades / dictionary merges) through REBUILD_GATE so a compactor never
-    // stacks multiple multi-GB decode+reencode writers alongside active rebuilds.
-    // Small files still use the fast RSS-gated small lane automatically.
     let _decode_permit = if !passthrough_qualified {
         let est_original_bytes: usize = inputs
             .iter()
@@ -6587,9 +6514,6 @@ fn merge_core_files_v4(
         (v4_writer.finish()?, rebuilt)
     };
 
-    // Release all opened input readers and the completed `VixV4Writer` BEFORE
-    // running `VixWriter::merge_input_indexes`, so docs re-encoding and sidecar
-    // postings merge never overlap in peak heap memory.
     drop(opened_docs);
 
     let data_len = v4_fin.output.len();
@@ -6825,9 +6749,6 @@ fn rebuild_over_sources_admitted(
         dropped_rows,
     ) {
         if is_v4 {
-            // Zero-decode v4 heal passthrough: stitch v4 data pages verbatim
-            // while rebuilding only the sidecar index through the exact same
-            // `stream_concat_windows` + `VixWriter::push_docs_rows_index_only` path.
             let mut opened_docs: Vec<VixDocs> = Vec::with_capacity(inputs.len());
             let mut all_v4 = true;
             for (key, data, _) in inputs {
@@ -18141,10 +18062,6 @@ mod tests {
         }
     }
 
-    /// End-to-end verification of `ZO_VIX_DATA_FORMAT_VERSION=4` through
-    /// `core_writer`: L0 build (indexed & index-off), v4+v4 zero-decode
-    /// passthrough merge (with schema drift + index merge), mixed v3+v4 merge,
-    /// `VixReader` sidecar-first open, and `classify_core_file`.
     #[tokio::test]
     async fn v4_l0_build_compaction_passthrough_mixed_v3_v4_and_sidecar_heal_e2e() {
         assert_default_index_policy();
@@ -18184,7 +18101,6 @@ mod tests {
             RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).unwrap()
         };
 
-        // 1. Indexed L0 v4 build (5,000 rows, file A without `extra`, file B with `extra`)
         let b1 = make_batch(5_000, 200_000, "alpha", false);
         let r1 = write_core_file_from_sorted_batch(
             "v4-l0-a",
@@ -18205,7 +18121,6 @@ mod tests {
         assert!(docs1.as_v4().is_some(), "L0 output must be Format Version 4");
         assert_eq!(docs1.row_count(), 5_000);
 
-        // Verify both sidecar-first=true and sidecar-first=false opens on v4 + .vxi
         for sidecar_first in [true, false] {
             let rdr = VixReader::open_ranged_with_index_sidecar_first(
                 vortex_index::BytesRangeSource::new("a.vix", r1_bytes.clone()),
@@ -18239,7 +18154,6 @@ mod tests {
         let r2_bytes = result_bytes(&r2);
         let r2_idx = r2.index.clone().map(bytes::Bytes::from);
 
-        // 2. Index-off L0 v4 build (`StreamType::Metrics`)
         let bm = make_batch(256, 50_000, "met", false);
         let rm = write_core_file_from_sorted_batch(
             "v4-l0-m",
@@ -18261,7 +18175,6 @@ mod tests {
                 .is_some()
         );
 
-        // 3. Compaction merge of two 5,000-row v4 files -> zero-decode passthrough + index merge
         let latest_schema = Schema::new(vec![
             Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
             Field::new("svc", DataType::Utf8, true),
@@ -18323,7 +18236,6 @@ mod tests {
             Ok(CoreFileStatus::Current)
         ));
 
-        // 4. Mixed v3 + v4 compaction merge -> re-encodes cleanly into v4
         let v3_pair = build_core_file(
             vec![
                 Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
@@ -18373,10 +18285,6 @@ mod tests {
         assert_eq!(matching_docs(&mixed_reader, &exact("svc", "alpha-0")).len(), 1_251);
     }
 
-    /// End-to-end verification of `ZO_VIX_DATA_FORMAT_VERSION=4` + `ZO_VIX_INDEX_FORMAT_VERSION=2`:
-    /// L0 build (v4 data + vxi2 sidecar), v4 zero-decode passthrough + vxi2 index merge,
-    /// mixed v3/vxi1 + v4/vxi2 compaction merge, sidecar-only heal producing vxi2, and
-    /// `classify_core_file == CoreFileStatus::Current` (confirming no false rebuild loops!).
     #[tokio::test]
     async fn v4_plus_vxi_v2_l0_compaction_mixed_and_sidecar_heal_e2e() {
         assert_default_index_policy();
@@ -18413,7 +18321,6 @@ mod tests {
             RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).unwrap()
         };
 
-        // 1. L0 v4 + vxi2 builds
         let r1 = write_core_file_from_sorted_batch(
             "v4-vxi2-a",
             StreamType::Logs,
@@ -18452,7 +18359,6 @@ mod tests {
         let r2_data = result_bytes(&r2);
         let r2_idx = bytes::Bytes::from(r2.index.clone().expect("vxi2 sidecar"));
 
-        // 2. Zero-decode v4 passthrough + vxi2 parallel k-way compaction merge
         let schema = Schema::new(vec![
             Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
             Field::new("svc", DataType::Utf8, true),
@@ -18494,7 +18400,6 @@ mod tests {
             Ok(CoreFileStatus::Current)
         ));
 
-        // 3. Mixed legacy (v3 + vxi1) + new (v4 + vxi2) compaction merge -> v4 + vxi2
         let legacy_pair = build_core_file(
             vec![
                 Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
@@ -18536,7 +18441,6 @@ mod tests {
         assert_eq!(matching_docs(&mx_rdr, &exact("svc", "legacy-v1")).len(), 1);
         assert_eq!(matching_docs(&mx_rdr, &exact("svc", "alpha-0")).len(), 1_251);
 
-        // 4. Sidecar-only heal on untouched v4 data object -> emits vxi2 (`layout_gen = 3`)!
         let heal_in: Vec<(String, BuiltPair)> = vec![("a.vix".into(), (r1_data.clone(), None))];
         let heal_inputs = as_inputs(&heal_in);
         let healed_idx = match rebuild_core_file_sidecar(
@@ -18562,14 +18466,6 @@ mod tests {
         assert_eq!(matching_docs(&h_rdr, &exact("tid", "t-alpha-002345")).len(), 1);
     }
 
-    /// Full write + merge E2E verification with `ZO_VIX_V4_META_VERSION=2` and
-    /// `ZO_VIX_INDEX_FORMAT_VERSION=2`:
-    /// 1. L0 build with `meta_version=1` (existing .234 file) and `meta_version=2`
-    ///    (including native `Utf8View` input batches, FTS, and bloom-only fields);
-    /// 2. Zero-decode passthrough compaction of mixed `[v1, v2, v2(widened)]` -> `v2` + `vxi2`,
-    ///    verifying `classify_core_file == Current`, exact index + columnar + `_source` parity;
-    /// 3. Re-encode compaction of mixed `[legacy v3, v4(v2)]` and tiny slivers -> `v2` + `vxi2`;
-    /// 4. Sidecar-only heal + `repack_sidecar` over `v4(meta v2)` files.
     #[tokio::test]
     async fn v4_meta_v2_plus_vxi_v2_l0_mixed_v1_v2_v3_compaction_and_heal_e2e() {
         assert_default_index_policy();
@@ -18641,7 +18537,6 @@ mod tests {
                 RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).unwrap()
             };
 
-        // 1a. L0 v4(meta_version=1) simulating existing .234 files on S3.
         let r_v1 = write_core_file_from_sorted_batch(
             "v4-mv1",
             StreamType::Logs,
@@ -18659,7 +18554,6 @@ mod tests {
             .unwrap();
         assert_eq!(d_v1.as_v4().unwrap().meta().meta_version, vortex_index::META_VERSION_V1);
 
-        // 1b. Switch to `ZO_VIX_V4_META_VERSION=2` and write L0 files (including native Utf8View input!).
         set_meta_ver(2);
         let r_v2a = write_core_file_from_sorted_batch(
             "v4-mv2-a",
@@ -18695,7 +18589,6 @@ mod tests {
             .unwrap();
         assert_eq!(d_v2b.as_v4().unwrap().meta().meta_version, vortex_index::META_VERSION_V2);
 
-        // 2. Zero-decode passthrough compaction of mixed [v1, v2a, v2b(widened)] -> v2 + vxi2!
         let latest_schema = Schema::new(vec![
             Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
             Field::new("svc", DataType::Utf8, true),
@@ -18731,7 +18624,6 @@ mod tests {
             vortex_index::META_VERSION_V2,
             "passthrough merge under ZO_VIX_V4_META_VERSION=2 must upgrade output to META_VERSION_V2"
         );
-        // Verify every row's `_source` and widened `extra_v2` via columnar scan on merged v2!
         let mut scanned_rows = 0usize;
         let mut extra_non_null = 0usize;
         m_docs
@@ -18783,7 +18675,6 @@ mod tests {
             Ok(CoreFileStatus::Current)
         ));
 
-        // 3. Re-encode compaction path: mixed [legacy v3, v4(v2)] + tiny slivers -> emits v2 + vxi2!
         let v3_pair = build_core_file(
             vec![
                 Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
@@ -18829,7 +18720,6 @@ mod tests {
         assert_eq!(matching_docs(&re_rdr, &exact("svc", "leg-v3")).len(), 1);
         assert_eq!(matching_docs(&re_rdr, &exact("svc", "v2a-svc-0")).len(), 1_251);
 
-        // 4. Sidecar heal & repack on untouched merged `META_VERSION_V2` data file!
         let heal_in: Vec<(String, BuiltPair)> = vec![("m.vix".into(), (m_data.clone(), None))];
         let heal_inputs = as_inputs(&heal_in);
         let healed_idx = match rebuild_core_file_sidecar(
@@ -18854,7 +18744,6 @@ mod tests {
         assert_eq!(h_rdr.row_count(), 15_000);
         assert_eq!(matching_docs(&h_rdr, &exact("svc", "v2a-svc-2")).len(), 1_250);
 
-        // 5. Tiny slivers (< 4,096 rows) under v2 must compact-reencode into 1 dense v2 page!
         let sl1 = write_core_file_from_sorted_batch(
             "v4-sliver-1",
             StreamType::Logs,
@@ -18899,15 +18788,6 @@ mod tests {
         assert_eq!(sl_v4.page_count(), 1, "two 500-row slivers must coalesce into 1 v2 page");
     }
 
-    /// End-to-end verification of single-file v4 merges from legacy inputs:
-    /// 1. `v3 + vxi1` (both `ts_desc` and multi-region `concat`!) upgrades via
-    ///    `preflight_core_merge(IndexedOnly)` + `execute_core_merge` -> `merge_core_files_v4`
-    ///    with `used_index_merge = true` (zero JSON re-tokenization!), preserving exact
-    ///    `row_order`, `row_regions`, row values, and term lookup parity.
-    /// 2. `v4(meta_v1) + vxi2` (>= 4,096 rows) upgrades via zero-decode passthrough
-    ///    (`docs_passthrough_inputs = 1`, `used_index_merge = true`) while preserving `TsDesc`.
-    /// 3. `classify_core_file` keeps healthy legacy v3 and v4(meta_v1) files `Current`
-    ///    and converges to `Current` on v4(meta_v2) outputs (zero rebuild loops).
     #[tokio::test]
     async fn v4_single_file_merge_from_v3_and_v4_meta_v1_end_to_end() {
         let guard = pin_test_format_full(Some(3), Some(1), Some(1));
@@ -18949,7 +18829,6 @@ mod tests {
             }
         };
 
-        // 1. Build legacy v3 + vxi1 files (`ts_desc` and overlapping concat-merged `v3 + vxi1`).
         set_formats(3, 1, 1);
         let v3_a = write_core_file_from_sorted_batch(
             "leg-v3-a",
@@ -19019,7 +18898,6 @@ mod tests {
             .expect("v3 concat input must carry row_regions");
         assert_eq!(expected_concat_ranges.len(), 2);
 
-        // 2. Build v4(meta_v1) + vxi2 file (>= 4,096 rows so zero-decode passthrough qualifies).
         set_formats(4, 2, 1);
         let v4_mv1 = write_core_file_from_sorted_batch(
             "v4-mv1",
@@ -19039,7 +18917,6 @@ mod tests {
             )),
         );
 
-        // 3. Flip active target to v4 + MetaV4 v2 + vxi v2.
         set_formats(4, 2, 2);
 
         let classify = |name: &str, pair: &BuiltPair| {
@@ -19056,7 +18933,6 @@ mod tests {
             )
             .unwrap()
         };
-        // Healthy v3 & v4(meta_v1) files must stay Current (no rebuild loop).
         for (name, pair) in [
             ("v3_ts_desc.vix", &v3_ts_desc_pair),
             ("v3_concat.vix", &v3_concat_pair),
@@ -19069,7 +18945,6 @@ mod tests {
             );
         }
 
-        // Helper executing the exact single-file compactor upgrade path (`IndexedOnly` -> `execute_core_merge`).
         let run_single_upgrade = |name: &str, pair: &BuiltPair| -> MergedCoreFile {
             let input: Vec<MergeInput> = vec![(
                 name.to_string(),
@@ -19096,7 +18971,6 @@ mod tests {
             }
         };
 
-        // 4a. Upgrade single `v3 + vxi1` (`ts_desc`) -> `v4(meta_v2) + vxi2` (`ts_desc`, `used_index_merge=true`).
         let up_ts = run_single_upgrade("v3_ts_desc.vix", &v3_ts_desc_pair);
         assert!(up_ts.used_index_merge, "v3 -> v4 upgrade must reuse .vxi via index merge");
         assert_eq!(up_ts.docs_passthrough_inputs, 0);
@@ -19125,7 +18999,6 @@ mod tests {
             CoreFileStatus::Current
         ));
 
-        // 4b. Upgrade single `v3 + vxi1` (`concat` with `row_regions`) -> must preserve `Concat` + `row_regions`!
         let up_cc = run_single_upgrade("v3_concat.vix", &v3_concat_pair);
         assert!(up_cc.used_index_merge);
         assert!(up_cc.concat_order, "single concat v3 upgrade must keep concat row_order");
@@ -19165,7 +19038,6 @@ mod tests {
             CoreFileStatus::Current
         ));
 
-        // 4c. Upgrade single `v4(meta_v1) + vxi2` -> zero-decode passthrough to `v4(meta_v2) + vxi2`!
         let up_mv1 = run_single_upgrade("v4_mv1.vix", &v4_mv1_pair);
         assert!(up_mv1.used_index_merge);
         assert_eq!(
@@ -19206,13 +19078,11 @@ mod tests {
             4,
             256 * 1024 * 1024,
         ));
-        // Hold the sole heavy slot (1/1).
         let heavy_permit = gate
             .acquire_for_size_with_cancellation(None, 512 * 1024 * 1024)
             .expect("heavy slot admits");
         assert!(!heavy_permit.small_lane);
 
-        // Up to 4 small rebuilds (<= 256 MiB) admit immediately without blocking.
         let mut small_permits = Vec::new();
         for _ in 0..4 {
             let p = gate
@@ -19222,8 +19092,6 @@ mod tests {
             small_permits.push(p);
         }
 
-        // Simultaneously block BOTH a 5th small waiter AND a 2nd heavy waiter on the
-        // shared Condvar (regression guard: single mutex prevents parking_lot panic).
         let cancel = VixMergeCancellation::default();
         let cancel_bg = cancel.clone();
         let gate_heavy = std::sync::Arc::clone(&gate);
@@ -19357,8 +19225,6 @@ mod tests {
 
     #[test]
     fn sparse_interleave_matches_arrow_interleave_exact() {
-        // Differential test covering sliced Utf8 (non-zero offset, empty "", adjacent valid,
-        // leading/trailing nulls), Int64, Float64, and all-null edge cases.
         let raw_s0 = StringArray::from(vec![
             Some("skip-prefix"),
             Some(""),
@@ -19366,7 +19232,7 @@ mod tests {
             Some("alpha"),
             Some("beta"),
         ]);
-        let s0_utf8: ArrayRef = Arc::new(raw_s0.slice(1, 4)); // ["", None, "alpha", "beta"]
+        let s0_utf8: ArrayRef = Arc::new(raw_s0.slice(1, 4));
         let s2_utf8: ArrayRef = Arc::new(StringArray::from(vec![Some("gamma"), Some(""), None]));
 
         let raw_i0 = Int64Array::from(vec![Some(999), Some(-10), None, Some(0), Some(42)]);
@@ -19413,7 +19279,7 @@ mod tests {
             },
             StagedInput {
                 timestamps: Arc::new(Int64Array::from(vec![0; 3])),
-                cs: Vec::new(), // absent input
+                cs: Vec::new(),
                 present_preserved: Vec::new().into(),
                 source: Arc::new(StringArray::from(vec!["{}"; 3])),
                 original: Arc::new(StringArray::new_null(3)),
@@ -19432,17 +19298,16 @@ mod tests {
             },
         ];
 
-        // Interleaved order touching adjacent valid rows, leading/trailing nulls, and absent input 1.
         let indices: Vec<(usize, usize)> = vec![
             (1, 0),
-            (0, 0), // ""
-            (2, 0), // "gamma"
-            (0, 1), // None
+            (0, 0),
+            (2, 0),
+            (0, 1),
             (1, 1),
-            (0, 2), // "alpha"
-            (0, 3), // "beta"
-            (2, 1), // ""
-            (2, 2), // None
+            (0, 2),
+            (0, 3),
+            (2, 1),
+            (2, 2),
             (1, 2),
         ];
         let window_rows = indices.len();
@@ -19481,7 +19346,6 @@ mod tests {
             .unwrap()
             .expect("supported type must use sparse fast path");
             assert_eq!(actual.as_ref(), expected.as_ref(), "mismatch on {dt:?}");
-            // Single-contributor path (exercises unsorted/no-sort Utf8 fast path too).
             let expected_single = interleave(
                 &[
                     staged[0].cs[col_idx].as_ref(),
@@ -19568,9 +19432,6 @@ mod tests {
         }
         let latest_schema = Schema::new(schema_fields.clone());
 
-        // Part A: 10 scattered wide v4 inputs, 2 full v4 pages (10,000 rows) each = 100,000 rows.
-        // Before the v4 page-streaming fix, `scan_docs_row_range` re-decoded each 8,192-row page
-        // up to 16-20x; after the fix, total bytes read per file must stay ~1x file size.
         assert!(MERGE_SCATTERED_INPUTS_MIN <= 10);
         let ways = 10usize;
         let rows_per_way = 10_000usize;
@@ -19628,8 +19489,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(merged.stats.row_count, (ways * rows_per_way) as u64);
-        // Two eager fat-tail opens (`MergeSource` + `stream_input_row_ranges`) each read up to
-        // `min(file_len, 768 KiB)`, plus ONE single-pass scan of the 2 v4 pages (<= file_len).
         for (idx, (file_len, counter, fetches)) in counters.iter().enumerate() {
             let read = counter.load(Ordering::Relaxed);
             let calls = fetches.load(Ordering::Relaxed);
@@ -19657,9 +19516,6 @@ mod tests {
             .unwrap();
         assert!(hit_count > 0, "rebuilt sidecar must index FTS terms");
 
-        // Part B: v3+index -> v4+index upgrade via `merge_core_files_v4` (`can_index_merge = true`,
-        // `passthrough_qualified = false`) exercises reordered v4_writer -> drop -> merged_idx_writer,
-        // REBUILD_GATE admission, and shared-null `widen_batch_to_schema`.
         let v3_pair = {
             let _v3 = pin_test_format(Some(3), Some(1));
             let narrow_fields = vec![

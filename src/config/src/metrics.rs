@@ -2604,8 +2604,6 @@ pub static BLOOM_FOOTER_CACHE_LOOKUPS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| 
     )
     .expect("Metric created")
 });
-/// `.bf` body sections and block rows resident in the pruner's in-memory body cache
-/// (`ZO_BLOOM_BODY_CACHE_MAX_SIZE`), bytes and entries.
 pub static BLOOM_BODY_CACHE_BYTES: Lazy<IntGaugeVec> = Lazy::new(|| {
     IntGaugeVec::new(
         Opts::new(

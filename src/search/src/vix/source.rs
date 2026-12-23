@@ -599,11 +599,6 @@ impl Drop for BytePermit {
     }
 }
 
-/// Process-wide CPU concurrency gate for heavy in-memory posting decode and
-/// intersection. Sized directly to `cfg.limit.cpu_num` (cgroup-aware) so high
-/// IO evaluation concurrency (`ZO_VIX_SEARCH_CONCURRENCY`) keeps object-store
-/// reads in flight without running hundreds of concurrent decoders on a small
-/// CPU pool.
 struct DecodeGate {
     limit: usize,
     used: parking_lot::Mutex<usize>,
@@ -981,12 +976,7 @@ impl Drop for FetchAdmissionTimer<'_> {
     }
 }
 
-/// Maximum single coalesced physical range span (4 MiB): prevents multi-gap
-/// snowballing past wave memory bounds and keeping single GETs bounded.
 const MAX_COALESCED_RANGE_BYTES: u64 = 4 * 1024 * 1024;
-/// Small coalesced spans (up to 256 KiB, where S3 transfer time is still far below
-/// an extra Range GET RTT) bridge freely within `max_gap` without enforcing the
-/// read-amplification ratio; larger spans enforce <= 1.5x amplification.
 const COALESCE_SMALL_SPAN_BYTES: u64 = 256 * 1024;
 
 /// Coalesce using the object_store gap policy capped at `max_gap`, but never
@@ -2339,28 +2329,20 @@ mod tests {
         let gap_256k = 256 * KIB;
         let budget = 256 * MIB as usize;
 
-        // Sparse 64 KiB slices separated by 192 KiB gaps would amplify reads 2.5x-3.9x:
-        // guardrail keeps them separate instead of bridging.
         let sparse: Vec<Range<u64>> = (0..32u64)
             .map(|i| i * 256 * KIB..i * 256 * KIB + 64 * KIB)
             .collect();
         let (physical, _) = plan_ranges(&sparse, 32 * 256 * KIB, budget, gap_256k).unwrap();
         assert_eq!(physical.len(), 32);
 
-        // Small multi-column slice reads (total span <= 256 KiB, gaps <= 64 KiB) still
-        // coalesce into one GET to avoid paying extra S3 RTTs for tiny spans.
         let small_sliced = [0..12 * KIB, 44 * KIB..56 * KIB, 88 * KIB..100 * KIB];
         let (physical, _) = plan_ranges(&small_sliced, 256 * KIB, budget, 64 * KIB).unwrap();
         assert_eq!(physical, vec![0..100 * KIB]);
 
-        // Dense 256 KiB slices separated by 200 KiB gap (1.39x <= 1.5x, 712 KiB <= 4 MiB)
-        // still coalesce to cut S3 RTTs.
         let dense = [0..256 * KIB, 456 * KIB..712 * KIB];
         let (physical, _) = plan_ranges(&dense, 1024 * KIB, budget, gap_256k).unwrap();
         assert_eq!(physical, vec![0..712 * KIB]);
 
-        // Multi-range snowballing stops at MAX_COALESCED_RANGE_BYTES (4 MiB) so every
-        // coalesced GET stays within wave memory bounds.
         let wide: Vec<Range<u64>> = (0..10u64)
             .map(|i| i * 576 * KIB..i * 576 * KIB + 512 * KIB)
             .collect();
@@ -2935,7 +2917,6 @@ mod tests {
         assert!(peak.load(Ordering::SeqCst) >= 1);
         assert_eq!(*gate.used.lock(), 0);
 
-        // Cancellation unblocks a waiting acquirer without leaking a permit.
         let p1 = gate.acquire(&|| false).unwrap();
         let p2 = gate.acquire(&|| false).unwrap();
         let cancelled = Arc::new(AtomicBool::new(false));

@@ -129,7 +129,6 @@ pub struct BloomReader {
     by_field: HashMap<String, FieldSection>,
     /// v2 group metadata; `None` for a v1 blob.
     group: Option<GroupFooter>,
-    /// Total size of the `.bf` object in bytes (known when parsed from suffix or whole blob).
     file_size: u64,
 }
 
@@ -444,7 +443,6 @@ impl BloomReader {
         self.group.is_some()
     }
 
-    /// Total size of the `.bf` object in bytes.
     pub fn file_size(&self) -> u64 {
         self.file_size
     }

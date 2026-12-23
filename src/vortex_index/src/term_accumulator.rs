@@ -73,15 +73,10 @@ impl TermAccumulator {
         self.map(field_id).map_or(0, FastMap::len)
     }
 
-    /// Borrow the per-field value-term shards and the key-presence shard
-    /// simultaneously as disjoint mutable references so active columns can be
-    /// indexed in parallel without locking or cross-thread map merges.
     pub(crate) fn split_mut(&mut self) -> (&mut [FieldTermMap], &mut FieldTermMap) {
         (&mut self.fields, &mut self.key_terms)
     }
 
-    /// Fold `(inserted_distinct_terms, added_bytes)` deltas produced by direct
-    /// per-shard updates back into the accumulator's aggregate counters.
     pub(crate) fn add_accounting(&mut self, inserted: usize, bytes: usize) {
         self.len += inserted;
         self.estimated_bytes += bytes;

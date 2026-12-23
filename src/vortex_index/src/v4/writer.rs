@@ -1,8 +1,6 @@
 // Copyright 2026 OpenObserve Inc.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Streaming stripe-clustered writer & zero-decode passthrough merger for `.vix` Format Version 4.
-
 use std::{
     collections::BTreeMap,
     io::{Seek, SeekFrom, Write},
@@ -53,7 +51,6 @@ use crate::{
     writer::{ORIGINAL_DATA_COL_NAME, SOURCE_COL_NAME, TIMESTAMP_COL_NAME},
 };
 
-/// Tuning knobs for `.vix` Format Version 4 writer.
 #[derive(Debug, Clone)]
 pub struct VixV4WriteOptions {
     pub page_rows: usize,
@@ -65,8 +62,6 @@ pub struct VixV4WriteOptions {
     /// dense/incompressible wide schemas (`0` = disabled; default 256 MiB).
     /// Checked on page boundaries immediately after each full page is encoded.
     pub stripe_max_encoded_bytes: usize,
-    /// Zstd compression level (`1` by default — empirically verified to saturate
-    /// 1+ GB/s EBS & S3 across cores while preserving ~12x ratio).
     pub zstd_level: i32,
     /// Trained per-stripe Zstd dictionary size in bytes (`65536` default; `0` disables dict).
     pub source_dict_bytes: usize,
@@ -113,7 +108,6 @@ impl Default for VixV4WriteOptions {
     }
 }
 
-/// Result returned when finalizing a `.vix` v4 data file.
 pub struct VixV4Finished {
     pub output: VixOutput,
     pub footer_payload: Vec<u8>,
@@ -167,7 +161,6 @@ impl BlobSink {
     }
 }
 
-/// Column definition tracked across the file (sorted by name at construction).
 struct ColumnTracker {
     name: String,
     dtype: ColDType,
@@ -177,8 +170,6 @@ struct ColumnTracker {
     pages: Vec<PageMeta>,
 }
 
-/// Minimum non-null columns in a single page before waking the parallel page-encode
-/// worker pool (avoids wakeup overhead on narrow or mostly-empty pages).
 const PARALLEL_PAGE_MIN_ACTIVE_COLS: usize = 4;
 
 fn encode_one_column_for_page(
@@ -285,11 +276,6 @@ struct PoolShared {
     work_cv: Condvar,
 }
 
-/// Reusable per-writer worker pool for parallel page-by-page column encoding.
-///
-/// Spawns `threads - 1` background threads once per writer (calling thread runs
-/// worker 0) so streaming page-by-page encoding avoids 64x per-stripe OS thread
-/// spawn/join overhead and reuses one `zstd::bulk::Compressor` per worker.
 struct PageEncodePool {
     shared: Arc<PoolShared>,
     workers: Vec<std::thread::JoinHandle<()>>,
@@ -335,7 +321,7 @@ impl PageEncodePool {
                 });
             match spawned {
                 Ok(handle) => workers.push(handle),
-                Err(_) => break, // gracefully degrade to fewer workers under OS thread pressure
+                Err(_) => break,
             }
         }
         Self {
@@ -399,7 +385,6 @@ impl PageEncodePool {
                 work.done_cv.wait(&mut g);
             }
         }
-        // Detach `work` immediately so idle workers never retain `RecordBatch` buffers.
         {
             let mut st = self.shared.state.lock();
             st.current = None;
@@ -430,13 +415,9 @@ impl Drop for PageEncodePool {
     }
 }
 
-/// Contiguous staged UTF-8 strings for one stripe (`_source` / `_original`),
-/// replacing `Vec<String>` to avoid hundreds of thousands of per-row heap
-/// allocations during L0 builds and compaction merges.
 #[derive(Default)]
 struct StagedStrings {
     data: Vec<u8>,
-    /// Row start/end byte offsets into `data`; length is `rows + 1` when non-empty.
     offsets: Vec<usize>,
 }
 
@@ -511,33 +492,23 @@ impl StagedStrings {
     }
 }
 
-/// Streaming writer producing a `.vix` Format Version 4 Puffin container.
 pub struct VixV4Writer {
     opts: VixV4WriteOptions,
     has_original: bool,
     columns: Vec<ColumnTracker>,
-    /// Precomputed `(input_idx, dtype)` aligned 1:1 with `columns`.
     col_specs: Arc<[(usize, ColDType)]>,
     ts_col_idx: Option<usize>,
-    /// Unencoded rows buffered for the single in-progress page only (strictly `< page_rows`
-    /// at rest, and empty when incoming batches align with `page_rows`).
     pending_page_batches: Vec<RecordBatch>,
     pending_page_rows: usize,
-    /// Already-encoded column pages for the current stripe, indexed by `col_idx` so
-    /// `flush_stripe` emits `cols_v4` strictly column-major without holding raw Arrow batches.
     stripe_encoded_cols: Vec<Vec<EncodedPage>>,
     stripe_zones: Vec<ZonePage>,
     stripe_rows: usize,
     stripe_encoded_bytes: usize,
-    /// Staged `_source` / `_original` for per-stripe dictionary training & micro-block encoding.
     staged_sources: StagedStrings,
     staged_originals: StagedStrings,
     staged_source_bytes: usize,
-    /// Lazily initialized reusable worker pool for parallel page encoding.
     encode_pool: Option<PageEncodePool>,
-    /// Reusable zstd context & scratch for inline (single-threaded / narrow-page) encoding.
     inline_scratch: PageEncodeScratch,
-    /// Running file totals across flushed stripes.
     total_rows: u64,
     stripes: Vec<StripeMeta>,
     zones: Vec<ZonePage>,
@@ -584,7 +555,6 @@ impl VixV4Writer {
                 idx,
             ));
         }
-        // Keep column directory strictly sorted by name for O(log C) binary search on open!
         columns.sort_by(|a, b| a.0.name.cmp(&b.0.name));
 
         let mut trackers = Vec::with_capacity(columns.len());
@@ -658,8 +628,6 @@ impl VixV4Writer {
         row_cap_hit || raw_cap_hit || encoded_cap_hit
     }
 
-    /// Buffer a batch slice (`1..=page_rows - pending_page_rows`) for the current page,
-    /// encoding immediately as soon as a full `page_rows` page is formed.
     fn stage_page_batch(&mut self, sub_batch: RecordBatch) -> Result<()> {
         let step = sub_batch.num_rows();
         if step == 0 {
@@ -667,7 +635,6 @@ impl VixV4Writer {
         }
         let page_rows = self.opts.page_rows;
         if self.pending_page_rows == 0 && step == page_rows {
-            // Zero-copy aligned fast path: encode and drop immediately without buffering.
             return self.encode_page_batches(vec![sub_batch], page_rows);
         }
         self.pending_page_batches.push(sub_batch);
@@ -758,8 +725,6 @@ impl VixV4Writer {
             }
         };
 
-        // Commit atomically after all active columns succeed so an encoding error
-        // never leaves mismatched page counts across columns.
         let mut page_slots: Vec<Option<EncodedPage>> = Vec::with_capacity(n_cols);
         page_slots.resize_with(n_cols, || None);
         for (col_idx, ep) in active_results {
@@ -854,9 +819,6 @@ impl VixV4Writer {
         Ok(())
     }
 
-    /// Zero-per-row-allocation fast path accepting Arrow `StringArray` directly
-    /// for `_source` (and optional `_original`), avoiding intermediate
-    /// `Vec<String>` allocations on L0 builds and compaction merges.
     pub fn push_batch_with_source_array(
         &mut self,
         batch: RecordBatch,
@@ -951,8 +913,6 @@ impl VixV4Writer {
         self.stripe_encoded_bytes = 0;
         self.zones.append(&mut self.stripe_zones);
 
-        // 1. Write already-encoded column pages column-major into `cols_sink`, draining
-        // each column immediately so compressed page buffers free before `encode_source_stream`.
         let cols_byte_start = self.cols_sink.len();
         for (col_idx, pages) in self.stripe_encoded_cols.iter_mut().enumerate() {
             let tracker = &mut self.columns[col_idx];
@@ -978,7 +938,6 @@ impl VixV4Writer {
         }
         let cols_byte_len = self.cols_sink.len() - cols_byte_start;
 
-        // 2. Encode `source_v4` (adaptive 64–256-row micro-blocks with per-stripe 64 KiB zstd dict).
         let source_block_start = self.source_blocks.len() as u32;
         let (source_byte_start, source_byte_len, source_dict_offset, source_dict_len) =
             encode_source_stream(
@@ -991,7 +950,6 @@ impl VixV4Writer {
             )?;
         let source_block_count = (self.source_blocks.len() as u32) - source_block_start;
 
-        // 3. Optional `_original` stream.
         let original_block_start = self.original_blocks.len() as u32;
         let (_, _, original_dict_offset, original_dict_len) = if self.has_original {
             encode_source_stream(
@@ -1035,10 +993,8 @@ impl VixV4Writer {
         Ok(())
     }
 
-    /// Finalize and assemble the `.vix` Format Version 4 Puffin container.
     pub fn finish(mut self) -> Result<VixV4Finished> {
         self.flush_stripe()?;
-        // Shut down background encode workers and free zstd contexts before Puffin assembly.
         self.encode_pool = None;
         self.inline_scratch = PageEncodeScratch::default();
 
@@ -1073,9 +1029,6 @@ impl VixV4Writer {
                     cols_prop_entries.push((c.name.clone(), c.non_null_count));
                 }
 
-                // Write `source_dir_v4` in REVERSE stripe order (`N-1 ..= 0`) so Stripe 0
-                // (newest rows for `SELECT * ORDER BY _timestamp DESC LIMIT N`) sits literally
-                // adjacent to `meta_v4` inside the initial 768 KiB fat-tail read!
                 let mut sdir_blob = Vec::new();
                 for s in self.stripes.iter_mut().rev() {
                     let start = s.source_block_start as usize;
@@ -1096,8 +1049,6 @@ impl VixV4Writer {
                     for s in self.stripes.iter_mut().rev() {
                         let start = s.original_block_start as usize;
                         let end = start + s.original_block_count as usize;
-                        // `original_dir_v4` stores absolute offsets in `original_v4` (base = 0),
-                        // matching `VixDocsV4::stripe_original_blocks` which decodes with base 0.
                         let (chunk, raw_len) = encode_stripe_source_dir_v2(
                             &self.original_blocks[start..end],
                             0,
@@ -1287,7 +1238,6 @@ fn encode_source_stream(
         None
     };
 
-    // Write stripe dict at start of stripe's source region.
     let (dict_offset, dict_len) = if let Some(ref d) = dict_bytes {
         let off = sink.len();
         sink.write_all(d)?;
@@ -1408,10 +1358,6 @@ fn assemble_v4_puffin(
         if let Some(orig) = original {
             add_sink_blob(&mut pw, orig, BLOB_TYPE_ORIGINAL_V4, BLOB_TAG_ORIGINAL_V4)?;
         }
-        // `META_VERSION_V2` physical tail ordering:
-        //   [page_tables_v4] [original_dir_v4?] [source_dir_v4 (reversed stripes)] [meta_v4] [Footer]
-        // Placing `source_dir_v4` immediately before `meta_v4` keeps `SELECT *` strictly 0 extra
-        // RTTs (lands in the initial 768 KiB tail read) even on 25,000-column wide schemas!
         if let Some(pt) = page_tables_v4 {
             pw.add_blob(
                 &pt,
@@ -1436,7 +1382,6 @@ fn assemble_v4_puffin(
             )
             .map_err(|e| VixError::Writer(format!("v4 puffin source_dir_v4: {e:#}")))?;
         }
-        // `meta_v4` is ALWAYS last — adjacent to the Puffin footer for 1-RTT fat-tail open!
         pw.add_blob(&meta_bytes, BLOB_TYPE_META_V4, BLOB_TAG_META_V4.to_string())
             .map_err(|e| VixError::Writer(format!("v4 puffin meta_v4: {e:#}")))?;
         pw.finish_with_payload()
@@ -1513,19 +1458,6 @@ fn add_sink_blob<W: Write>(
     }
 }
 
-// ─── Zero-Decode Passthrough Compaction Merger ──────────────────────────────
-
-/// Concatenate multiple `.vix` Format Version 4 data files into ONE merged v4
-/// file with **zero decompression and zero recompression**:
-/// - `cols_v4` bytes are copied verbatim per input; columns missing in an input
-///   receive zero-byte `PageCodec::AllNull` entries in `meta_v4` (dynamic wide
-///   schema union!).
-/// - `source_v4` bytes (including each stripe's 64 KiB trained Zstd dictionary
-///   and 64-row micro-blocks) are copied verbatim with shifted offsets & stripe IDs!
-///
-/// Requires all inputs to share `page_rows`, `source_block_rows`, and compatible
-/// column types for shared column names (if a column widened type, caller should
-/// decode-reencode that column).
 #[cfg(test)]
 pub fn merge_v4_passthrough(
     inputs: &[super::reader::VixDocsV4],
@@ -1559,7 +1491,6 @@ pub fn merge_v4_passthrough_with_meta_version(
     let has_original = inputs.iter().any(|i| i.meta().has_original);
     let use_v2 = target_meta_version >= META_VERSION_V2;
 
-    // 1. Build union column map (name -> ColDType), checking type compatibility.
     let mut union_cols: BTreeMap<String, ColDType> = BTreeMap::new();
     for inp in inputs {
         if inp.meta().page_rows != page_rows {
@@ -1591,14 +1522,11 @@ pub fn merge_v4_passthrough_with_meta_version(
     let mut out_original_blocks = Vec::new();
     let mut out_stripe_source_dir_chunks: Vec<(Vec<u8>, u32)> = Vec::new();
     let mut out_stripe_orig_dir_chunks: Vec<(Vec<u8>, u32)> = Vec::new();
-    // Collect proven piecewise `_timestamp DESC` region lengths across inputs (if EVERY
-    // non-empty input has a proven decomposition, the merged concat file preserves it!).
     let mut out_row_regions: Option<Vec<u64>> = Some(Vec::new());
     let mut total_rows = 0u64;
     let mut running_source_blocks = 0u32;
     let mut running_orig_blocks = 0u32;
 
-    // Per-union-column accumulated pages & stats.
     struct MergedCol {
         dtype: ColDType,
         non_null_count: u64,
@@ -1642,7 +1570,6 @@ pub fn merge_v4_passthrough_with_meta_version(
             .map_err(|_| VixError::Writer("v4 merge stripe count exceeds u16::MAX".into()))?;
         let page_base = out_zones.len() as u32;
 
-        // Verbatim byte copy of raw blobs (zero decode / zero recompress!).
         let raw_cols = inp.raw_cols_bytes()?;
         cols_sink.write_all(&raw_cols)?;
         let raw_source = inp.raw_source_bytes()?;
@@ -1654,11 +1581,9 @@ pub fn merge_v4_passthrough_with_meta_version(
             }
         }
 
-        // Shift stripe metadata.
         for (s_idx, s) in meta.stripes.iter().enumerate() {
             let (sb_start, sb_cnt) = if use_v2 {
                 if meta.is_v2() && s.source_dir_comp_len > 0 {
-                    // Zero-decode passthrough of the compressed stripe directory chunk!
                     let raw_chunk = inp.raw_source_dir_chunk(s_idx)?;
                     out_stripe_source_dir_chunks.push((raw_chunk.to_vec(), s.source_dir_raw_len));
                     let start = running_source_blocks;
@@ -1786,7 +1711,6 @@ pub fn merge_v4_passthrough_with_meta_version(
             }
         }
 
-        // Append column page tables (shifting byte offsets) or zero-byte AllNull pages for absent cols.
         let inp_pages = meta.zones.len();
         for (name, mc) in &mut merged_cols {
             if let Some((col_idx, col_entry)) = meta.find_column(name) {
@@ -1849,7 +1773,6 @@ pub fn merge_v4_passthrough_with_meta_version(
                 cols_prop_entries.push((name, mc.non_null_count));
             }
 
-            // Emit stripe `source_dir_v4` chunks in REVERSE stripe order (`N-1 ..= 0`).
             let mut sdir_blob = Vec::new();
             for (s, (chunk, raw_len)) in out_stripes
                 .iter_mut()

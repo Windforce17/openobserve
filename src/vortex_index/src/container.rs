@@ -899,7 +899,6 @@ pub(crate) struct VixContainer {
     /// The sidecar's binary metadata ([`crate::sidecar_meta`]; absent on
     /// sidecars written without it — readers parse the JSON properties).
     pub meta: Option<BlobHandle>,
-    /// `.vxi` Format Version 2 (`layout_gen = 3`) index blobs (all `None` on v1 sidecars).
     pub dict_v3: Option<BlobHandle>,
     pub dict_blocks_v2: Option<BlobHandle>,
     pub terms_v2: Option<BlobHandle>,
@@ -1274,9 +1273,6 @@ pub(crate) fn parse_container_ranged_with_tail(
     probe.finish(tail)
 }
 
-/// Result of a single-RTT tail probe over a docs data object, allowing v4 files
-/// to reuse the already-fetched tail bytes (covering `meta_v4` + Puffin footer)
-/// without a second range fetch.
 pub(crate) enum ParsedRangedDocs {
     V3(VixContainer),
     V4 {
@@ -3312,8 +3308,6 @@ pub(crate) fn scan_blob(
     Ok(batches)
 }
 
-/// Process-wide shared multi-thread decode runtime for large-file parallel Vortex scans.
-/// Replaces per-file `tokio::runtime::Builder::new_multi_thread().build()` creation/teardown.
 static SHARED_DECODE_RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> =
     std::sync::LazyLock::new(|| {
         let threads = std::thread::available_parallelism()
@@ -3440,9 +3434,6 @@ pub(crate) fn scan_blob_streaming(
         };
         crate::conversion::decode_chunks_ordered(chunks, operation, budget, decode, on_batch)?;
     } else if let Some(pool) = pool {
-        // Pipeline `vortex_to_record_batch` (which performs Zstd/FSST decompression
-        // and Arrow canonicalization) across `decode_threads` bounded worker tasks
-        // while emitting batches in strict chunk order.
         let op_ctx = crate::source::current_read_operation();
         let mem_ctx = crate::source::current_reader_memory_if_present();
         let mut in_flight: std::collections::VecDeque<
@@ -3484,8 +3475,6 @@ pub(crate) fn scan_blob_streaming(
             Ok(())
         })();
         if pipeline_result.is_err() {
-            // Abort queued workers and wait for already-started ones to observe
-            // cancellation and exit before returning to the caller.
             for handle in &in_flight {
                 handle.abort();
             }

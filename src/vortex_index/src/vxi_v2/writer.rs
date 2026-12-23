@@ -166,7 +166,6 @@ pub fn stitch_vxi_v2_sink_parts(
     ))
 }
 
-/// Output & per-blob breakdown of a finished standalone `.vxi` v2 sidecar.
 #[cfg(test)]
 #[derive(Debug)]
 pub struct VxiV2Finished {
@@ -180,7 +179,6 @@ pub struct VxiV2Finished {
     pub dict_index_bytes: usize,
 }
 
-/// Standalone streaming `.vxi` v2 sidecar writer accepting sorted `(composite_key, ascending_doc_ids)`.
 #[cfg(test)]
 pub struct VxiV2Writer {
     row_count: u32,
@@ -223,17 +221,12 @@ impl VxiV2Writer {
         }
     }
 
-    /// Push one sorted composite key `{fid u16 BE}{token}` and its ascending unique `doc_ids`.
     pub fn push_term(&mut self, key: &[u8], doc_ids: &[u32]) -> Result<()> {
         let _ord = self.dict.push_key(key)?;
         self.terms.push_term_postings(doc_ids)?;
         Ok(())
     }
 
-    /// Finalize into a `layout_gen = 3` Puffin `.vxi` container.
-    ///
-    /// Blob order is cold -> hot so `dict_v3` and `terms_dir_v2` sit immediately before
-    /// the zstd Puffin footer for 1-RTT 128 KiB fat-tail opens.
     pub fn finish(mut self) -> Result<VxiV2Finished> {
         let (dict_blocks, dict_index, term_count) = self.dict.finish()?;
         let (terms_bytes_vec, terms_dir_vec, plist_bytes_vec) = self.terms.finish()?;

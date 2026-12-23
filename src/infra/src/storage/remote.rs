@@ -265,8 +265,6 @@ fn build_aws_client_options(s3: &config::S3) -> object_store::ClientOptions {
         opts = opts.with_read_timeout(Duration::from_secs(s3.read_timeout));
     }
     if s3.pool_idle_timeout > 0 {
-        // `object_store` defaults to `http1_only = true`, `randomize_addresses = true`,
-        // and reqwest's 90s `pool_idle_timeout`. Override only when explicitly configured.
         opts = opts.with_pool_idle_timeout(Duration::from_secs(s3.pool_idle_timeout));
     }
     if s3.feature_http1_only {
@@ -660,7 +658,6 @@ mod tests {
         let remote = Remote::new(mock_storage_config("cos", endpoint));
         let key = Path::from("o2_test/sidecar.vix");
 
-        // 1) PutMode::Create succeeds with x-cos-forbid-overwrite signed in SigV4
         remote
             .put_opts(
                 &key,
@@ -673,7 +670,6 @@ mod tests {
             .await
             .expect("first create should succeed");
 
-        // 2) PutMode::Create on 409 Conflict immediately returns AlreadyExists without retry
         let err = remote
             .put_opts(
                 &key,
@@ -690,7 +686,6 @@ mod tests {
             "expected AlreadyExists, got: {err:?}"
         );
 
-        // 3) PutMode::Overwrite must NOT send x-cos-forbid-overwrite
         remote
             .put_opts(
                 &key,
@@ -706,11 +701,8 @@ mod tests {
         server.abort();
 
         let reqs = captured.lock().unwrap().clone();
-        // Exactly 3 requests total: guards against object_store >= 0.14.3 adding
-        // `.retry_on_conflict(true)` on PutMode::Create and retrying 409 Conflict.
         assert_eq!(reqs.len(), 3, "409 Conflict must not be retried: {reqs:?}");
 
-        // Virtual-hosted style must be forced for COS (no /<bucket>/ prefix in path)
         for req in &reqs {
             assert_eq!(req.method, "PUT");
             assert_eq!(req.path, "/o2_test/sidecar.vix");

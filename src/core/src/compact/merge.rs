@@ -418,34 +418,35 @@ pub async fn generate_merge_debt_job_by_stream(
     stream_type: StreamType,
     stream_name: &str,
 ) -> Result<usize, anyhow::Error> {
-    Ok(
-        generate_merge_debt_job_by_stream_checked(org_id, stream_type, stream_name)
-            .await?
-            .unwrap_or(0),
-    )
+    Ok(match generate_merge_debt_job_by_stream_checked(org_id, stream_type, stream_name).await? {
+        MergeDebtSweep::Swept(n) => n,
+        MergeDebtSweep::SkippedOwnedByPeer => 0,
+    })
 }
 
-/// Like [`generate_merge_debt_job_by_stream`], but returns `Ok(None)` when the
-/// stream was skipped because another live compactor still owns its compact
-/// offset (so the caller does not mistakenly mark the stream as clean).
+pub(super) enum MergeDebtSweep {
+    Swept(usize),
+    SkippedOwnedByPeer,
+}
+
 pub(super) async fn generate_merge_debt_job_by_stream_checked(
     org_id: &str,
     stream_type: StreamType,
     stream_name: &str,
-) -> Result<Option<usize>, anyhow::Error> {
+) -> Result<MergeDebtSweep, anyhow::Error> {
     // ownership was already checked by the caller (consistent hash), but keep
     // the offset-node guard the other generators use so a ring shift never
     // has two nodes sweeping the same stream
     let (offset, node) = db::compact::files::get_offset(org_id, stream_type, stream_name).await;
     if !node.is_empty() && LOCAL_NODE.uuid.ne(&node) && get_node_by_uuid(&node).await.is_some() {
-        return Ok(None); // other node owns this stream
+        return Ok(MergeDebtSweep::SkippedOwnedByPeer);
     }
     if offset == 0 {
         // no compact offset yet: fall back to the stream's creation stamp,
         // exactly like the current-lane generator
         let schema = infra::schema::get(org_id, stream_name, stream_type).await?;
         if unwrap_stream_created_at(&schema).unwrap_or_default() == 0 {
-            return Ok(Some(0)); // no data
+            return Ok(MergeDebtSweep::Swept(0));
         }
     }
 
@@ -492,7 +493,7 @@ pub(super) async fn generate_merge_debt_job_by_stream_checked(
         stream_retention_days(&stream_settings),
     );
     if start_time >= end_time {
-        return Ok(Some(0));
+        return Ok(MergeDebtSweep::Swept(0));
     }
 
     let mut hours = infra_file_list::query_old_data_hours(
@@ -507,13 +508,13 @@ pub(super) async fn generate_merge_debt_job_by_stream_checked(
     )
     .await?;
     if hours.is_empty() {
-        return Ok(Some(0));
+        return Ok(MergeDebtSweep::Swept(0));
     }
     // oldest cohorts first (M13 aging): "YYYY/MM/DD/HH" sorts chronologically
     hours.sort_unstable();
     let count = hours.len();
     add_jobs_for_hours(org_id, stream_type, stream_name, &hours, "merge debt").await?;
-    Ok(Some(count))
+    Ok(MergeDebtSweep::Swept(count))
 }
 
 /// Generate downsampling job by stream and rule
@@ -1597,13 +1598,8 @@ fn plan_partition(
 /// bounded by log₈ of their count and their bytes are negligible.
 const MIN_PARTIAL_FAN_IN: usize = 8;
 
-/// Upper original-byte bound for widening tiny index-off `.vix` batches past
-/// `max_file_count` so widened batches stay fast and in the small-rebuild lane.
 const TINY_BATCH_MAX_ORIGINAL_BYTES: i64 = 256 * 1024 * 1024;
 
-/// Compute the effective file-count cap for the current batch + next candidate.
-/// Shared by `group_files_into_batches` and `merge_files` so every planned
-/// batch remains 100% consumable in a single pass (M29 invariant).
 #[inline]
 fn effective_batch_file_cap(
     cfg: &config::config::Config,
@@ -1638,9 +1634,6 @@ fn effective_batch_file_cap(
     }
 }
 
-/// M31b shape-D decision: keep an unsettled non-final merge of index-off `.vix`
-/// files index-off so intermediate hops do cheap docs-only compaction and build
-/// the inverted index once when the file crosses half-target or settles.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn should_defer_index_on_core_merge(
@@ -2658,9 +2651,6 @@ async fn merge_core_group(
             // Automatic merges that discover a rebuild acquire memory before
             // starting the fallback controller.
             let rebuild_permit = if prepared.requires_memory_admission() {
-                // Index-off merges write docs only (no postings RAM), so admit
-                // them through the RSS-gated small lane instead of queuing
-                // behind multi-GB inverted-index rebuilds.
                 let admission_bytes = if defer_index { 0 } else { input_original_bytes };
                 Some(
                     acquire_vix_rebuild_memory(
@@ -4419,8 +4409,6 @@ mod tests {
         let cfg = get_config();
         let width = cfg.compact.max_file_count as usize; // default 128
         assert!(width > 0, "default max_file_count must be a real width cap");
-        // 2 * width + 44 non-tiny (5 MiB) files: bytes never bind (default 2GB budget)
-        // and standard max_file_count width cap applies.
         let n = 2 * width + 44;
         let file_size = ((cfg.compact.tiny_file_max_mb as i64) + 1) * 1024 * 1024;
         let files: Vec<FileKey> = (0..n)
@@ -6033,41 +6021,34 @@ mod compressed_target_tests {
 
     #[test]
     fn test_m31b_should_defer_index_policy_matrix() {
-        let limits = MergeSizeLimits::new(8 * 1024 * 1024 * 1024, 0); // 8 GiB target, 4 GiB half
-        let defer_cap = 512 * 1024 * 1024; // 512 MiB ceiling
+        let limits = MergeSizeLimits::new(8 * 1024 * 1024 * 1024, 0);
+        let defer_cap = 512 * 1024 * 1024;
         let small_hop = 256 * 1024 * 1024;
-        let mid_file = 1024 * 1024 * 1024; // 1 GiB: below 4 GiB half-target, above 512 MiB cap
+        let mid_file = 1024 * 1024 * 1024;
         let sub_half = 512 * 1024 * 1024;
         let above_half = 5 * 1024 * 1024 * 1024;
 
-        // Unsettled multi-file all-index-off at or below 512 MiB -> defer index.
         assert!(should_defer_index_on_core_merge(
             false, false, 8, true, small_hop, small_hop / 5, limits, defer_cap
         ));
         assert!(should_defer_index_on_core_merge(
             false, false, 8, true, sub_half, sub_half / 5, limits, defer_cap
         ));
-        // Above 512 MiB cap (even if below 4 GiB half-target) -> index now so recent queries stay fast.
         assert!(!should_defer_index_on_core_merge(
             false, false, 8, true, mid_file, mid_file / 5, limits, defer_cap
         ));
-        // Disabled via config -> never defer.
         assert!(!should_defer_index_on_core_merge(
             false, false, 8, true, small_hop, small_hop / 5, limits, 0
         ));
-        // Settled hour -> must build final index.
         assert!(!should_defer_index_on_core_merge(
             true, false, 8, true, small_hop, small_hop / 5, limits, defer_cap
         ));
-        // Single-file heal -> must build index.
         assert!(!should_defer_index_on_core_merge(
             false, true, 1, true, small_hop, small_hop / 5, limits, defer_cap
         ));
-        // Indexed inputs -> never strip existing index.
         assert!(!should_defer_index_on_core_merge(
             false, false, 8, false, small_hop, small_hop / 5, limits, defer_cap
         ));
-        // Crossing half-target (final output) -> build index once right now.
         assert!(!should_defer_index_on_core_merge(
             false, false, 8, true, above_half, above_half / 5, limits, defer_cap
         ));
@@ -6076,8 +6057,8 @@ mod compressed_target_tests {
     #[test]
     fn test_m31c_tiny_index_off_files_widen_merge_width() {
         let cfg = get_config();
-        let base_width = cfg.compact.max_file_count as usize; // 128
-        let tiny_width = cfg.compact.tiny_max_file_count as usize; // 512
+        let base_width = cfg.compact.max_file_count as usize;
+        let tiny_width = cfg.compact.tiny_max_file_count as usize;
         assert!(tiny_width > base_width);
         let make_key = |key: &str, min_ts: i64, max_ts: i64, original_size: i64, index_size: i64| {
             FileKey::new(
@@ -6097,7 +6078,6 @@ mod compressed_target_tests {
             )
         };
 
-        // 300 tiny (100 KiB) index-off .vix files collapse into ONE batch instead of 3.
         let tiny_files: Vec<FileKey> = (0..300)
             .map(|i| make_key(&format!("t{i:04}.vix"), 1000 + i as i64, 2000, 100 * 1024, 0))
             .collect();
@@ -6116,7 +6096,6 @@ mod compressed_target_tests {
         assert_eq!(batches.len(), 1, "300 tiny index-off files must merge in 1 hop");
         assert_eq!(batches[0].files.len(), 300);
 
-        // Indexed tiny files MUST stay capped at standard max_file_count (128).
         let indexed_tiny: Vec<FileKey> = (0..300)
             .map(|i| make_key(&format!("ix{i:04}.vix"), 1000 + i as i64, 2000, 100 * 1024, 4096))
             .collect();

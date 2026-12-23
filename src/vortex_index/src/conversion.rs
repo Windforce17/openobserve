@@ -2604,9 +2604,6 @@ mod tests {
             s
         };
         for c in 0..chunks {
-            // Alternate chunks between in-window (even: 2_000_000+) and out-of-window
-            // (odd: 1_000_000+) so a timestamp window produces multiple disjoint ranges
-            // -> triggers RowSelection::VortexRange in docs.rs!
             let base_ts = if c % 2 == 0 {
                 2_000_000_000i64 + (c as i64) * 100_000
             } else {
@@ -2649,7 +2646,6 @@ mod tests {
             .map(String::from)
             .collect();
 
-        // Serial baseline (no conversion operation)
         let mut serial_ts = Vec::new();
         let docs = crate::VixDocs::open(data.clone()).unwrap();
         docs.scan_docs_selection_opts(Some(&cols), None, ts_window, &[], None, 0, &mut |b| {
@@ -2664,8 +2660,6 @@ mod tests {
         .unwrap();
         assert_eq!(serial_ts.len(), 4 * 256);
 
-        // With conversion operation active: RowSelection::VortexRange MUST dispatch
-        // through convert_chunks_ordered instead of falling back to serial conversion.
         let operation = Arc::new(Operation {
             budget: Arc::new(ScanCpuBudget::new(
                 NonZeroUsize::new(4).unwrap(),

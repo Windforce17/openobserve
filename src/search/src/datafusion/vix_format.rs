@@ -114,25 +114,15 @@ pub struct VixScanSelection {
     pub native_predicate: config::meta::stream::NativePredicateStrategy,
 }
 
-/// Minimum pages assigned to a single intra-file Format Version 4 slice so tiny files
-/// do not fragment across partitions.
 pub const MIN_PAGES_PER_V4_SLICE: usize = 4;
 
-/// Optional per-partition Format Version 4 scan slice attached to a [`PartitionedFile`].
-/// Enables intra-file page-range parallelism across DataFusion partitions, zero-RTT
-/// sharing of an already-opened [`vortex_index::VixDocsV4`] handle from `vix_search`,
-/// and whole-page SIMD substring pre-filtering before Arrow materialization.
 #[derive(Debug, Clone, Default)]
 pub struct VixV4ScanSlice {
     pub page_range: Option<std::ops::Range<usize>>,
-    /// Deferred `(slice_idx, num_slices)` partitioning resolved against `v4.page_count()`
-    /// when `page_range` is `None` (e.g. cold files not yet in `V4_DOCS_CACHE` at plan time).
     pub logical_slice: Option<(usize, usize)>,
 }
 
 impl VixV4ScanSlice {
-    /// True for the single primary slice responsible for whole-file fallback (non-v4 files,
-    /// schema-evolution fallback, and stale-row cleanup) when a file is split across partitions.
     #[inline]
     pub fn is_primary_slice(&self) -> bool {
         if let Some((idx, _)) = self.logical_slice {
@@ -144,7 +134,6 @@ impl VixV4ScanSlice {
         }
     }
 
-    /// Resolve this slice's disjoint page range for a Format Version 4 file with `total_pages`.
     pub fn resolve_page_range(&self, total_pages: usize) -> std::ops::Range<usize> {
         if let Some(ref r) = self.page_range {
             let end = r.end.min(total_pages);
@@ -160,8 +149,6 @@ impl VixV4ScanSlice {
     }
 }
 
-/// Evenly partition `0..total_pages` into up to `num_slices` contiguous, disjoint page ranges
-/// while keeping each active slice at least [`MIN_PAGES_PER_V4_SLICE`] pages.
 pub(crate) fn compute_v4_slice_page_range(
     total_pages: usize,
     slice_idx: usize,
@@ -355,13 +342,6 @@ async fn remove_stale_file_list_row(key: String) {
     V4_DOCS_CACHE.remove_by_key(&key);
 }
 
-/// Bounded LRU cache of source-agnostic [`vortex_index::VixDocsV4Shared`] metadata handles
-/// for DataFusion direct columnar scans (`VixCoreOpener`).
-///
-/// Each entry holds ONLY `MetaV4` + lazily-decoded hot column page tables / stripe source dirs
-/// (zero `VixRangeSource` / `ReadOperation` references and zero 768 KiB raw `tail_bytes`).
-/// Budgeted to at most `min(256 MiB, ZO_VIX_READER_CACHE_MAX_SIZE / 4)` so querier RAM stays
-/// strictly bounded even across thousands of cold files.
 struct V4DocsHandleCache {
     inner: parking_lot::Mutex<V4DocsHandleCacheInner>,
     max_bytes: usize,
@@ -432,7 +412,6 @@ impl V4DocsHandleCache {
                 g.evict_to(self.max_bytes, Some(&lookup));
             }
             g.order.push_back((lookup, next_stamp));
-            // Compact stale queue entries occasionally so VecDeque never grows unboundedly.
             if g.order.len() > g.entries.len().saturating_mul(4).max(64) {
                 let mut fresh = std::collections::VecDeque::with_capacity(g.entries.len());
                 while let Some((k, s)) = g.order.pop_front() {
@@ -455,8 +434,6 @@ impl V4DocsHandleCache {
         let mut g = self.inner.lock();
         let k = (key, size);
         if bytes > self.max_bytes / 2 {
-            // If an already-cached handle grew past the single-entry cap (e.g., via lazy
-            // page-table or schema materialization), remove it instead of leaving it under-counted.
             if let Some((_, old_bytes, _)) = g.entries.remove(&k) {
                 g.total_bytes = g.total_bytes.saturating_sub(old_bytes);
             }
@@ -467,7 +444,6 @@ impl V4DocsHandleCache {
             .get(&k)
             .is_some_and(|(existing, _, _)| Arc::ptr_eq(existing, &shared));
         if same_ptr {
-            // Refresh accounting when the same handle grew (e.g., after `preload_page_tables`).
             g.clock = g.clock.wrapping_add(1);
             let next_stamp = g.clock;
             let old_bytes = {
@@ -516,10 +492,6 @@ impl V4DocsHandleCache {
 }
 
 static V4_DOCS_CACHE: std::sync::LazyLock<V4DocsHandleCache> = std::sync::LazyLock::new(|| {
-    // `vix_reader_cache_max_size` is already normalized to bytes in `config::init()`.
-    // Cap the untracked v4 metadata cache at `min(reader_budget / 4, 512 MiB)` so it
-    // stays a bounded fraction of the querier's pod memory alongside the 4 GiB reader cache
-    // and DataFusion execution pool while still keeping hot wide-stream footers resident.
     let reader_budget_bytes = config::get_config().limit.vix_reader_cache_max_size;
     let cap_bytes = if reader_budget_bytes == 0 {
         0
@@ -529,9 +501,6 @@ static V4_DOCS_CACHE: std::sync::LazyLock<V4DocsHandleCache> = std::sync::LazyLo
     V4DocsHandleCache::new(cap_bytes)
 });
 
-/// Look up a cached Format Version 4 metadata handle shared across DataFusion
-/// columnar scans (`VixCoreOpener`), indexed `VixReader` docs reads, and
-/// indexless native-docs evaluations.
 pub(crate) fn get_cached_v4_docs(
     key: &str,
     size: u64,
@@ -539,7 +508,6 @@ pub(crate) fn get_cached_v4_docs(
     V4_DOCS_CACHE.get(key, size)
 }
 
-/// Publish a Format Version 4 metadata handle into the shared bounded LRU cache.
 pub(crate) fn put_cached_v4_docs(
     key: String,
     size: u64,
@@ -861,8 +829,6 @@ pub struct VixCoreSource {
     column_bounds: Vec<ColumnBound>,
     /// See [`VixCoreFormat::null_rejected_columns`].
     null_rejected_columns: Vec<String>,
-    /// Substring predicates (`LIKE`/`ILIKE`/`str_match`/`str_match_ignore_case`)
-    /// pushed down into Format Version 4 whole-page SIMD `memmem` pre-filtering.
     str_predicates: Vec<vortex_index::VixV4StrPredicate>,
     late_source_predicate: Option<LateSourcePredicate>,
     selective_source_range_prepass: bool,
@@ -1088,7 +1054,6 @@ struct VixCoreOpener {
     column_bounds: Vec<ColumnBound>,
     /// Columns whose conjuncts are null-rejecting (field-presence skips).
     null_rejected_columns: Vec<String>,
-    /// Substring predicates pushed down into Format Version 4 SIMD `memmem` pre-filter.
     str_predicates: Vec<vortex_index::VixV4StrPredicate>,
     late_source_predicate: Option<LateSourcePredicate>,
     selective_source_range_prepass: bool,
@@ -1748,9 +1713,6 @@ impl VixCoreOpener {
             let equality_prepass = selective_source_range_prepass
                 && predicate == vortex_index::NativePredicateStrategy::BoundedPrepass
                 && has_string_equality(&column_bounds);
-            // Note: do NOT drop `late_source_predicate` when `selection.is_some()` here;
-            // v4 native scans refine even a superset `selection` wave-by-wave before reading
-            // `_source`, while the legacy whole-file prepass below still requires `selection.is_none()`.
             // Match the disk downloader's perf5 boundary. Range reads still
             // probe existing whole-file memory/disk copies before the block tier.
             // Listing locations include request/account prefixes, not just the key.
@@ -1945,17 +1907,10 @@ impl VixCoreOpener {
                                 .map_or(0..v4.page_count(), |s| {
                                     s.resolve_page_range(v4.page_count())
                                 });
-                            // Emit `DataType::Utf8` directly whenever `projected_schema` does not
-                            // request `Utf8View`, avoiding `LogicalProjectionPlan`'s
-                            // `CastExpr(Utf8View -> Utf8)` string copy across billions of rows.
                             let utf8_as_view = projected_schema
                                 .fields()
                                 .iter()
                                 .any(|f| matches!(f.data_type(), DataType::Utf8View));
-                            // Route through `LogicalProjectionPlan` + `CoreScanOperation` so
-                            // `SELECT COUNT(*)` (empty projection), schema evolution casts,
-                            // typed NULLs for absent columns, `json_get_*` fallbacks, and
-                            // DataFusion `MemoryPool` accounting are 100% identical to v3!
                             let plan = LogicalProjectionPlan::new_for_v4(
                                 &docs,
                                 &projected_schema,
@@ -1978,11 +1933,6 @@ impl VixCoreOpener {
                             };
                             let op_mem = Some(&operation)
                                 .filter(|op| op.reservation.lock().is_some());
-                            // Wave-level predicate-first filtering on v4: evaluate
-                            // `late_source_predicate` on narrow filter columns per wave BEFORE
-                            // decoding non-filter columns and `_source` (no whole-file prepass,
-                            // no 2% broad-match cutoff, and respects `v4_slice.page_range` +
-                            // downstream `LIMIT` early-stop).
                             let v4_pred_plan = match late_source_predicate.as_ref() {
                                 Some(pred) => pred.prepare_v4_filter(&docs, utf8_as_view)?,
                                 None => None,
@@ -2000,9 +1950,6 @@ impl VixCoreOpener {
                                 );
                                 result
                             };
-                            // Coalesce tiny filtered page batches (e.g. 2% selectivity -> ~180 rows/page)
-                            // up to `batch_size` rows on analytical scans (no `_source`) so DataFusion
-                            // receives ~5K full batches instead of 226K tiny batches.
                             let coalesce_small = !plan
                                 .physical_projection
                                 .iter()
@@ -2171,9 +2118,6 @@ impl VixCoreOpener {
                                 operation.partition, &operation.location);
                             operation.options.lock().conversion = Some(budget);
                         }
-                        // When a few-file large full scan cannot use the shared conversion
-                        // pool (e.g. SELECT * projecting `_source` or schema cast), auto-assign
-                        // Vortex's multi-thread decode pool instead of running single-threaded.
                         const AUTO_DECODE_MIN_FILE_BYTES: u64 = 32 * 1024 * 1024;
                         let auto_decode_threads = if !conversion_enabled
                             && selection.is_none()
@@ -6525,7 +6469,6 @@ mod m4_pruning_tests {
         .unwrap();
         let merged_bytes = bytes::Bytes::from(merged.output.to_bytes().unwrap());
 
-        // Logical schema evolves `code` from Int64 -> Float64 and adds an absent Int64 column!
         let logical_schema = Arc::new(Schema::new(vec![
             Field::new(TIMESTAMP_COL_NAME, DataType::Int64, false),
             Field::new("code", DataType::Float64, true),
@@ -6560,7 +6503,6 @@ mod m4_pruning_tests {
         ctx.register_udf(crate::datafusion::udf::str_match_udf::STR_MATCH_UDF.clone());
         ctx.register_udf(crate::datafusion::udf::str_match_udf::STR_MATCH_IGNORE_CASE_UDF.clone());
 
-        // Register single v4 ts_desc table
         let opts1 = ListingOptions::new(Arc::new(VixCoreFormat::new(None)))
             .with_file_extension(VIX_EXT);
         let cfg1 = ListingTableConfig::new(ListingTableUrl::parse("mem://v4/single/").unwrap())
@@ -6569,7 +6511,6 @@ mod m4_pruning_tests {
         ctx.register_table("t_single", Arc::new(ListingTable::try_new(cfg1).unwrap()))
             .unwrap();
 
-        // 1. SELECT COUNT(*) (empty projection!) MUST return 4, NOT 0!
         let cnt_batches = ctx
             .sql("SELECT COUNT(*) FROM t_single")
             .await
@@ -6585,7 +6526,6 @@ mod m4_pruning_tests {
             .value(0);
         assert_eq!(cnt, 4, "SELECT COUNT(*) on v4 file must preserve row count");
 
-        // 2. Schema evolution Cast (Int64 -> Float64) + absent typed Int64 NULL + late_source filter!
         let plan = ctx
             .sql("SELECT code, absent_int, _source FROM t_single WHERE code >= 500.0")
             .await
@@ -6614,7 +6554,6 @@ mod m4_pruning_tests {
         }
         assert_eq!(got_codes, vec![500.0, 503.0]);
 
-        // 3. Passthrough-merged ROW_ORDER_CONCAT v4 file under declared `_timestamp DESC` table!
         let opts_concat = ListingOptions::new(Arc::new(
             VixCoreFormat::new(None).with_ordered_output(true),
         ))
@@ -6644,7 +6583,6 @@ mod m4_pruning_tests {
         }
         assert_eq!(ord_ts, vec![10_050, 10_000, 9_950, 9_900, 9_850]);
 
-        // 4. LIKE / ILIKE / str_match pushdown on BOTH ts_desc (`t_single`) and concat (`t_concat`)!
         for (sql, expected_ts) in [
             (
                 "SELECT _timestamp, _source FROM t_single WHERE level LIKE '%rr%' ORDER BY _timestamp DESC",
@@ -6844,8 +6782,6 @@ fn inject_vix_scan_pruning_with_all(
         }
     }
 
-    /// Unwrap a column reference or a lossless string-to-string `CastExpr` (e.g.,
-    /// `re_match(CAST(body AS Utf8), ...)` emitted when `body` is `Utf8View`).
     fn unwrap_string_column<'a>(
         expr: &'a Arc<dyn PhysicalExpr>,
         schema: &Schema,
@@ -6865,10 +6801,6 @@ fn inject_vix_scan_pruning_with_all(
         None
     }
 
-    /// Extract the longest non-empty literal substring required by a SQL `LIKE` pattern
-    /// (respecting `\` escapes). Conservative superset: every row matching the LIKE pattern
-    /// must contain the returned substring, while DataFusion's `FilterExec` re-applies the
-    /// exact pattern above the scan.
     fn extract_like_longest_literal(pattern: &str) -> Option<String> {
         crate::index::pruning::like_literal_segments(pattern)?
             .into_iter()
@@ -7125,8 +7057,6 @@ fn inject_vix_scan_pruning_with_all(
             }
             return;
         }
-        // str_match/match_field/fuzzy_match/re_match/re_not_match(col, 'value'): the arrow string
-        // kernels propagate NULL input to a non-true output
         if let Some(udf) = predicate.downcast_ref::<ScalarFunctionExpr>() {
             use crate::datafusion::udf::{
                 FUZZY_MATCH_UDF_NAME, MATCH_FIELD_IGNORE_CASE_UDF_NAME, MATCH_FIELD_UDF_NAME,
@@ -7385,15 +7315,13 @@ mod v4_cache_tests {
         let s2 = make_shared_v4("b");
         let s3 = make_shared_v4("c");
         let entry_bytes = s1.retained_bytes().max(4096);
-        // Budget holds exactly 2 entries (and each entry <= max_bytes / 2).
         let cache = V4DocsHandleCache::new(entry_bytes * 2);
         cache.put("k1".into(), 100, Arc::clone(&s1));
         cache.put("k2".into(), 200, Arc::clone(&s2));
-        assert!(cache.get("k1", 100).is_some()); // bumps k1 as MRU; k2 is now LRU
-        // Re-publishing the exact same Arc is a zero-eviction no-op.
+        assert!(cache.get("k1", 100).is_some());
         cache.put("k1".into(), 100, Arc::clone(&s1));
         assert!(cache.get("k2", 200).is_some());
-        assert!(cache.get("k1", 100).is_some()); // restore k1 as MRU; k2 is LRU
+        assert!(cache.get("k1", 100).is_some());
         cache.put("k3".into(), 300, Arc::clone(&s3));
         assert!(cache.get("k2", 200).is_none(), "LRU entry k2 must be evicted");
         assert!(cache.get("k1", 100).is_some(), "MRU entry k1 must survive");
@@ -7402,13 +7330,10 @@ mod v4_cache_tests {
         cache.remove_by_key("k1");
         assert!(cache.get("k1", 100).is_none(), "remove_by_key must evict k1");
 
-        // Zero-budget cache is a no-op.
         let disabled = V4DocsHandleCache::new(0);
         disabled.put("k1".into(), 100, s1);
         assert!(disabled.get("k1", 100).is_none());
 
-        // Item 6: lazy page_table / source_dir growth on a cached handle refreshes accounted bytes
-        // on `get()` and evicts older LRU entries so total memory stays within `max_bytes`.
         let mut wide_fields = vec![Field::new("_timestamp", DataType::Int64, false)];
         let mut wide_cols: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(vec![100i64, 99]))];
         for c in 0..1_200usize {
@@ -7452,19 +7377,16 @@ mod v4_cache_tests {
         let (lazy_b, _v4_b) = make_lazy();
         let init_a = lazy_a.retained_bytes().max(4096);
         let init_b = lazy_b.retained_bytes().max(4096);
-        // Budget fits BOTH before lazy schema load, but CANNOT fit both once `lazy_a` materializes its 1200-col Schema.
         let tight_budget = init_a + init_b + 64 * 1024;
         let lazy_cache = V4DocsHandleCache::new(tight_budget);
         lazy_cache.put("a".into(), 1, Arc::clone(&lazy_a));
         lazy_cache.put("b".into(), 2, Arc::clone(&lazy_b));
-        // Trigger lazy Arrow Schema materialization on `v4_a` (>120 KiB growth).
         let _ = v4_a.schema();
         assert!(
             lazy_a.retained_bytes() > init_a + 32 * 1024,
             "expected >32KiB lazy schema growth: init={init_a}, now={}",
             lazy_a.retained_bytes()
         );
-        // Touching `a` refreshes its accounted bytes and evicts `b` to honor `tight_budget`.
         assert!(lazy_cache.get("a", 1).is_some());
         let g = lazy_cache.inner.lock();
         assert!(
@@ -7479,11 +7401,8 @@ mod v4_cache_tests {
         );
         drop(g);
 
-        // Same-Arc `put()` after lazy growth (e.g. post-scan `preload_page_tables` publish)
-        // must ALSO refresh `recorded_bytes` and evict LRU overflow instead of returning early.
         let grown_bytes = lazy_a.retained_bytes();
-        let put_budget = grown_bytes * 2 + 4096; // keeps `grown_bytes <= put_budget / 2`
-        // Fill the cache close to `put_budget` before `a` grows, with `oldest` at the LRU front.
+        let put_budget = grown_bytes * 2 + 4096;
         let peer_count = (put_budget.saturating_sub(init_a) / init_b).max(2);
         let (put_a, v4_put_a) = make_lazy();
         let put_cache = V4DocsHandleCache::new(put_budget);
@@ -7515,8 +7434,6 @@ mod v4_cache_tests {
                 "same-Arc put() after growth must evict LRU entry `oldest`"
             );
         }
-        // If a cached handle grows past `max_bytes / 2`, re-putting it evicts the stale entry
-        // rather than leaving it pinned at its old small `recorded_bytes`.
         let (over_a, v4_over_a) = make_lazy();
         let small_cap = init_a * 2 + 16 * 1024;
         let over_cache = V4DocsHandleCache::new(small_cap);
@@ -7577,7 +7494,6 @@ mod v4_cache_tests {
             ))
         };
 
-        // 1. re_match(CAST(body AS Utf8), 'stream end.*took: [0-9]{4,} ms') -> extracted!
         let pred_match = mk_udf(
             &REGEX_MATCH_UDF,
             Arc::clone(&cast_body),
@@ -7597,7 +7513,6 @@ mod v4_cache_tests {
             other => panic!("expected Regex matcher, got {other:?}"),
         }
 
-        // 2. re_not_match(body, 'foo\\:bar') -> Go escape cleaned & negated=true!
         let pred_not = mk_udf(&REGEX_NOT_MATCH_UDF, Arc::clone(&body_col), r"foo\:bar");
         let ext2 = run_inject(pred_not);
         assert_eq!(ext2.1.len(), 1);
@@ -7609,12 +7524,10 @@ mod v4_cache_tests {
             other => panic!("expected Regex matcher, got {other:?}"),
         }
 
-        // 3. Invalid regex fails open (0 str_predicates so DataFusion surfaces the syntax error).
         let pred_bad = mk_udf(&REGEX_MATCH_UDF, Arc::clone(&cast_body), "[unclosed");
         let ext3 = run_inject(pred_bad);
         assert!(ext3.1.is_empty());
 
-        // 4. Lossy cast from Int64 -> Utf8 must NOT be unwrapped!
         let cast_int: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
             Arc::new(Column::new("status", 2)),
             DataType::Utf8,

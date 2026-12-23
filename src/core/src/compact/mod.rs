@@ -52,14 +52,6 @@ pub mod segments_sweep;
 pub mod stats;
 pub mod worker;
 
-/// Per-stream clean-state tracker for the 60s `CompactionJobType::Debt` sweep.
-///
-/// A stream with 0 standing debt and no file updates for longer than the
-/// open-hour settle window (`3 * max_file_retention_time + 1h`) is skipped on
-/// intermediate 60s ticks until either `file_list::get_updated_streams` reports
-/// a new write for it or the periodic safety refresh (`max(old_data_interval, 600s)`)
-/// elapses. On any error fetching updated streams, the pass fails open and
-/// sweeps every owned stream.
 #[derive(Clone, Copy, Debug)]
 struct DebtStreamState {
     clean_at: i64,
@@ -69,13 +61,8 @@ struct DebtStreamState {
 static DEBT_SWEEP_STATE: LazyLock<RwAHashMap<String, DebtStreamState>> =
     LazyLock::new(Default::default);
 static DEBT_LAST_POLL_TS: AtomicI64 = AtomicI64::new(0);
-/// Minimum number of clean-idle owned streams required before issuing a global
-/// `file_list::get_updated_streams` probe across all daily partitions. Below
-/// this threshold sweeping the few owned streams directly is cheaper.
 const DEBT_SKIP_MIN_CANDIDATES: usize = 5;
 
-/// Decide whether a stream can safely skip `query_old_data_hours` on this Debt
-/// sweep tick. Pure helper so boundary conditions are unit-testable.
 fn should_skip_clean_debt_stream(
     state: Option<DebtStreamState>,
     is_recently_updated: bool,
@@ -92,8 +79,6 @@ fn should_skip_clean_debt_stream(
     if state.clean_at <= 0 {
         return false;
     }
-    // Never skip a stream whose recent activity could still be crossing the
-    // open-hour settle boundary into the debt window.
     if state.last_activity_at > 0 && now.saturating_sub(state.last_activity_at) < settle_cooldown_micros
     {
         return false;
@@ -277,7 +262,6 @@ pub async fn run_generate_job(job_type: CompactionJobType) -> Result<(), anyhow:
             .iter()
             .map(|(_, _, _, key)| key.as_str())
             .collect();
-        // Prune deleted or rehashed streams so DEBT_SWEEP_STATE stays bounded.
         let skippable_candidates = {
             let mut state_map = DEBT_SWEEP_STATE.write().await;
             state_map.retain(|k, _| owned_keys.contains(k.as_str()));
@@ -294,16 +278,12 @@ pub async fn run_generate_job(job_type: CompactionJobType) -> Result<(), anyhow:
                 })
                 .count()
         };
-        // Only pay the partition-wide `get_updated_streams` query when enough
-        // owned streams are actually eligible to be skipped. Fail open (`None`)
-        // on query error so no stream is ever starved.
         let debt_updated_streams: Option<HashSet<String>> =
             if skippable_candidates >= DEBT_SKIP_MIN_CANDIDATES {
                 let prev = DEBT_LAST_POLL_TS.load(Ordering::Relaxed);
                 let lookback_start = if prev == 0 {
                     debt_now.saturating_sub(settle_cooldown_micros)
                 } else {
-                    // Overlap by 60s to tolerate clock skew / commit visibility lag.
                     prev.saturating_sub(60_000_000)
                 };
                 match infra_file_list::get_updated_streams((lookback_start, debt_now)).await {
@@ -319,9 +299,6 @@ pub async fn run_generate_job(job_type: CompactionJobType) -> Result<(), anyhow:
                     }
                 }
             } else {
-                // Leave DEBT_LAST_POLL_TS untouched so the first tick that
-                // crosses DEBT_SKIP_MIN_CANDIDATES looks back the full settle
-                // cooldown and catches pre-restart writes still settling.
                 None
             };
         for (org_id, stream_type, stream_name, stream_key) in &debt_owned_streams {
@@ -351,15 +328,11 @@ pub async fn run_generate_job(job_type: CompactionJobType) -> Result<(), anyhow:
             )
             .await
             {
-                Ok(Some(n)) => {
+                Ok(merge::MergeDebtSweep::Swept(n)) => {
                     debt_hours += n;
                     let mut state_map = DEBT_SWEEP_STATE.write().await;
                     let prev_state = state_map.get(stream_key).copied();
                     let prev_activity = prev_state.map(|s| s.last_activity_at).unwrap_or(0);
-                    // If this stream is newly owned while DEBT_LAST_POLL_TS only
-                    // looked back 60s (not a full settle cooldown), guard it for
-                    // one settle window so a recently written open hour cannot be
-                    // skipped on the very next tick.
                     let newly_owned_under_short_poll =
                         prev_state.is_none() && debt_updated_streams.is_some();
                     let last_activity_at =
@@ -368,8 +341,6 @@ pub async fn run_generate_job(job_type: CompactionJobType) -> Result<(), anyhow:
                     } else {
                         prev_activity
                     };
-                    // Only advance clean_at when we either checked updates or swept directly
-                    // with 0 debt and no known recent activity.
                     let clean_at = if n == 0 { debt_now } else { 0 };
                     state_map.insert(
                         stream_key.clone(),
@@ -379,10 +350,7 @@ pub async fn run_generate_job(job_type: CompactionJobType) -> Result<(), anyhow:
                         },
                     );
                 }
-                Ok(None) => {
-                    // Skipped because another live compactor still owns the compact offset;
-                    // do not mark clean so we recheck once ownership transfers.
-                }
+                Ok(merge::MergeDebtSweep::SkippedOwnedByPeer) => {}
                 Err(e) => {
                     log::error!(
                         "[COMPACTOR] generate_merge_debt_job_by_stream [{org_id}/{stream_type}/{stream_name}] error: {e}"
@@ -913,15 +881,13 @@ mod merge_lane_tests {
     #[test]
     fn clean_debt_stream_skip_respects_updates_settle_cooldown_and_safety_refresh() {
         let now = 10_000_000_000_000_i64;
-        let settle = 5_400_000_000_i64; // 90 min
-        let refresh = 600_000_000_i64; // 10 min
+        let settle = 5_400_000_000_i64;
+        let refresh = 600_000_000_i64;
 
-        // Never swept -> must sweep
         assert!(!should_skip_clean_debt_stream(
             None, false, now, settle, refresh
         ));
 
-        // Clean and idle beyond settle cooldown, within safety refresh -> skip
         let clean_idle = Some(DebtStreamState {
             clean_at: now - 60_000_000,
             last_activity_at: now - settle - 1,
@@ -930,13 +896,10 @@ mod merge_lane_tests {
             clean_idle, false, now, settle, refresh
         ));
 
-        // Clean stream with a fresh file update -> must sweep immediately
         assert!(!should_skip_clean_debt_stream(
             clean_idle, true, now, settle, refresh
         ));
 
-        // Clean stream whose recent write is still inside settle cooldown -> must sweep
-        // so newly closed hours exiting the settle margin are never missed
         let settling = Some(DebtStreamState {
             clean_at: now - 60_000_000,
             last_activity_at: now - settle + 60_000_000,
@@ -945,7 +908,6 @@ mod merge_lane_tests {
             settling, false, now, settle, refresh
         ));
 
-        // Safety refresh interval elapsed -> must re-sweep
         let stale_clean = Some(DebtStreamState {
             clean_at: now - refresh,
             last_activity_at: 0,
@@ -999,7 +961,6 @@ mod merge_lane_tests {
             "offline compactor must not retain any scheduler permits"
         );
 
-        // Restore online status and confirm the pending job was never claimed/orphaned.
         drop(_restore);
         let claimed = jobs_test_support::retry_busy("get_pending_jobs", || {
             infra_file_list::get_pending_jobs(
@@ -1015,7 +976,6 @@ mod merge_lane_tests {
             claimed.iter().any(|j| j.id == job_id),
             "pending job must remain untouched (status=Pending) while node was offline"
         );
-        // Clean up the test job so subsequent tests start cleanly.
         for j in claimed {
             let _ = infra_file_list::set_job_done_owned(j.id, &LOCAL_NODE.uuid, j.lease_generation)
                 .await;

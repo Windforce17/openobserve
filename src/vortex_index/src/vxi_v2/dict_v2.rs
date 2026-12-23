@@ -183,7 +183,6 @@ impl DictV2Builder {
             self.cur_field_id = fid;
             self.cur_raw.clear();
             self.cur_restarts.clear();
-            // Reserve 4-byte block header: [u16 entry_count][u16 restart_interval]
             self.cur_raw.extend_from_slice(&[0u8; 4]);
         }
 
@@ -408,7 +407,6 @@ pub fn stitch_dict_v2_parts(parts: Vec<DictV2Part>) -> Result<(Vec<u8>, Vec<u8>,
 pub struct DictV2Index {
     pub blocks: Vec<DictV2BlockMeta>,
     pub field_spans: Vec<DictV2FieldSpan>,
-    /// Uncompressed first-key region bytes + restart offsets for O(log B) predecessor lookup.
     first_keys_region: Vec<u8>,
     restarts: Vec<u32>,
 }

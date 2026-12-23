@@ -1366,10 +1366,6 @@ fn visit_selected_dict_chunks_inner(
     }
     let mut visit_range = |range: std::ops::Range<u64>| -> anyhow::Result<()> {
         const CHUNK_ROWS: u64 = 65_536;
-        // For v4 files, coalesce consecutive dense 65k-row chunks into one
-        // multi-page batched range (up to 1M rows = 128 v4 pages) so cold S3
-        // GROUP BY issues ~5 coalesced range GETs instead of 86 serial RTTs;
-        // v3 keeps its historical 65k chunk boundary semantics untouched.
         let max_dense_batch_rows: u64 = if reader.is_v4() { 1_048_576 } else { CHUNK_ROWS };
         let mut pending_dense: Option<std::ops::Range<u64>> = None;
         let flush_dense = |pending: &mut Option<std::ops::Range<u64>>,

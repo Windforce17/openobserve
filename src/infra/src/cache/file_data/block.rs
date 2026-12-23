@@ -117,9 +117,7 @@ const NO_BOOT_ID: &str = "none";
 /// count over bytes on object storage, like the object_store coalescer.
 const COALESCE_GAP_BYTES: u64 = 1024 * 1024;
 
-/// Concurrent fills per request (raised 10 -> 64 to saturate 15 Gbps S3 / EBS).
 const FILL_CONCURRENCY: usize = 64;
-/// Blocking-pool threads draining the fill queue (raised 4 -> 8 to match 16k-IOPS gp3 / NVMe).
 const FILL_WRITERS: usize = 8;
 
 /// A hit can promote an entry at most once per minute, including concurrent hits.
@@ -527,8 +525,6 @@ fn merge_ranges(ranges: impl Iterator<Item = Range<u64>>) -> Vec<Range<u64>> {
     merged
 }
 
-/// Coalesce sorted, disjoint block runs separated by at most the configured
-/// coalesce gap so nearby missing blocks issue one remote GET.
 fn coalesce_block_runs(
     runs: Vec<Range<u64>>,
     block_size: u64,
@@ -676,8 +672,6 @@ fn read_plans(path: &Path, plans: &[Plan], direct_io: bool) -> std::io::Result<V
         usize::try_from(range.end - range.start)
             .map_err(|_| std::io::Error::other("range exceeds address space"))
     };
-    // Collect every disk range across all plans into ONE batched io_uring submission
-    // (QD up to 128) instead of serial QD=1 preads!
     let mut disk_ranges = Vec::new();
     for plan in plans {
         match plan {
@@ -726,11 +720,6 @@ fn read_plans(path: &Path, plans: &[Plan], direct_io: bool) -> std::io::Result<V
         .collect()
 }
 
-/// One fetched fill on its way to the cache file: the entry it belongs to
-/// and its block runs with their bytes. The fill queue carries its own
-/// bounded byte budget (`ZO_DISK_CACHE_BLOCK_FILL_QUEUE_SIZE`, drop-on-full)
-/// so background disk writes never pin upstream S3 fetch concurrency slots
-/// (`ZO_VIX_FETCH_CONCURRENCY`) or fetch byte gates after the read returns.
 struct FillJob {
     entry: Arc<Entry>,
     writes: Vec<(Range<u64>, Bytes)>,
@@ -1393,10 +1382,6 @@ impl BlockCache {
         let entry = match self.get_entry(key) {
             Some(entry) => entry,
             None if known_object_size.is_some_and(|sz| sz > 0) => {
-                // Fetch all missing block runs in one parallel wave BEFORE
-                // inserting into `BlockCache`, so a 404/network error never
-                // leaves a 0-block ghost entry and a stale size hint never
-                // poisons `entry.object_size`.
                 let known_size = known_object_size.unwrap();
                 let ranges = clip_ranges(key, requested, known_size)?;
                 let wanted = merge_ranges(ranges.iter().filter(|r| !r.is_empty()).cloned());
@@ -2118,7 +2103,6 @@ fn write_runs(
                 match pwrite_all(df, aligned_buf.as_slice(), offset) {
                     Ok(()) => wrote_direct = true,
                     Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
-                        // Runtime fallback if filesystem rejects O_DIRECT pwrite.
                         direct_file = None;
                     }
                     Err(e) => return Err(e),
@@ -2146,8 +2130,6 @@ fn write_runs(
             }
         }
         if let Some(ref bf) = buffered_file {
-            // Flush any buffered remainder (unaligned EOF tail or tmpfs fallback) before
-            // returning so blocks become clean on disk and do not stay pinned in page cache.
             super::uring_io::flush_and_drop_page_cache(bf, &buffered_spans);
         }
         return Ok(());
@@ -3218,9 +3200,6 @@ mod tests {
         assert!(alive.upgrade().is_none(), "the owner outlived the read");
     }
 
-    /// A cold miss returns its fetched bytes as soon as remote IO finishes and
-    /// immediately releases the caller's fetch-slot `owner`, rather than holding
-    /// S3 concurrency permits while background `FILL_WRITERS` flush to disk.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cold_miss_releases_owner_on_return_without_waiting_for_fill_write() {
         let dir = tempfile::tempdir().unwrap();
@@ -4242,9 +4221,6 @@ mod tests {
         let cache = cache_with_fill_budget(dir.path(), 1 << 30, 1 << 20);
         let remote = Remote::new((4 * BS) as usize);
         let fetch = remote.fetcher();
-        // Two nearby disjoint blocks (gap = 1 block <= COALESCE_GAP_BYTES) on a
-        // brand-new cold key: with known_object_size, the cold serial probe is
-        // skipped so plan_ranges coalesces blocks 0..3 into ONE single remote GET.
         let ranges = [10..42, 2 * BS + 16..2 * BS + 48];
         let reads = cache
             .read_through_many_sized(KEY, &ranges, Some(4 * BS), None, None, &fetch)
@@ -4260,7 +4236,6 @@ mod tests {
                 remote.data.slice(range.start as usize..range.end as usize)
             );
         }
-        // Flush fill writers, then confirm the second read is a 100% cache hit (0 remote calls).
         while cache.pending_fill_bytes() > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
@@ -4282,8 +4257,6 @@ mod tests {
         let total = (far_block + 2) * BS;
         let remote = Remote::new(total as usize);
         let fetch = remote.fetcher();
-        // Gap strictly larger than `COALESCE_GAP_BYTES` -> 2 parallel
-        // GETs in one cold wave, with zero duplicate fetch of the second run.
         let ranges = [10..42, far_block * BS + 16..far_block * BS + 48];
         let reads = cache
             .read_through_many_sized(KEY, &ranges, Some(total), None, None, &fetch)
@@ -4299,7 +4272,6 @@ mod tests {
             );
         }
 
-        // A failing cold fetch must NOT insert a 0-block ghost entry into BlockCache.
         let failing_fetch = |_range: Range<u64>| -> FetchFuture {
             Box::pin(async {
                 Err(object_store::Error::NotFound {
@@ -4328,8 +4300,6 @@ mod tests {
             "failed cold sized fetch must not leave a ghost entry"
         );
 
-        // Explicit small `max_coalesce_gap_bytes = Some(0)` must NOT bridge a
-        // 1-block gap (prevents sparse `.bf` rows from coalescing into 26 MiB GETs).
         let remote2 = Remote::new((4 * BS) as usize);
         let fetch2 = remote2.fetcher();
         let tight = cache
@@ -4471,7 +4441,6 @@ mod tests {
             })
             .map(|p| tempfile::tempdir_in(p).unwrap())
             .unwrap_or_else(|| tempfile::tempdir().unwrap());
-        // 64 KiB prod block size, non-4 KiB-aligned object size (4 blocks + 777-byte EOF tail)
         let bs: u64 = 64 * 1024;
         let object_size: u64 = 4 * bs + 777;
         let remote = Remote::new(object_size as usize);
@@ -4487,7 +4456,6 @@ mod tests {
             true,
         );
 
-        // Cold fill of block 0, block 2, and the unaligned short tail block 4:
         let ranges = [
             0..bs,
             2 * bs + 13..2 * bs + 9_000,
@@ -4503,7 +4471,6 @@ mod tests {
         }
         settle(&cache).await;
 
-        // Warm hit via O_DIRECT (io_uring multi-range + pread single-range):
         let calls_before = remote.calls();
         let hit = cache
             .read_through_many(KEY, &ranges, None, &fetch)
@@ -4526,7 +4493,6 @@ mod tests {
                 .slice((4 * bs + 100) as usize..object_size as usize)
         );
 
-        // Verify sparse hole map survives O_DIRECT writes on reload:
         let path = dir.path().join(KEY);
         let cached_fd = crate::cache::file_data::uring_io::open_cached(&path, true).unwrap();
         let is_direct =
@@ -4546,8 +4512,6 @@ mod tests {
             );
         }
 
-        // Reload on a fresh BlockCache: only blocks 0, 2, and short block 4 are present.
-        // (Block 3 was coalesced into the 2..5 fill run since the 1-block gap <= COALESCE_GAP_BYTES.)
         let expected_used = cache.stats().1;
         assert_eq!(expected_used, 3 * bs + 777);
         let reloaded = BlockCache::new_with_direct_io(

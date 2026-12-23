@@ -80,18 +80,14 @@ const DICT_CACHE_CAP: usize = 128;
 const DOC_COUNT_CACHE_CAP: usize = 256;
 const SLOT_CACHE_CAP: usize = 128;
 
-/// Result of `VxiV2Reader::eval_contains_with_bail`.
 #[cfg(test)]
 #[derive(Debug)]
 pub enum ContainsEvalOutcome {
-    /// No dictionary term matched (exact 0 hits, zero postings read).
     Empty,
-    /// Estimated hit ratio exceeded `max_doc_ratio` — bailed out with ZERO `plist` I/O.
     BailedToDataScan {
         matched_terms: usize,
         estimated_docs: u64,
     },
-    /// Exact matching sorted, deduplicated `doc_id`s from `.vxi` v2.
     Matched(Vec<u32>),
 }
 
@@ -186,7 +182,6 @@ impl VxiV2MergeTable {
     }
 }
 
-/// Bounded FIFO cache for decompressed blocks (never grows unbounded on cached `VixReader`s).
 struct BoundedBlockCache<V> {
     map: HashMap<usize, (Arc<V>, usize)>,
     order: VecDeque<usize>,
@@ -208,9 +203,6 @@ impl<V> BoundedBlockCache<V> {
         self.map.get(&key).map(|(v, _)| Arc::clone(v))
     }
 
-    /// Insert `(key, val)` charging `item_bytes` and subtracting any FIFO-evicted bytes
-    /// against `memory` (while holding the cache lock, so concurrent inserts stay exact).
-    /// Returns `(stored, grew)` so the caller can invoke `memory.notify()` AFTER dropping the lock.
     fn insert(
         &mut self,
         key: usize,
@@ -253,8 +245,6 @@ impl<V> BoundedBlockCache<V> {
     }
 }
 
-/// Unified bounds-checked blob region supporting in-memory slices, standalone tail-cached ranged
-/// objects, and `VixContainer`'s `BlobHandle`s.
 enum BlobRegion {
     Empty,
     Mem(Bytes),
@@ -262,8 +252,6 @@ enum BlobRegion {
         source: Arc<dyn VixRangeSource>,
         base: u64,
         len: u64,
-        /// Optional eager-tail slice covering `[tail_start..tail_start + tail_bytes.len()]` in
-        /// absolute object coordinates. Dropped on `VxiV2Reader::demote()`.
         tail: Option<(u64, Bytes)>,
     },
 }
@@ -278,10 +266,6 @@ impl BlobRegion {
                 let len = r.range.end.saturating_sub(r.range.start);
                 if let Some((raw_source, tail_start, tail_bytes)) = r.source.unwrap_retained_tail() {
                     let tail_end = tail_start.saturating_add(tail_bytes.len() as u64);
-                    // Retain the eager-tail copy ONLY when the whole blob landed inside the
-                    // tail (small files stay 0-IO while hot and drop it on `demote()`). Drop
-                    // partial straddling tails (~500-768 KiB suffixes of multi-MB blobs)
-                    // immediately at open since `dict_v3`/`terms_dir_v2` are already parsed.
                     let tail = (tail_start <= base && tail_end >= r.range.end)
                         .then_some((tail_start, tail_bytes));
                     Self::RangedWindow {
@@ -334,8 +318,6 @@ impl BlobRegion {
         if range.start >= tail_start && range.end <= tail_end {
             let s = (range.start - tail_start) as usize;
             let e = (range.end - tail_start) as usize;
-            // Compact to just this blob's bytes and retain `source` so `demote()` can drop
-            // the copy and fall back to ranged fetches without pinning the whole tail buffer.
             return Ok(Self::RangedWindow {
                 source,
                 base: range.start,
@@ -517,7 +499,6 @@ impl BlobRegion {
     }
 }
 
-/// Reader for `.vxi` Format Version 2 (`layout_gen = 3`).
 enum FieldLookup {
     Shared(crate::sidecar_meta::FieldTable),
     #[cfg(test)]
@@ -537,9 +518,8 @@ impl FieldLookup {
         }
     }
 
-    fn heap_bytes(&self) -> usize {
+    fn owned_heap_bytes(&self) -> usize {
         match self {
-            // Owned by `VixReader` and charged once in `VixReader::initialize_memory`.
             Self::Shared(_) => 0,
             #[cfg(test)]
             Self::Owned(map) => {
@@ -570,8 +550,6 @@ pub struct VxiV2Reader {
 }
 
 impl VxiV2Reader {
-    /// Construct directly from `VixContainer`'s already-parsed `BlobHandle`s (ZERO extra tail RTTs
-    /// when `dict_v3` and `terms_dir_v2` landed inside `parse_container_ranged`'s eager tail).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_container_blobs(
         row_count: u64,
@@ -664,13 +642,11 @@ impl VxiV2Reader {
         })
     }
 
-    /// Open from an in-memory `.vxi` v2 buffer.
     #[cfg(test)]
     pub fn open_mem(data: Bytes) -> Result<Self> {
         Self::open_standalone(None, Some(data.clone()), data.len() as u64, 0, data)
     }
 
-    /// 1-RTT fat-tail ranged open of a standalone `.vxi` v2 sidecar.
     #[cfg(test)]
     pub fn open_ranged(source: Arc<dyn VixRangeSource>) -> Result<Self> {
         let total = source.len();
@@ -804,7 +780,6 @@ impl VxiV2Reader {
             }
         };
 
-        // Load `dict_v3` and `terms_dir_v2` in at most 1 batched RTT (0 extra RTTs if inside tail!).
         let has_dict = dict_range.start < dict_range.end;
         let has_terms_dir = terms_dir_range.start + 4 < terms_dir_range.end;
         let (dict_bytes, dir_bytes) = if let Some(ref data) = mem_data {
@@ -963,7 +938,7 @@ impl VxiV2Reader {
         let blooms_bytes = self.blooms.read().as_ref().map_or(0, Self::blooms_map_bytes);
         self.dict_index.memory_size()
             + self.terms_dir.memory_size()
-            + self.fields.heap_bytes()
+            + self.fields.owned_heap_bytes()
             + bloom_sections_bytes
             + blooms_bytes
             + region_bytes
@@ -1080,8 +1055,6 @@ impl VxiV2Reader {
         Ok(true)
     }
 
-    /// Batch-fetch and cache any missing `dict_blocks_v2` blocks in ONE parallel `fetch_many` RTT.
-    /// Decompression runs WITHOUT holding the cache write lock!
     fn load_dict_blocks(&self, block_ids: &[usize]) -> Result<Vec<Arc<Vec<u8>>>> {
         let mut out: Vec<Option<Arc<Vec<u8>>>> = vec![None; block_ids.len()];
         let mut missing_unique: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -1181,7 +1154,6 @@ impl VxiV2Reader {
         Ok(lookup_in_dict_block(&raw, key)?.is_none())
     }
 
-    /// Exact point lookup of one `(field, token)` -> `Option<ordinal>`.
     #[cfg(test)]
     pub fn lookup_exact(&self, field: &str, token: &[u8]) -> Result<Option<u64>> {
         let Some(fid) = self.field_id(field) else {
@@ -1191,7 +1163,6 @@ impl VxiV2Reader {
         self.lookup_exact_key(&key)
     }
 
-    /// Batched exact lookup for multiple `(field, token)` keys in ONE single `fetch_many` RTT.
     #[cfg(test)]
     pub fn lookup_exact_batch(&self, terms: &[(&str, &[u8])]) -> Result<Vec<Option<u64>>> {
         let mut results = vec![None; terms.len()];
@@ -1305,7 +1276,6 @@ impl VxiV2Reader {
             return Ok(());
         }
 
-        // Batch-fetch in bounded 8 MiB compressed windows without polluting point-lookup cache!
         const WINDOW_COMP_BYTES: u64 = 8 * 1024 * 1024;
         const WINDOW_MAX_BLOCKS: usize = 256;
         let mut dec = Decompressor::new()
@@ -1491,7 +1461,6 @@ impl VxiV2Reader {
         if last_blk >= self.terms_dir.doc_count_blocks.len() {
             return Err(VixError::Malformed("doc_count range block OOB".into()));
         }
-        // Fetch touched doc_count blocks in bounded batches.
         const BATCH_BLKS: usize = 256;
         let mut cur = first_blk;
         while cur <= last_blk {
@@ -1674,7 +1643,6 @@ impl VxiV2Reader {
         Ok(out.into_iter().map(Option::unwrap).collect())
     }
 
-    /// Resolve external `plist_v2` relative byte range from a `PostingSlot::ExternalPlist`.
     fn resolve_external_range(&self, offset: u64, len: Option<u32>) -> Result<Range<u64>> {
         let range = match len {
             Some(l) => {
@@ -1785,7 +1753,6 @@ impl VxiV2Reader {
             }))
         } else {
             let record = self.plist_region.fetch_range(rel)?;
-            // Validate header eagerly.
             let _ = parse_posting_v2_header(&record)?;
             Ok(Some(V2PlistHandle::Memory {
                 record,
@@ -1795,7 +1762,6 @@ impl VxiV2Reader {
         }
     }
 
-    /// Return the encoded byte length of `ordinal`'s postings (for test assertions).
     #[cfg(test)]
     pub fn debug_postings_len_for_ordinal(&self, ordinal: u64) -> Result<usize> {
         let bsize = u64::from(self.terms_dir.block_ordinals);
@@ -1814,8 +1780,6 @@ impl VxiV2Reader {
         })
     }
 
-    /// Load BOTH `doc_count` blocks AND `posting_slot` blocks for `ordinals` in ONE single
-    /// batched `fetch_many` RTT. Decompression runs WITHOUT holding cache write locks.
     fn load_doc_counts_and_slots_batched(
         &self,
         ordinals: &[u64],
@@ -1990,9 +1954,6 @@ impl VxiV2Reader {
         let fetched_bytes: usize = fetched_ext.iter().map(Bytes::len).sum();
         let _ext_mem = self.reserve_memory(fetched_bytes)?;
 
-        // Fast path for a single high-density complement posting: decode only the tiny absent
-        // list and clear those bits from an all-ones output buffer without allocating a scratch
-        // `Vec<u64>` bitmap or expanding `0..row_count`.
         let sparse_cap = (len / 64).max(256);
         if !saw_dense
             && ordinals.len() == 1
@@ -2146,21 +2107,18 @@ impl VxiV2Reader {
             return Ok(Some(BooleanBuffer::new_unset(self.row_count as usize)));
         }
 
-        // Collect all unique ordinals across all leaves and fetch doc_counts + slots in ONE RTT!
         let mut all_ords: Vec<u64> = leaves.iter().flat_map(|l| l.iter().copied()).collect();
         all_ords.sort_unstable();
         all_ords.dedup();
         let (all_counts, all_slot_blocks) = self.load_doc_counts_and_slots_batched(&all_ords)?;
         let bsize = u64::from(self.terms_dir.block_ordinals);
 
-        // Map ordinal -> index in `all_ords`.
         let ord_idx = |ord: u64| -> usize {
             all_ords
                 .binary_search(&ord)
                 .expect("ordinal present in deduped union")
         };
 
-        // Rank leaves by estimated upper-bound doc_count (ignoring dense-all leaves).
         let mut ranked: Vec<(usize, u64)> = Vec::with_capacity(leaves.len());
         for (li, leaf) in leaves.iter().enumerate() {
             let mut sum_dc = 0u64;
@@ -2188,22 +2146,17 @@ impl VxiV2Reader {
         }
         ranked.sort_by_key(|x| x.1);
 
-        // Fast single-leaf path -> union directly.
         if ranked.len() == 1 {
             let bm = self.postings_union_into(leaves[ranked[0].0], true)?;
             return Ok(Some(bm));
         }
 
-        // Batch-fetch external plists for the driving leaf PLUS any compact subsequent leaves
-        // fitting within 512 KiB in ONE `plist_region.fetch_many` RTT, while keeping large
-        // multi-MiB subsequent leaves lazy for ranged skip-span probing or early zero-hit exit.
         const EAGER_PLIST_BATCH_BUDGET: u64 = 512 * 1024;
         const MULTI_LEAF_PROBE_MAX: usize = 16;
         const COMPACT_DENSE_TO_SPARSE_MAX: usize = 8_192;
 
         let n_rows = self.row_count as usize;
         let n_words = n_rows.div_ceil(64);
-        // Keep `Sparse` / `Complement` strictly smaller than half a dense `row_count`-bit bitmap.
         let sparse_cap = (n_rows / 64).max(256);
 
         let mut eager_ords: Vec<u64> = Vec::new();
@@ -2470,8 +2423,6 @@ impl VxiV2Reader {
             })
         };
 
-        // Initialize candidate set from the smallest driving leaf `ranked[0]` using the
-        // most compact exact representation (`Complement`, `Sparse`, or streaming `Dense`).
         let driver = leaves[ranked[0].0];
         let driver_dc = ranked[0].1;
         let empty_ext: HashMap<u64, Bytes> = HashMap::new();
@@ -2501,8 +2452,6 @@ impl VxiV2Reader {
             return Ok(Some(BooleanBuffer::new_unset(self.row_count as usize)));
         }
 
-        // Lazily allocated secondary bitmap, only ever needed when intersecting a multi-ordinal
-        // leaf against a `Dense` candidate set.
         let mut next_bits_buf: Option<(Vec<u64>, Option<crate::reader::PendingMemory>)> = None;
 
         for (step, &(li, leaf_sum_dc)) in ranked[1..].iter().enumerate() {
@@ -2513,9 +2462,6 @@ impl VxiV2Reader {
             let leaf = leaves[li];
             let has_more_leaves = step + 1 < ranked.len() - 1;
 
-            // Fast paths for `Sparse` and `Complement` candidates that avoid allocating a dense
-            // bitmap; if the current leaf requires dense bitset evaluation, promote `cand` to
-            // `Dense` and fall through to the streaming dense intersector below.
             match cand {
                 CandidateSet::Sparse { ids, _mem: ids_mem } => {
                     let use_probe = leaf.len() == 1
@@ -2580,8 +2526,6 @@ impl VxiV2Reader {
                             };
                             continue;
                         } else {
-                            // Small multi-ordinal leaf (e.g. `IN (2..16)` or numeric tag/string
-                            // `Or`): probe `ids` against each ordinal via skip-spans / bitset.
                             let est_survived = leaf
                                 .len()
                                 .saturating_mul(ids.len())
@@ -2644,7 +2588,6 @@ impl VxiV2Reader {
                             continue;
                         }
                     }
-                    // Large multi-ordinal leaf -> promote `Sparse` into `Dense` bitset.
                     let bits_mem = self.reserve_memory(n_words.saturating_mul(8))?;
                     let mut bits = vec![0u64; n_words];
                     let mut count = 0usize;
@@ -2741,8 +2684,6 @@ impl VxiV2Reader {
                                         VixError::Malformed("missing fetched plist_v2".into())
                                     })?;
 
-                                // Complement ∩ Complement = Complement(absent_a ∪ absent_b): stays
-                                // KiB-sized without ever allocating a `Vec<u32>` or dense bitmap!
                                 if let Some(other_len) = posting_v2_complement_len(bytes)
                                     && (other_len as usize) <= sparse_cap
                                 {
@@ -2804,7 +2745,6 @@ impl VxiV2Reader {
                                     continue;
                                 }
 
-                                // Complement ∩ Sparse = Sparse(present \ absent).
                                 if dc <= sparse_cap as u64
                                     && bytes.first().copied()
                                         != Some(super::postings_v2::POSTING_CODEC_DENSE_ALL)
@@ -2829,8 +2769,6 @@ impl VxiV2Reader {
                                     continue;
                                 }
 
-                                // Complement ∩ Medium/High-density ExternalPlist -> stream into a
-                                // single `Dense` bitmap and clear `absent` bits in place.
                                 let bits_mem = self.reserve_memory(n_words.saturating_mul(8))?;
                                 let (bits, count) = {
                                     let _decode = acquire_decode_permit()?;
@@ -2873,8 +2811,6 @@ impl VxiV2Reader {
                         };
                         continue;
                     }
-                    // Large multi-ordinal leaf against `Complement`: materialize `Dense` once
-                    // (fill 1s, clear `absent`) and fall through to streaming dense intersection.
                     let bits_mem = self.reserve_memory(n_words.saturating_mul(8))?;
                     let mut bits = vec![u64::MAX; n_words];
                     if let Some(last) = bits.last_mut()
@@ -2899,7 +2835,6 @@ impl VxiV2Reader {
                 CandidateSet::Dense { .. } => {}
             }
 
-            // Dense streaming intersection (zero `decode_posting_v2_all` materialization).
             let (leaf_ext, _leaf_ext_mem) = fetch_leaf_externals(leaf, &preloaded_ext)?;
             if let CandidateSet::Dense {
                 ref mut bits,
@@ -3046,9 +2981,6 @@ impl VxiV2Reader {
             drop(leaf_ext);
             drop(_leaf_ext_mem);
 
-            // If a dense intersection shrank to a tiny candidate set and more leaves remain,
-            // compact back to `Sparse` and release the dense bitsets so subsequent large lazy
-            // leaves can use O(|ids|) ranged skip-span probes.
             if has_more_leaves
                 && let CandidateSet::Dense { count, .. } = &cand
                 && *count > 0
@@ -3076,7 +3008,6 @@ impl VxiV2Reader {
             }
         }
 
-        // Release scratch buffers before reserving the output Arrow bitmap.
         drop(next_bits_buf);
         drop(preloaded_ext);
         drop(preloaded_mem);
@@ -3245,7 +3176,6 @@ impl VxiV2Reader {
         Ok(())
     }
 
-    /// Ranged skip-span probe of a large external `plist_v2` against sorted `candidates`.
     fn intersect_external_ranged(
         &self,
         rel_range: Range<u64>,
@@ -3254,7 +3184,6 @@ impl VxiV2Reader {
         self.probe_external_ranged(rel_range, candidates, true)
     }
 
-    /// Ranged skip-span subtraction (`candidates \ posting`) of a large external `plist_v2`.
     fn subtract_external_ranged(
         &self,
         rel_range: Range<u64>,
@@ -3457,7 +3386,6 @@ impl VxiV2Reader {
         let (counts, slot_blocks) = self.load_doc_counts_and_slots_batched(neg_ords)?;
         let bsize = u64::from(self.terms_dir.block_ordinals);
 
-        // Separate zero-IO inline slots from external plists; short-circuit immediately on DenseAll.
         enum InlineSlot {
             Single(u32),
             Pair(u32, u32),
@@ -3552,15 +3480,12 @@ impl VxiV2Reader {
             }
 
             if !ext_items.is_empty() {
-                // Sort ascending by encoded byte length: tiny `ComplementBitPack4xSkip` (high-freq
-                // terms) and compact plists run first, shrinking `candidates` fastest at minimal I/O.
                 ext_items.sort_by_key(|(len, _)| *len);
                 candidates = self.subtract_ext_items_sparse(candidates, &ext_items)?;
             }
             return sparse_to_boolean_buffer(&candidates, n_rows);
         }
 
-        // Dense `acc`: stream-subtract in-place into a mutable bitset (zero Vec<u32> expansion).
         let n_words = n_rows.div_ceil(64);
         let _bits_mem = self.reserve_memory(n_words.saturating_mul(8))?;
         let mut bits = boolean_buffer_to_bitset(acc, n_rows);
@@ -3602,10 +3527,6 @@ impl VxiV2Reader {
 
         if !ext_items.is_empty() {
             ext_items.sort_by_key(|(len, _)| *len);
-            // Process compact external postings (`<= 64 KiB`, e.g. tiny high-frequency
-            // `ComplementBitPack4xSkip`) before large `> 64 KiB` postings so that if compact
-            // exclusions crush `remaining` below `sparse_cap`, the remaining large postings
-            // transition to ranged skip-span / bitset-chunk probing instead of full fetches.
             const COMPACT_DENSE_SPLIT: u64 = 64 * 1024;
             const DENSE_BATCH_BYTES: u64 = 4 * 1024 * 1024;
             let split = ext_items.partition_point(|(len, _)| *len <= COMPACT_DENSE_SPLIT);
@@ -3660,9 +3581,6 @@ impl VxiV2Reader {
         Ok(bitset_to_boolean_buffer(&bits, n_rows))
     }
 
-    /// Subtract sorted external `plist_v2` ranges from a sparse sorted `candidates` vector:
-    /// batch compact ranges (`<= 64 KiB`, up to 512 KiB) in 1 RTT, then lazily probe large
-    /// ranges via skip-span / bitset-chunk partial reads.
     fn subtract_ext_items_sparse(
         &self,
         mut candidates: Vec<u32>,
@@ -3706,7 +3624,6 @@ impl VxiV2Reader {
         Ok(candidates)
     }
 
-    /// Evaluate a conjunction of exact `(field, token)` terms with optional `limit` early-stop.
     #[cfg(test)]
     pub fn intersect_exact_terms(
         &self,
@@ -3852,8 +3769,6 @@ impl VxiV2Reader {
         Ok(candidates)
     }
 
-    /// Bounded-parallel `dict_blocks_v2` SIMD `memmem` substring walk + 0-plist `doc_count`
-    /// cost-based bail-out.
     #[cfg(test)]
     pub fn eval_contains_with_bail(
         &self,
@@ -3883,7 +3798,6 @@ impl VxiV2Reader {
             .collect();
         let fetched = self.dict_blocks_region.fetch_many(ranges, 2 * 1024 * 1024)?;
 
-        // Bound threads to avoid OS thread-storms when many files run concurrently.
         let worker_count = if n_blocks < 8 {
             1
         } else if threads > 0 {

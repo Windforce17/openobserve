@@ -527,14 +527,12 @@ fn v4_pruning_str_match_prefix_like_never_materializes_full_arrow_schema() {
     .unwrap();
     let docs = reader.detached_docs();
 
-    // Exercise both pruning.rs:351 (`Condition::StrMatch`) and pruning.rs:425 (`Prefix`/`Like`).
     let str_match_arm = Condition::StrMatch("service".into(), "auth-api".into(), false);
     assert!(arm_candidates_safe(&str_match_arm, FieldCap::Term, &reader, &docs).unwrap());
     let prefix_arm = Condition::Prefix("service".into(), "auth-".into());
     assert!(conjunct_candidates_safe(&prefix_arm, &reader, &docs).unwrap());
     let like_arm = Condition::Like("service".into(), "%billing%".into());
     assert!(conjunct_candidates_safe(&like_arm, &reader, &docs).unwrap());
-    // Non-string column must still fail open (return false) without materializing full schema:
     let int_str_match = Condition::StrMatch("code".into(), "xyz".into(), false);
     assert!(!arm_candidates_safe(&int_str_match, FieldCap::Term, &reader, &docs).unwrap());
 

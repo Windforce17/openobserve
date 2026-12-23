@@ -13,15 +13,6 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-//! Bounded in-memory `file_id -> FileKey` cache for distributed follower nodes.
-//!
-//! In distributed mode (`!local_mode`), `LOCAL_CACHE` previously routed
-//! `query_by_ids` / `batch_add_with_id` through disk-backed SQLite using
-//! 1,000-element dynamic `IN (...)` literals, causing 1–5.5 s hydration stalls
-//! on ~20k cached IDs even with 0 remote Postgres queries. This wrapper keeps
-//! the hot ID lookup/invalidation path entirely in a byte-bounded `moka` cache
-//! while preserving SQLite persistence for `local_mode` and `file_list_deleted`.
-
 use std::{collections::HashMap as stdHashMap, sync::Arc};
 
 use async_trait::async_trait;
@@ -43,7 +34,6 @@ use super::{
 };
 use crate::errors::Result;
 
-/// 128 MiB cap (~350k–450k `FileKey` entries, >10x a single querier's working set).
 pub(crate) const DEFAULT_MEM_CACHE_MAX_BYTES: u64 = 128 * 1024 * 1024;
 const ENTRY_BASE_OVERHEAD_BYTES: u32 = 256;
 
@@ -58,8 +48,6 @@ fn entry_weight(entry: &CachedFileEntry) -> u32 {
     ENTRY_BASE_OVERHEAD_BYTES.saturating_add(u32::try_from(dynamic).unwrap_or(u32::MAX))
 }
 
-/// Self-contained bounded in-memory `id -> FileKey` cache with reverse
-/// `key -> id` index cleaned automatically on eviction.
 pub struct MemoryFileIdCache {
     by_id: Cache<i64, CachedFileEntry>,
     key_to_id: Arc<RwLock<HashMap<Arc<str>, i64>>>,
@@ -171,12 +159,6 @@ impl MemoryFileIdCache {
     }
 }
 
-/// Local cache wrapper around `SqliteFileList`.
-///
-/// In `local_mode`, delegates every operation directly to the SQLite authority.
-/// In distributed mode (`!local_mode`), intercepts follower `file_id -> FileKey`
-/// lookups, inserts, invalidations, size updates, and GC in RAM while keeping
-/// SQLite for `file_list_deleted` WAL persistence and schema creation.
 pub struct CachedLocalFileList<B: FileList> {
     mem: MemoryFileIdCache,
     backend: B,
@@ -726,34 +708,27 @@ mod tests {
         assert_eq!(got[0].id, 101);
         assert_eq!(got[1].id, 102);
 
-        // Size update mutates cached FileMeta in place.
         cache.update_compressed_size(&f1.key, 123_456);
         assert_eq!(cache.query_by_ids(&[101])[0].meta.compressed_size, 123_456);
-        // Flush moka eviction notifications after replacement: reverse index MUST
-        // survive RemovalCause::Replaced so subsequent remove_by_key still works.
         cache.by_id.run_pending_tasks();
         cache.batch_add_with_id_at(std::slice::from_ref(&f3), 5_000);
         cache.by_id.run_pending_tasks();
         assert!(cache.key_to_id.read().contains_key(f1.key.as_str()));
         assert!(cache.key_to_id.read().contains_key(f3.key.as_str()));
 
-        // Key-based invalidation removes both primary and reverse index.
         cache.remove_by_key(&f2.key);
         assert!(cache.query_by_ids(&[102]).is_empty());
 
-        // Min-update-at GC removes only entries older than cutoff.
         cache.clean_by_min_update_at(3_000);
         assert!(cache.query_by_ids(&[101]).is_empty());
         assert_eq!(cache.query_by_ids(&[103]).len(), 1);
 
-        // Removing f3 after duplicate insert (RemovalCause::Replaced) must evict it.
         cache.remove_by_key(&f3.key);
         assert!(cache.query_by_ids(&[103]).is_empty());
     }
 
     #[test]
     fn memory_file_id_cache_eviction_cleans_reverse_index() {
-        // Tiny 4 KiB budget forces evictions when inserting 200 entries.
         let cache = MemoryFileIdCache::new(4 * 1024);
         let files: Vec<FileKey> = (1..=200).map(sample_file).collect();
         cache.batch_add_with_id(&files);

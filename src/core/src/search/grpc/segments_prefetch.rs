@@ -118,9 +118,6 @@ async fn run() {
     let mut handled: HashSet<i64> = HashSet::new();
     let summary = Arc::new(Summary::default());
     let mut summary_started = Instant::now();
-    // Non-blocking worker pool: spawning each prefetch under a bounded
-    // semaphore guarantees that one slow/stalled S3 GET never freezes the poll
-    // loop or delays prefetching newer segments.
     let permits = Arc::new(Semaphore::new(concurrency));
     while !is_offline() {
         let poll_started = Instant::now();
@@ -191,12 +188,8 @@ fn dispatch_downloads(
     permits: &Arc<Semaphore>,
     summary: &Arc<Summary>,
 ) {
-    // Prefer newest segments first when slots are tight; older ones are closer
-    // to being built and retired.
     for meta in metas.into_iter().rev() {
         let Ok(permit) = Arc::clone(permits).try_acquire_owned() else {
-            // Prefetch is purely opportunistic; if all slots are busy with
-            // slower downloads, skip instead of blocking the poll loop.
             summary.dropped_backpressure.fetch_add(1, Ordering::Relaxed);
             continue;
         };
@@ -214,7 +207,6 @@ fn dispatch_downloads(
                     summary.already_cached.fetch_add(1, Ordering::Relaxed);
                 }
                 Err(e) => {
-                    // The query path fetches it on demand; nothing to retry here.
                     summary.failed.fetch_add(1, Ordering::Relaxed);
                     log::warn!(
                         "[SEGMENT:PREFETCH] segment {} (id {}) not prefetched: {e}",

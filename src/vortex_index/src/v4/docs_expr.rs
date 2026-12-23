@@ -1,22 +1,6 @@
 // Copyright 2026 OpenObserve Inc.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Generalized native columnar predicate evaluator for Format Version 4 `.vix` files.
-//!
-//! Enables index-less (`index_size == 0`) v4 L0/intermediate files to serve real-world
-//! multi-predicate queries (`AND`, `OR`, `=`, `!=`, `IN`, `NOT IN`, `LIKE 'prefix%'`,
-//! `str_match` / `str_match_ignore_case`, `Regex`, `IS NULL`, `IS NOT NULL`, numeric/bool
-//! `=`/`IN`) directly over v4 columnar pages without falling back to DataFusion or
-//! touching `_source` or unreferenced columns:
-//! - File- and page-level zero-IO pruning via `ColDirEntry` / `PageMeta` min/max & `non_null_count`
-//!   plus `_timestamp` zone maps;
-//! - Automatic cost-ordered `AND` short-circuiting with per-wave coalesced `fetch_many` IO
-//!   (secondary predicate columns and `_timestamp` are fetched ONLY for pages with surviving rows);
-//! - Direct `DictUtf8` dictionary-domain evaluation and SIMD masked `VixV4StrPredicate` page scans;
-//! - Four consumers sharing the same page evaluator: `TopN` (progressive early stop),
-//!   `Count` (skips `_timestamp` on fully-covered pages), `Histogram` (skips `_timestamp` on
-//!   single-bucket pages), and `RowIds` (exact file pruning & `FileSelection` for arbitrary SQL).
-
 use std::{collections::HashSet, sync::Arc};
 
 use arrow::array::{
@@ -39,10 +23,8 @@ use crate::{
 
 const FULL_SCAN_WAVE_PAGES: usize = 32;
 
-/// Native v4 columnar predicate AST evaluated directly over `cols_v4` pages.
 #[derive(Debug, Clone)]
 pub enum VixV4DocsExpr {
-    /// `column = value` on a `Utf8` column.
     StrEq { column: String, value: String },
     /// `column != value` on a `Utf8` column (SQL semantics: NULL rows are excluded).
     StrNotEq { column: String, value: String },
@@ -54,11 +36,8 @@ pub enum VixV4DocsExpr {
     },
     /// Case-sensitive prefix `column LIKE 'prefix%'` on a `Utf8` column.
     StrPrefix { column: String, prefix: String },
-    /// Substring (`str_match` / `str_match_ignore_case`) or regex predicate on a `Utf8` column.
     StrPred(VixV4StrPredicate),
-    /// `column IS NULL` on any column type.
     IsNull { column: String },
-    /// `column IS NOT NULL` on any column type.
     IsNotNull { column: String },
     /// Exact integer equality/IN (`Int32`/`Int64`/`UInt32`/`UInt64`; bails on `Utf8` drift).
     IntIn {
@@ -67,8 +46,8 @@ pub enum VixV4DocsExpr {
         u64_values: Vec<u64>,
         negated: bool,
     },
-    /// Exact floating-point equality/IN (`Float32`/`Float64`; bails on `Utf8` drift).
-    FloatIn {
+    /// Exact `Float64` equality/IN (bails on `Float32`/`Utf8` drift).
+    Float64In {
         column: String,
         values: Vec<f64>,
         negated: bool,
@@ -83,7 +62,6 @@ pub enum VixV4DocsExpr {
     Or(Vec<VixV4DocsExpr>),
 }
 
-/// Internal compiled expression bound to `MetaV4` column indices after file-level pruning.
 enum CompiledExpr {
     ConstTrue,
     ConstFalse,
@@ -125,7 +103,7 @@ enum AtomKind {
         bounds: Vec<ColumnBound>,
         negated: bool,
     },
-    FloatIn {
+    Float64In {
         values: Vec<f64>,
         bounds: Vec<ColumnBound>,
         negated: bool,
@@ -137,7 +115,6 @@ enum AtomKind {
 }
 
 impl CompiledExpr {
-    /// Relative execution cost used to order `AND` children cheapest-first.
     fn cost_rank(&self) -> u8 {
         match self {
             Self::ConstFalse | Self::ConstTrue => 0,
@@ -145,14 +122,14 @@ impl CompiledExpr {
                 AtomKind::IsNull | AtomKind::IsNotNull => 1,
                 AtomKind::BoolIn { .. }
                 | AtomKind::IntIn { negated: false, .. }
-                | AtomKind::FloatIn { negated: false, .. }
+                | AtomKind::Float64In { negated: false, .. }
                 | AtomKind::StrEq { .. } => 2,
                 AtomKind::StrIn { negated: false, .. } => 3,
                 AtomKind::StrPrefix { .. } => 4,
                 AtomKind::StrNotEq { .. }
                 | AtomKind::StrIn { negated: true, .. }
                 | AtomKind::IntIn { negated: true, .. }
-                | AtomKind::FloatIn { negated: true, .. } => 5,
+                | AtomKind::Float64In { negated: true, .. } => 5,
                 AtomKind::StrPred(pred) => match pred.matcher {
                     VixV4StrMatch::Substring { .. } => 6,
                     VixV4StrMatch::Regex { .. } => 7,
@@ -180,7 +157,6 @@ impl CompiledExpr {
     }
 }
 
-/// Result of pure metadata page pruning (zero data bytes read).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PageMetaVerdict {
     AllFalse,
@@ -210,10 +186,6 @@ fn str_prefix_can_prune(non_null: u64, min: Option<&StatScalar>, max: Option<&St
     false
 }
 
-/// Compile `expr` against `VixDocsV4`'s file metadata.
-/// Returns `Ok(None)` when any referenced column has an incompatible stored type
-/// (e.g., string drift in a numeric column) or is absent in a file with
-/// `columns_complete == false`, signaling the caller to fall back cleanly.
 fn compile_expr(v4: &VixDocsV4, expr: &VixV4DocsExpr) -> Option<CompiledExpr> {
     let meta = &v4.shared.meta;
     let total_rows = meta.row_count;
@@ -263,8 +235,6 @@ fn compile_expr(v4: &VixDocsV4, expr: &VixV4DocsExpr) -> Option<CompiledExpr> {
             if entry.non_null_count == 0 {
                 return Some(CompiledExpr::ConstFalse);
             }
-            // If file min/max proves `value` cannot appear anywhere, `col != value`
-            // simplifies to `col IS NOT NULL` (zero-IO on fully non-null pages!).
             let eq_bound = ColumnBound {
                 column: column.clone(),
                 min: Some((BoundValue::Str(value.clone()), true)),
@@ -323,7 +293,6 @@ fn compile_expr(v4: &VixDocsV4, expr: &VixV4DocsExpr) -> Option<CompiledExpr> {
                     Some(CompiledExpr::ConstFalse)
                 };
             }
-            // Filter values against file-level min/max stats.
             let mut surviving: Vec<String> = Vec::with_capacity(values.len());
             let mut bounds: Vec<ColumnBound> = Vec::with_capacity(values.len());
             for v in values {
@@ -562,7 +531,7 @@ fn compile_expr(v4: &VixDocsV4, expr: &VixV4DocsExpr) -> Option<CompiledExpr> {
                 },
             }))
         }
-        VixV4DocsExpr::FloatIn {
+        VixV4DocsExpr::Float64In {
             column,
             values,
             negated,
@@ -617,7 +586,7 @@ fn compile_expr(v4: &VixDocsV4, expr: &VixV4DocsExpr) -> Option<CompiledExpr> {
             Some(CompiledExpr::Atom(CompiledAtom {
                 col_idx,
                 dtype: entry.dtype,
-                kind: AtomKind::FloatIn {
+                kind: AtomKind::Float64In {
                     values: keep,
                     bounds,
                     negated: *negated,
@@ -705,7 +674,6 @@ fn compile_expr(v4: &VixDocsV4, expr: &VixV4DocsExpr) -> Option<CompiledExpr> {
     }
 }
 
-/// Evaluate pure per-page metadata pruning (ZERO data IO).
 fn page_meta_verdict(
     expr: &CompiledExpr,
     page: usize,
@@ -797,7 +765,7 @@ fn page_meta_verdict(
                 AtomKind::IntIn {
                     bounds, negated, ..
                 }
-                | AtomKind::FloatIn {
+                | AtomKind::Float64In {
                     bounds, negated, ..
                 } => {
                     if nn == 0 || pm.codec == PageCodec::AllNull as u8 {
@@ -861,8 +829,6 @@ fn page_meta_verdict(
     }
 }
 
-/// Evaluate one compiled atom against `active` rows in `0..row_count`, returning a
-/// boolean mask (length `row_count`) where `out[r]` is `true` iff `active[r]` AND the atom holds.
 #[allow(clippy::too_many_arguments)]
 fn eval_atom_on_page(
     v4: &VixDocsV4,
@@ -879,7 +845,6 @@ fn eval_atom_on_page(
     let nn = pm.non_null_count as usize;
     let codec = PageCodec::from_u8(pm.codec)?;
 
-    // Zero-IO shortcuts from page metadata before touching bytes.
     match &atom.kind {
         AtomKind::IsNull => {
             if nn == 0 || codec == PageCodec::AllNull {
@@ -1033,7 +998,7 @@ fn eval_atom_on_page(
                 _ => unreachable!(),
             }
         }
-        AtomKind::FloatIn {
+        AtomKind::Float64In {
             values, negated, ..
         } => {
             let arr = decode_column_page(raw, pm.raw_len, codec, atom.dtype, row_count, dec, scratch)?;
@@ -1101,9 +1066,6 @@ fn eval_utf8_pred(
     Ok(())
 }
 
-/// Evaluate a full compiled boolean tree on one page over `active` rows, with
-/// short-circuiting on both `AND` (stop as soon as 0 active rows remain) and
-/// `OR` (only evaluate remaining rows not yet proven `true`).
 #[allow(clippy::too_many_arguments)]
 fn eval_expr_on_page(
     v4: &VixDocsV4,
@@ -1171,8 +1133,6 @@ fn eval_expr_on_page(
     }
 }
 
-/// If the root expression's first evaluated step is an atom on a single column `col_idx`,
-/// return that `col_idx` so the wave driver can batch-fetch it in 1 coalesced `fetch_many`.
 fn lead_column_idx(expr: &CompiledExpr) -> Option<usize> {
     match expr {
         CompiledExpr::Atom(atom) => Some(atom.col_idx),
@@ -1181,7 +1141,6 @@ fn lead_column_idx(expr: &CompiledExpr) -> Option<usize> {
     }
 }
 
-/// Batch-fetch a wave of pages for `col_idx` in a single coalesced `fetch_many` call.
 fn fetch_wave_column(
     v4: &VixDocsV4,
     col_idx: usize,
@@ -1303,8 +1262,6 @@ impl VixDocsV4 {
                                     out: &mut Vec<(i64, u32)>,
                                     stop_at: Option<usize>|
          -> Result<()> {
-            // Progressive wave sizing (4 -> 8 -> 16 -> 32) keeps small-limit TTFR tiny
-            // while coalescing IO when selectivity is low.
             let mut cursor = 0usize;
             let mut wave_len = if stop_at.is_some() { 4 } else { FULL_SCAN_WAVE_PAGES };
             while cursor < slices.len() {
@@ -1314,7 +1271,6 @@ impl VixDocsV4 {
                 cursor = end;
                 wave_len = (wave_len * 2).min(FULL_SCAN_WAVE_PAGES);
 
-                // Filter wave pages by timestamp zone map & pure page metadata first.
                 let mut candidates: Vec<(usize, u32, u32)> = Vec::with_capacity(wave.len());
                 for &(p, r_lo, r_hi) in wave {
                     let z = self.shared.meta.zones[p];
@@ -1440,8 +1396,6 @@ impl VixDocsV4 {
         Ok(Some(all_candidates))
     }
 
-    /// Evaluate a generalized native predicate into an exact matching row count.
-    /// Skips reading `_timestamp` on every page whose zone fits fully inside `ts_range`.
     pub fn eval_docs_expr_count(
         &self,
         expr: &VixV4DocsExpr,
@@ -1477,7 +1431,6 @@ impl VixDocsV4 {
                 .map(|(lo, hi)| z.ts_min >= lo && z.ts_max < hi)
                 .unwrap_or(true);
             if fully_in_range && verdict == PageMetaVerdict::AllTrue {
-                // Count fully-covered AllTrue pages with 0 data bytes fetched.
                 total += u64::from(z.row_count);
                 continue;
             }
@@ -1559,9 +1512,6 @@ impl VixDocsV4 {
         Ok(Some(total))
     }
 
-    /// Evaluate a generalized native predicate into an exact fixed-width `_timestamp` histogram.
-    /// Skips reading `_timestamp` on pages whose zone fits inside a single histogram bucket.
-    #[allow(clippy::too_many_arguments)]
     pub fn eval_docs_expr_histogram(
         &self,
         expr: &VixV4DocsExpr,
@@ -1622,7 +1572,6 @@ impl VixDocsV4 {
                 && verdict == PageMetaVerdict::AllTrue
                 && let Some(bucket) = single_bucket_for_zone(z.ts_min, z.ts_max)
             {
-                // Single-bucket AllTrue page: 0 data bytes fetched.
                 counts[bucket] += u64::from(z.row_count);
                 continue;
             }
@@ -1770,7 +1719,6 @@ impl VixDocsV4 {
                 Some(c) => Some(fetch_wave_column(self, c, wave, &page_tables)?),
                 None => None,
             };
-            // Preserve ascending doc_id order across pages in the wave.
             let mut straddling_indices: Vec<usize> = Vec::new();
             let mut wave_masks: Vec<(usize, bool, Option<Vec<bool>>)> =
                 Vec::with_capacity(wave.len());
@@ -1834,7 +1782,6 @@ impl VixDocsV4 {
                 let base = self.shared.page_row_starts[p] as u32;
                 match mask_opt {
                     None => {
-                        // All rows in fully-in-range page matched via zero-IO metadata!
                         out_ids.extend(base..base + rc as u32);
                     }
                     Some(mask) if fully_in_range => {
@@ -1912,7 +1859,6 @@ mod tests {
 
     #[test]
     fn v4_docs_expr_exactness_null_semantics_and_io_pruning_matrix() {
-        // 49,152 rows = 6 pages of 8,192 rows, descending _timestamp.
         const N: usize = 49_152;
         let base_ts = 1_700_000_000_000_000i64;
         let mut ts_vals = Vec::with_capacity(N);
@@ -2139,7 +2085,7 @@ mod tests {
                 VixV4DocsExpr::StrPred(VixV4StrPredicate::regex("msg", "err-code-50[23]", re, false)),
             ]),
             VixV4DocsExpr::And(vec![
-                VixV4DocsExpr::FloatIn {
+                VixV4DocsExpr::Float64In {
                     column: "latency".into(),
                     values: vec![12.5],
                     negated: false,

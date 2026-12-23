@@ -194,10 +194,6 @@ pub(crate) fn like_literal_segments(pattern: &str) -> Option<Vec<String>> {
     (!segments.is_empty()).then_some(segments)
 }
 
-/// Whether `prefix` can be a prefix of any Rust/Arrow integer or floating-point
-/// decimal text (optional sign, digits, at most one `.`, optional exponent).
-/// Rejects multi-dot IPv4 prefixes like `"199.201."` / `"172.31."` and
-/// hyphenated strings like `"2026-11"` that can never be formatted from a number.
 fn is_numeric_prefix(prefix: &str) -> bool {
     let bytes = prefix.as_bytes();
     if bytes.is_empty() {
@@ -267,8 +263,6 @@ pub(crate) fn may_match_scalar_text(value: &str, prefix: bool) -> bool {
     matches!(lower.as_str(), "true" | "false")
 }
 
-/// Whether a literal substring segment could occur inside a formatted number
-/// or boolean string (used to fail open on numeric-drifted files for LIKE supersets).
 pub(crate) fn may_match_scalar_substring(segment: &str) -> bool {
     if segment.is_empty() {
         return true;
@@ -280,24 +274,11 @@ pub(crate) fn may_match_scalar_substring(segment: &str) -> bool {
         return true;
     }
     let lower = segment.to_ascii_lowercase();
-    // Signed forms cover "-inf", "+inf", "-nan", "+nan", "inf", "nan", "infinity".
     ["true", "false", "-nan", "+nan", "-infinity", "+infinity"]
         .iter()
         .any(|scalar| scalar.contains(&lower))
 }
 
-/// Per-conjunct stored-type and writer-coverage proof for newly extracted
-/// OR / LIKE paths. Checking per conjunct lets safe siblings in a top-level AND
-/// continue pruning files and rows while only unsafe conjuncts skip and fall
-/// back to DataFusion re-filtering.
-/// Per-arm safety check for positive `Condition::Or` evaluation.
-///
-/// Unlike whole-conjunct checks, an `Absent` arm on a `columns_complete` file
-/// never opens the docs footer and never fails on oversize/scalar checks.
-/// Present `Tokens` arms only require complete index coverage (no oversize
-/// skips / partial field). Present `Term` arms enforce oversize skips and
-/// scalar-text guards (for `Prefix`/`Like`/`StrMatch`; `Equal`/`In` scalar
-/// literals are handled via tagged numeric superset probes in `index.rs`).
 pub(crate) fn arm_candidates_safe(
     arm: &super::Condition,
     field_cap: super::FieldCap,
@@ -392,8 +373,6 @@ pub(crate) fn conjunct_candidates_safe(
             let Some(segments) = like_literal_segments(pattern) else {
                 return Ok(false);
             };
-            // Segments are ANDed: a formatted scalar can match only if EVERY
-            // literal segment could appear inside a formatted number/boolean.
             if segments.iter().all(|seg| may_match_scalar_substring(seg)) {
                 return Ok(false);
             }
@@ -413,9 +392,6 @@ pub(crate) fn conjunct_candidates_safe(
     if reader.field_oversize_skips(field) != 0 || reader.partial_fields().contains(field) {
         return Ok(false);
     }
-    // On a columns-complete file, an absent field is provably NULL in every row
-    // (never hidden in `_source` and never numeric-drifted); returning true lets
-    // `FieldCap::Absent` eliminate the entire file without opening the docs footer.
     if reader.columns_complete() && !reader.has_field(field) {
         return Ok(true);
     }
@@ -425,10 +401,6 @@ pub(crate) fn conjunct_candidates_safe(
     Ok(field_meta.is_some_and(|f| string_type(f.data_type())))
 }
 
-/// Apply only to newly extracted paths. No row/column decoding: the detached
-/// footer supplies the actual stored type and is released after this check.
-/// Older files without a type proof, oversize omissions, and numeric drift
-/// all fail open. Legacy IN/equality behavior is intentionally unchanged.
 #[cfg(test)]
 pub(crate) fn file_candidates_safe(
     condition: &super::IndexCondition,

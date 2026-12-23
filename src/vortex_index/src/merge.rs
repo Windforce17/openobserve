@@ -78,16 +78,11 @@ pub enum DocIdMap {
     Table(Vec<u32>),
 }
 
-/// The whole `terms` table of one input, decoded once up front — supports BOTH
-/// `.vxi` v1 (`layout_gen = 1/2`) and `.vxi` v2 (`layout_gen = 3`) inputs so
-/// mixed v1+v2 compaction groups merge seamlessly without `_source` rebuilds.
 enum TermTable {
     V1 {
         doc_counts: Vec<u32>,
         postings: Vec<LargeBinaryArray>,
-        /// First global ordinal of each `postings` batch.
         batch_starts: Vec<u64>,
-        /// Dictionary blocks loaded once per input.
         dict_blocks: bytes::Bytes,
     },
     V2(crate::vxi_v2::VxiV2MergeTable),
@@ -196,7 +191,6 @@ struct RemappedTermStream<'r> {
     block_started: bool,
     raw_key: Vec<u8>,
     block_ordinal_pos: u64,
-    /// Decompressed keys of the active `dict_blocks_v2` block when `reader.vxi_v2().is_some()`.
     v2_keys: Vec<Vec<u8>>,
     v2_key_pos: usize,
     v2_dec: Option<zstd::bulk::Decompressor<'static>>,
@@ -1271,8 +1265,6 @@ fn merge_postings(
     Ok(())
 }
 
-/// Decode & remap all contributors' postings (v1 or v2 inputs, Offset or Table maps) into
-/// strictly ascending, duplicate-free `ids`.
 fn merge_postings_ids(
     streams: &[RemappedTermStream<'_>],
     tables: &[TermTable],

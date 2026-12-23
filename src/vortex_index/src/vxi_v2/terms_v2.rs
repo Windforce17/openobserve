@@ -407,7 +407,6 @@ impl TermsV2PartBuilder {
                 PostingSlot::Inline { offset: off, len }
             }
         } else if n <= TERMS_V2_INLINE_MAX_DOCS {
-            // Validate strictly ascending for inline small lists too.
             if let Some(&first) = doc_ids.first() {
                 if first >= self.row_count {
                     return Err(VixError::Writer(format!(

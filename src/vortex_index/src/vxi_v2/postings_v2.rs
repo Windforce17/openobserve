@@ -39,9 +39,9 @@ pub const POSTING_CODEC_COMPLEMENT_BITPACK_SKIP: u8 = 1;
 pub const POSTING_CODEC_CHUNKED_BITSET: u8 = 2;
 pub const POSTING_CODEC_DENSE_ALL: u8 = 3;
 
-const BLOCK_LEN: usize = BitPacker4x::BLOCK_LEN; // 128
+const BLOCK_LEN: usize = BitPacker4x::BLOCK_LEN;
 pub const BITSET_CHUNK_ROWS: usize = 65_536;
-const BITSET_CHUNK_WORDS: usize = BITSET_CHUNK_ROWS / 64; // 1,024 u64 words per 64K chunk
+const BITSET_CHUNK_WORDS: usize = BITSET_CHUNK_ROWS / 64;
 
 /// One 4,096-doc skip boundary inside a `BitPack4xSkip` / `ComplementBitPack4xSkip` stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,7 +286,6 @@ fn encode_chunked_bitset(doc_ids: &[u32], row_count: u32) -> Vec<u8> {
 /// `o2-vix-plist-v2` representation for the file's `row_count`.
 pub fn encode_posting_v2(doc_ids: &[u32], row_count: u32) -> Result<Vec<u8>> {
     let n = doc_ids.len();
-    // Validate strict ascending + in-bounds invariant before complement/bitset encoding.
     if let Some(&first) = doc_ids.first() {
         if first >= row_count {
             return Err(VixError::Writer(format!(
@@ -309,7 +308,6 @@ pub fn encode_posting_v2(doc_ids: &[u32], row_count: u32) -> Result<Vec<u8>> {
     let total = row_count as usize;
     let use_complement = total > 0 && n * 2 > total;
 
-    // Candidate 1: direct or complement BitPack4xSkip.
     let mut best = if use_complement {
         let mut comp = Vec::with_capacity(total - n);
         let mut idx = 0usize;
@@ -325,8 +323,6 @@ pub fn encode_posting_v2(doc_ids: &[u32], row_count: u32) -> Result<Vec<u8>> {
         encode_bitpack_skip_raw(doc_ids, POSTING_CODEC_BITPACK_SKIP)?
     };
 
-    // Candidate 2: for medium/high density (>= 10% and <= 90% of rows), check whether
-    // O(1)-probe ChunkedBitset is smaller (or within 10% for instant O(1) AND probing).
     if total >= 1024 && n * 10 >= total && (total - n) * 10 >= total {
         let bitset = encode_chunked_bitset(doc_ids, row_count);
         if bitset.len() * 100 <= best.len() * 110 {
@@ -1069,7 +1065,6 @@ pub fn subtract_posting_v2_from_bitset(
             blocks_start,
             skips,
         } => {
-            // `cand \ (U \ absent) == cand ∩ absent` — clear every gap between absent doc ids.
             let mut prev = 0usize;
             for_each_bitpack_span(data, row_count, list_count, blocks_start, &skips, |span| {
                 for &d in span {
@@ -1453,7 +1448,6 @@ fn probe_posting_v2_with_sorted(
     }
 }
 
-/// Count how many bits are set in `bits` strictly before local bit index `limit_bits`.
 #[inline]
 fn count_bitset_prefix(bits: &[u8], limit_bits: usize) -> u64 {
     let full_bytes = limit_bits >> 3;
@@ -1601,7 +1595,6 @@ enum CursorState {
         span_idx: Option<usize>,
         span_buf: Vec<u32>,
         span_pos: usize,
-        /// For complement mode: next candidate doc id in `0..row_count`.
         comp_next: u32,
     },
     Bitset {
@@ -1707,7 +1700,6 @@ impl<'a> PostingV2Cursor<'a> {
                                 }
                             }
                             let mut bi = byte_idx + 1;
-                            // Skip zero 8-byte words fast!
                             while bi + 8 <= nbytes {
                                 let w = u64::from_le_bytes(bits[bi..bi + 8].try_into().unwrap());
                                 if w != 0 {
@@ -1810,7 +1802,6 @@ impl<'a> PostingV2Cursor<'a> {
                         *span_pos += rel;
                     }
                     if *span_pos < span_buf.len() && span_buf[*span_pos] == cand {
-                        // `cand` is absent (in complement); skip it!
                         *span_pos += 1;
                         cand += 1;
                     } else {
@@ -1825,8 +1816,6 @@ impl<'a> PostingV2Cursor<'a> {
     }
 }
 
-/// Streaming galloping AND intersection of two `PostingV2Cursor`s with optional `LIMIT N`
-/// early stop (stops immediately after `limit` matches without decoding the rest).
 #[cfg(test)]
 pub fn intersect_two_postings_v2(
     a: &mut PostingV2Cursor<'_>,

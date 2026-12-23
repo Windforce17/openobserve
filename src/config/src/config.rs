@@ -3521,13 +3521,13 @@ pub struct Limit {
     pub vix_reader_cache_max_size: usize,
     #[env_config(
         name = "ZO_BLOOM_FOOTER_CACHE_MAX_SIZE",
-        default = 0, // MB, default is 2% of total memory, clamped to [32, 512] MB
+        default = 0,
         help = "Maximum memory size in MB for the bloom-filter footer cache. The cache holds the PARSED footer of each `.bf` (section tables, and for v2 the group file table + presence bits, accounted by decoded size) so subsequent prune calls skip both the suffix-range GET and the footer decode. `.bf` body bytes are not cached here — they go through the regular file_data cache."
     )]
     pub bloom_footer_cache_max_size: usize,
     #[env_config(
         name = "ZO_BLOOM_BODY_CACHE_MAX_SIZE",
-        default = 256, // MB
+        default = 256,
         help = "Maximum memory size in MB for `.bf` group bloom body cache (whole sections and block rows). \
                 `.bf` files are write-once immutable objects, so cached entries serve repeat and batched IN queries \
                 with zero disk or object-store I/O. 0 disables the in-memory body cache."
@@ -5579,26 +5579,18 @@ fn check_memory_config_with(cfg: &mut Config, mem_total: usize) -> Result<(), an
         cfg.limit.query_default_limit = 1000;
     }
 
-    // The vix reader cache defaults to 10% of RAM with NO upper clamp (parsed
-    // dictionaries are the working set of every hot query — an artificial cap
-    // silently degrades hosts serving many files).
     if cfg.limit.vix_reader_cache_max_size == 0 {
         cfg.limit.vix_reader_cache_max_size = (cfg.limit.mem_total as f64 * 0.10) as usize;
     } else {
         cfg.limit.vix_reader_cache_max_size *= SIZE_IN_MB as usize;
     }
     if cfg.limit.bloom_footer_cache_max_size == 0 {
-        // 2% of total mem, clamped to [32, 512] MB. v2 group footers carry
-        // wide-schema column tables + per-file presence bitmaps (~280-350 KB
-        // decoded each), so a 30-day window (~1,050 `.bf` groups) needs ~300 MB
-        // to stay resident without LRU thrashing across repeated queries.
         cfg.limit.bloom_footer_cache_max_size =
             ((cfg.limit.mem_total as f64 / SIZE_IN_MB * 0.02) as usize).clamp(32, 512)
                 * (SIZE_IN_MB as usize);
     } else {
         cfg.limit.bloom_footer_cache_max_size *= SIZE_IN_MB as usize;
     }
-    // MB to bytes; 0 stays 0 (in-memory `.bf` body cache disabled).
     cfg.limit.bloom_body_cache_max_size = cfg
         .limit
         .bloom_body_cache_max_size
@@ -5714,9 +5706,6 @@ fn check_disk_cache_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
             ));
         }
         if cfg.disk_cache.block_max_size == 0 {
-            // Ranged reads rely primarily on the block tier; allocate up to 75%
-            // while preserving space for any explicit segment cache plus >= 20%
-            // whole-file headroom so derived budgets never conflict.
             let seg_bytes = cfg
                 .disk_cache
                 .segment_max_size
@@ -5955,7 +5944,6 @@ fn check_sns_config(cfg: &mut Config) -> Result<(), anyhow::Error> {
     Ok(())
 }
 
-/// Returns true when the configured provider or endpoint targets Tencent Cloud COS.
 pub fn is_cos_endpoint(provider: &str, server_url: &str) -> bool {
     provider.trim().eq_ignore_ascii_case("cos") || is_cos_url(server_url)
 }
@@ -7603,7 +7591,6 @@ mod tests {
         assert_eq!(resolved(Some(1024)), 1024 * MIB);
     }
 
-    /// `ZO_BLOOM_BODY_CACHE_MAX_SIZE` is megabytes, on by default, and 0 stays 0.
     #[test]
     fn bloom_body_cache_size_is_megabytes_and_zero_stays_off() {
         const MIB: usize = 1024 * 1024;
@@ -7727,7 +7714,6 @@ mod tests {
 
     #[test]
     fn test_check_limit_config_vix_search_concurrency() {
-        // default (0) resolves to 16x cpu cores, clamped to [64, 256]
         let mut cfg = Config::default();
         cfg.limit.vix_search_concurrency = 0;
         check_limit_config(&mut cfg).unwrap();
@@ -7757,8 +7743,6 @@ mod tests {
         assert!(cfg.common.feature_query_shared_percentiles);
         assert!(cfg.compact.lease_generation_enabled);
 
-        // Auto vix_eval_max_bytes scales up to 2 GiB on large hosts while
-        // staying bounded by memory/8 on small containers.
         let mut small = Config::default();
         normalize_vix_byte_budgets(&mut small, 4usize << 30);
         assert_eq!(small.common.vix_eval_max_bytes, 512 << 20);

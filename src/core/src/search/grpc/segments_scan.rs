@@ -348,14 +348,9 @@ fn segment_cache_type_for_size(total_size: usize) -> file_data::CacheType {
     )
 }
 
-/// Dedicated remote ObjectStore client for segment-WAL reads so small 1–10 MiB
-/// tail fetches are never starved behind cold VIX/DataFusion scans saturating
-/// the shared `MULTI_ACCOUNTS` `LimitStore(1000)`. Mirrors `segments_sweep.rs`.
 static SEGMENT_FETCH_STORE: LazyLock<infra::storage::accounts::StorageClientFactory> =
     LazyLock::new(infra::storage::accounts::StorageClientFactory::new);
 
-/// Bounds concurrent fire-and-forget disk-cache writes spawned after foreground
-/// remote segment fetches return bytes to the caller.
 static SEGMENT_BG_DISK_CACHE_PERMITS: LazyLock<Arc<tokio::sync::Semaphore>> =
     LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(32)));
 
@@ -403,9 +398,6 @@ async fn download_segment_remote_once(
     }
 }
 
-/// Populate the query cache without blocking foreground query decode on EBS
-/// disk-cache writes/renames (measured >200 ms under load). Memory cache writes
-/// stay inline (~1 µs); disk writes run under a bounded background semaphore.
 async fn schedule_segment_cache_fill(
     cache_type: file_data::CacheType,
     object_key: String,
@@ -771,9 +763,6 @@ async fn fetch_segment_inner(
     .await
 }
 
-/// Foreground hedge combinator: races `primary` against `make_hedge()` launched
-/// after `hedge_delay`. If the hedged attempt errors, continues awaiting
-/// `primary` so a transient hedge failure never masks a healthy primary.
 async fn race_with_hedge<Primary, HedgeMake, HedgeFut>(
     primary: Primary,
     hedge_delay: Duration,
@@ -859,7 +848,6 @@ async fn fetch_segment_singleflight(
                     ))
                 })?;
             let remote_fetch = remote_started.elapsed();
-            // Wake all coalesced readers immediately; disk writes run asynchronously.
             schedule_segment_cache_fill(cache_type, object_key_owned.clone(), bytes.clone()).await;
             Ok(Arc::new(SharedSegmentFetch {
                 bytes,
@@ -921,9 +909,6 @@ pub(super) async fn prefetch_segment(meta: &SegmentPrefetchMeta) -> Result<bool>
     if cache_type == file_data::CacheType::None {
         return Ok(false);
     }
-    // `fetch_segment_inner` schedules cache population once (inline for memory,
-    // bounded background write for disk) inside singleflight without waking
-    // waiters late or double-writing the same disk key.
     let fetched = fetch_segment_inner(meta.id, &meta.object_key, meta.size, cache_type, false).await?;
     Ok(fetched.source == SegmentFetchSource::Remote)
 }
@@ -5604,8 +5589,6 @@ mod tests {
 
     #[tokio::test]
     async fn foreground_hedge_escapes_stalled_coalesced_prefetch_and_survives_hedge_error() {
-        // Case 1: stalled primary (simulating obs-querier-15 25s prefetch hang on OnceCell)
-        // is bypassed by the foreground hedge after hedge_delay.
         let stalled_cell: Arc<SharedSegmentFetchCell> = Arc::new(tokio::sync::OnceCell::new());
         let bg_cell = Arc::clone(&stalled_cell);
         let bg_task = tokio::spawn(async move {
@@ -5661,7 +5644,6 @@ mod tests {
         );
         bg_task.abort();
 
-        // Case 2: if the hedge fails transiently, we fall back to the healthy primary.
         let primary_ok = async {
             tokio::time::sleep(Duration::from_millis(60)).await;
             Ok(FetchedSegment {

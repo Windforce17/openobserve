@@ -158,9 +158,6 @@ thread_local! {
     /// Windows prefetched for ONE ranged blob (identified by its footer
     /// state) by the operation running on this thread.
     static PREFETCHED: RefCell<Option<(usize, Arc<PrefetchedWindows>)>> = const { RefCell::new(None) };
-    /// True while the current thread holds a CPU-bound decode permit via
-    /// [`acquire_decode_permit`]. Guards against reentrant self-deadlock and
-    /// catches accidental blocking IO inside a decode section.
     static HOLDING_DECODE_PERMIT: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -572,7 +569,6 @@ pub(crate) fn current_reader_memory() -> Arc<crate::reader::ReaderMemory> {
         .unwrap_or_else(|| Arc::new(crate::reader::ReaderMemory::new()))
 }
 
-/// RAII guard for a CPU-bound posting decode/intersect permit.
 pub(crate) struct DecodePermitGuard {
     _permit: Option<Box<dyn Send + Sync>>,
     entered: bool,
@@ -586,8 +582,6 @@ impl Drop for DecodePermitGuard {
     }
 }
 
-/// Acquire the current operation's CPU-bound decode/intersect permit (if any).
-/// Reentrant acquisition on the same thread is a no-op to prevent self-deadlock.
 pub(crate) fn acquire_decode_permit() -> Result<DecodePermitGuard> {
     if HOLDING_DECODE_PERMIT.with(Cell::get) {
         return Ok(DecodePermitGuard {
@@ -933,8 +927,6 @@ pub(crate) fn block_fetch_pair(
 /// object: the vortex IO bridge's `concurrency`, and the fan-out of the
 /// scalar/bundle helpers below. Reads issued within one such wave cost one
 /// round trip of latency together.
-/// Default concurrent range fetches per file/operation (raised 8 -> 64 to saturate
-/// 15 Gbps S3 and 16k-IOPS EBS/NVMe without serializing multi-range waves).
 pub(crate) const FETCH_CONCURRENCY: usize = 64;
 
 /// Fetch planned disjoint metadata windows concurrently without offering

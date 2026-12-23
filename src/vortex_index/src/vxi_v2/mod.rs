@@ -59,7 +59,6 @@ pub const LAYOUT_GEN_VXI_V2: &str = "3";
 /// fail fast with an explicit unsupported-layout error instead of misreading blobs.
 pub const DICT_LAYOUT_BLOCKS_V2: &str = "blocks_v2";
 
-/// Puffin blob tags & types for `.vxi` v2.
 pub const BLOB_TAG_PLIST_V2: &str = "plist_v2";
 pub const BLOB_TYPE_PLIST_V2: &str = "o2-vix-plist-v2";
 pub const BLOB_TAG_DICT_BLOCKS_V2: &str = "dict_blocks_v2";
