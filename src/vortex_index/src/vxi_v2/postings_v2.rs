@@ -1923,8 +1923,17 @@ pub fn take_posting_v2_limit(
             return Ok(Vec::new());
         }
         let take = u32::try_from(limit).unwrap_or(u32::MAX).min(hi - lo);
-        *cur = lo.saturating_add(take);
-        return Ok((lo..lo + take).collect());
+        let mut out = Vec::with_capacity((take as usize).min(65_536));
+        let end = lo + take;
+        let mut pos = lo;
+        while pos < end {
+            crate::check_read_cancelled()?;
+            let chunk_end = pos.saturating_add(4096).min(end);
+            out.extend(pos..chunk_end);
+            pos = chunk_end;
+        }
+        *cur = end;
+        return Ok(out);
     }
     let mut out = Vec::with_capacity(limit.min((hi - start) as usize).min(65_536));
     let mut target = start;
@@ -1992,7 +2001,10 @@ pub fn intersect_many_postings_v2_ranges(
     );
     let mut cur: Vec<Option<u32>> = vec![None; cursors.len()];
 
-    for r in ranges {
+    for (ri, r) in ranges.iter().enumerate() {
+        if (ri & 0x3f) == 0 {
+            crate::check_read_cancelled()?;
+        }
         if r.start >= r.end {
             continue;
         }

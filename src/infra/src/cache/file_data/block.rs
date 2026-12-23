@@ -1809,10 +1809,11 @@ impl BlockCache {
                 .buffer_unordered(FILL_CONCURRENCY)
                 .try_collect::<Vec<_>>();
 
-            let (leader_res, (waited_ready, any_aborted)) =
-                futures::future::join(leader_fut, wait_fut).await;
-
-            let leader_items = leader_res?;
+            let (leader_items, (waited_ready, any_aborted)) = futures::future::try_join(
+                leader_fut,
+                async { Ok::<_, object_store::Error>(wait_fut.await) },
+            )
+            .await?;
 
             let mut size_mismatch = false;
             for (run, data_opt, mismatch) in leader_items {

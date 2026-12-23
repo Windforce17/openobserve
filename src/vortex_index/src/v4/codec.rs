@@ -2298,7 +2298,13 @@ pub(crate) fn match_zstd1_utf8_decompressed(
                     }
                     let s = get_off(r);
                     let e = get_off(r + 1);
-                    if finder.find(&data[s..e]).is_some() {
+                    let cell = data.get(s..e).ok_or_else(|| {
+                        VixError::Malformed(format!(
+                            "v4 zstd1 utf8 offset out of bounds: {s}..{e} len={}",
+                            data.len()
+                        ))
+                    })?;
+                    if finder.find(cell).is_some() {
                         rows.push(r as u32);
                     }
                 }
@@ -2371,7 +2377,12 @@ pub(crate) fn match_zstd1_utf8_decompressed(
             }
             let s = get_off(r);
             let e = get_off(r + 1);
-            let cell = &data[s..e];
+            let cell = data.get(s..e).ok_or_else(|| {
+                VixError::Malformed(format!(
+                    "v4 zstd1 utf8 offset out of bounds: {s}..{e} len={}",
+                    data.len()
+                ))
+            })?;
             let hit = if needle_is_ascii && cell.is_ascii() {
                 contains_ascii_ci(cell, &needle_lower)
             } else if let (Ok(cell_str), Some(nl_str)) =
@@ -2423,7 +2434,13 @@ pub(crate) fn match_zstd1_utf8_regex_decompressed(
         let s = u32::from_le_bytes(off_slice[r * 4..(r + 1) * 4].try_into().unwrap()) as usize;
         let e =
             u32::from_le_bytes(off_slice[(r + 1) * 4..(r + 2) * 4].try_into().unwrap()) as usize;
-        if let Ok(cell_str) = std::str::from_utf8(&data[s..e])
+        let cell = data.get(s..e).ok_or_else(|| {
+            VixError::Malformed(format!(
+                "v4 zstd1 utf8 offset out of bounds: {s}..{e} len={}",
+                data.len()
+            ))
+        })?;
+        if let Ok(cell_str) = std::str::from_utf8(cell)
             && regex.is_match(cell_str) != negated
         {
             rows.push(r as u32);
