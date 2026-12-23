@@ -46,11 +46,13 @@
 
 use std::{
     fmt::{self, Display, Formatter},
+    io::{self, Write},
     sync::Arc,
 };
 
 use arrow::{
     array::{ArrayRef, StringArray},
+    buffer::{Buffer, OffsetBuffer, ScalarBuffer},
     record_batch::RecordBatch,
 };
 use arrow_json::{LineDelimitedWriter, writer::WriterBuilder};
@@ -108,28 +110,76 @@ pub fn synthesize_source(batch: &RecordBatch) -> Result<StringArray, anyhow::Err
         .iter()
         .map(|column| column.to_data().get_slice_memory_size().unwrap_or(0))
         .sum();
-    let mut buf = Vec::with_capacity(sliced_bytes / 2);
-    let mut writer: LineDelimitedWriter<_> = WriterBuilder::new()
-        .with_explicit_nulls(false) // null == absent, like flatten
-        .build(&mut buf);
-    writer.write(&projected)?;
-    writer.finish()?;
-    drop(writer);
-
-    let mut rows = Vec::with_capacity(num_rows);
-    for line in buf.split(|byte| *byte == b'\n') {
-        if line.is_empty() {
-            continue; // the trailing newline
-        }
-        rows.push(std::str::from_utf8(line)?);
+    struct StringArrayJsonWriter {
+        values: Vec<u8>,
+        offsets: Vec<i32>,
+        line_non_empty: bool,
     }
-    if rows.len() != num_rows {
+
+    impl Write for StringArrayJsonWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut pos = 0usize;
+            for nl in memchr::memchr_iter(b'\n', buf) {
+                let seg = &buf[pos..nl];
+                if !seg.is_empty() {
+                    self.values.extend_from_slice(seg);
+                    self.line_non_empty = true;
+                }
+                if self.line_non_empty {
+                    let end = i32::try_from(self.values.len()).map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "_source synthesis exceeds i32 StringArray offset limit",
+                        )
+                    })?;
+                    self.offsets.push(end);
+                    self.line_non_empty = false;
+                }
+                pos = nl + 1;
+            }
+            if pos < buf.len() {
+                self.values.extend_from_slice(&buf[pos..]);
+                self.line_non_empty = true;
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut out = StringArrayJsonWriter {
+        values: Vec::with_capacity(sliced_bytes / 2),
+        offsets: Vec::with_capacity(num_rows + 1),
+        line_non_empty: false,
+    };
+    out.offsets.push(0);
+    {
+        let mut writer: LineDelimitedWriter<_> = WriterBuilder::new()
+            .with_explicit_nulls(false) // null == absent, like flatten
+            .build(&mut out);
+        writer.write(&projected)?;
+        writer.finish()?;
+    }
+    if out.line_non_empty {
+        let end = i32::try_from(out.values.len()).map_err(|_| {
+            anyhow::anyhow!("_source synthesis exceeds i32 StringArray offset limit")
+        })?;
+        out.offsets.push(end);
+    }
+    let produced = out.offsets.len() - 1;
+    if produced != num_rows {
         return Err(anyhow::anyhow!(
-            "_source synthesis produced {} rows for a {num_rows}-row batch",
-            rows.len()
+            "_source synthesis produced {produced} rows for a {num_rows}-row batch"
         ));
     }
-    Ok(StringArray::from_iter_values(rows))
+    let _ = std::str::from_utf8(&out.values)?;
+    Ok(StringArray::try_new(
+        OffsetBuffer::new(ScalarBuffer::from(out.offsets)),
+        Buffer::from_vec(out.values),
+        None,
+    )?)
 }
 
 /// Star hits that [`expand_star_source_hits`] could not materialize from

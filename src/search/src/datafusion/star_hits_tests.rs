@@ -441,7 +441,7 @@ fn star_direct_batch_metrics() {
         SOURCE_COL_NAME,
         Arc::new(StringArray::from(vec!["{}"])),
     )]);
-    let fallback = batch(vec![("f", Arc::new(Float64Array::from(vec![1.0])))]);
+    let fallback = batch(vec![("f", Arc::new(Float64Array::from(vec![f64::NAN])))]);
     let direct_counter = QUERY_STAR_HITS_BATCHES_TOTAL.with_label_values(&["direct"]);
     let fallback_counter = QUERY_STAR_HITS_BATCHES_TOTAL.with_label_values(&["fallback"]);
     let before_direct = direct_counter.get();
@@ -449,6 +449,44 @@ fn star_direct_batch_metrics() {
     record_batches_to_star_hits(&[&direct, &fallback], None).unwrap();
     assert!(direct_counter.get() > before_direct);
     assert!(fallback_counter.get() > before_fallback);
+}
+
+#[test]
+fn star_direct_finite_float64_parity() {
+    let b = batch(vec![
+        (
+            SOURCE_COL_NAME,
+            Arc::new(StringArray::from(vec![
+                r#"{"latency":0,"extra":"a"}"#,
+                r#"{"extra":"b"}"#,
+                r#"{"latency":9.5}"#,
+                r#"{}"#,
+            ])),
+        ),
+        (
+            "latency",
+            Arc::new(Float64Array::from(vec![
+                Some(60.887),
+                Some(-0.0),
+                None,
+                Some(f64::MAX),
+            ])),
+        ),
+        (
+            "min_f",
+            Arc::new(Float64Array::from(vec![
+                Some(f64::MIN),
+                Some(0.0),
+                Some(1.25),
+                None,
+            ])),
+        ),
+    ]);
+    assert!(supports_direct_star_hits(&b));
+    let (rows, stats) = parity(&[&b], None);
+    assert_eq!(rows[0]["latency"], json!(60.887));
+    assert_eq!(rows[2]["latency"], json!(9.5));
+    assert_eq!(stats, StarExpandStats::default());
 }
 
 #[test]

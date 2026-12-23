@@ -10,19 +10,14 @@
 //!
 //! Safety & compatibility guarantees:
 //! - Strict fail-closed eligibility: verifies exact output `Schema` column counts and Arrow
-//!   `DataType`s against `AggregateExec.schema()`, declines `GROUPING SETS`, `DISTINCT`,
-//!   `FILTER (WHERE ...)`, ordered aggregates, `limit`, and any unrecognized UDAF/expression.
+//!   `DataType`s against `AggregateExec.schema()`, declines `GROUPING SETS`, `DISTINCT`, `FILTER
+//!   (WHERE ...)`, ordered aggregates, `limit`, and any unrecognized UDAF/expression.
 //! - Transparent per-file fallback: any legacy `.vix v3` file, non-complete absent column, or
 //!   type-evolved file inside a mixed partition is seamlessly executed through the original
 //!   `AggregateExec(mode=Partial)` scoped to just those fallback files and appended to the
 //!   partition's partial-state stream.
 
-use std::{
-    collections::HashMap,
-    fmt,
-    sync::Arc,
-    time::Instant,
-};
+use std::{collections::HashMap, fmt, sync::Arc, time::Instant};
 
 use arrow::{
     array::{
@@ -52,7 +47,8 @@ use datafusion::{
         DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PhysicalExpr, PlanProperties,
         aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy},
         execution_plan::{Boundedness, EmissionType},
-        expressions::{BinaryExpr, CaseExpr, CastExpr, Column, Literal},
+        expressions::{BinaryExpr, CaseExpr, CastExpr, Column, LikeExpr, Literal},
+        filter::{FilterExec, FilterExecBuilder},
         metrics::{ExecutionPlanMetricsSet, MetricBuilder, MetricsSet},
         projection::ProjectionExec,
         repartition::RepartitionExec,
@@ -66,8 +62,9 @@ use futures::{StreamExt, TryStreamExt, stream};
 use object_store::{GetOptions, ObjectStore};
 use tokio_stream::wrappers::ReceiverStream;
 use vortex_index::{
-    V4AggColState, V4AggExprSpec, V4AggOutcome, V4AggQuery, V4AggTable, V4F64Sink,
-    V4GroupKeyKind, V4GroupKeySpec, V4KeyVal, V4ScalarKind, VixDocs, VixDocsV4,
+    BoundValue, ColumnBound, V4AggColState, V4AggExprSpec, V4AggOutcome, V4AggQuery, V4AggTable,
+    V4F64Sink, V4GroupKeyKind, V4GroupKeySpec, V4KeyVal, V4ScalarKind, VixDocs, VixDocsV4,
+    VixV4StrPredicate,
 };
 
 use super::{
@@ -91,11 +88,8 @@ enum CoalescedOpen {
     NotFound,
 }
 
-type SharedOpenMap = Arc<
-    parking_lot::Mutex<
-        HashMap<(String, u64), Arc<parking_lot::Mutex<Option<CoalescedOpen>>>>,
-    >,
->;
+type SharedOpenMap =
+    Arc<parking_lot::Mutex<HashMap<(String, u64), Arc<parking_lot::Mutex<Option<CoalescedOpen>>>>>>;
 
 #[cfg(test)]
 pub fn push_v4_partial_agg(plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
@@ -192,7 +186,7 @@ fn push_v4_partial_agg_with_options(
 fn is_agg_candidate(agg: &AggregateExec) -> bool {
     *agg.mode() == AggregateMode::Partial
         && agg.group_expr().is_single()
-        && agg.group_expr().expr().len() <= 2
+        && agg.group_expr().expr().len() <= 4
         && !agg.aggr_expr().is_empty()
         && agg.fetch().is_none()
         && agg.filter_expr().iter().all(Option::is_none)
@@ -238,7 +232,10 @@ fn is_unsigned_int_dt(dt: &DataType) -> bool {
 }
 
 fn is_utf8_dt(dt: &DataType) -> bool {
-    matches!(dt, DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8)
+    matches!(
+        dt,
+        DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8
+    )
 }
 
 fn try_rewrite_single_input(
@@ -255,13 +252,26 @@ fn try_rewrite_single_input(
     } else {
         (None, input)
     };
-    let (round_robin_parts, leaf) = if let Some(repart) = after_proj.downcast_ref::<RepartitionExec>()
-        && let Partitioning::RoundRobinBatch(n) = repart.partitioning()
-    {
-        (Some(*n), repart.input())
-    } else {
-        (None, after_proj)
-    };
+    let (filter_opt, round_robin_parts, leaf) =
+        if let Some(filter) = after_proj.downcast_ref::<FilterExec>() {
+            if let Some(repart) = filter.input().downcast_ref::<RepartitionExec>()
+                && let Partitioning::RoundRobinBatch(n) = repart.partitioning()
+            {
+                (Some(filter), Some(*n), repart.input())
+            } else {
+                (Some(filter), None, filter.input())
+            }
+        } else if let Some(repart) = after_proj.downcast_ref::<RepartitionExec>()
+            && let Partitioning::RoundRobinBatch(n) = repart.partitioning()
+        {
+            if let Some(filter) = repart.input().downcast_ref::<FilterExec>() {
+                (Some(filter), Some(*n), filter.input())
+            } else {
+                (None, Some(*n), repart.input())
+            }
+        } else {
+            (None, None, after_proj)
+        };
     let Some(dse) = leaf.downcast_ref::<DataSourceExec>() else {
         return Ok(None);
     };
@@ -276,7 +286,7 @@ fn try_rewrite_single_input(
     } else {
         None
     };
-    let Some(exec) = try_build_v4_partial_agg(agg, dse, proj_opt, slice_budget)? else {
+    let Some(exec) = try_build_v4_partial_agg(agg, dse, filter_opt, proj_opt, slice_budget)? else {
         return Ok(None);
     };
     let produced_parts = exec.properties().output_partitioning().partition_count();
@@ -310,9 +320,7 @@ fn resolve_proj_expr(
             {
                 return ScanColOrigin::CastToF64 { name, src_dt: dt };
             }
-            ScanColOrigin::CastToF64 { name, src_dt }
-                if cast.cast_type() == &DataType::Float64 =>
-            {
+            ScanColOrigin::CastToF64 { name, src_dt } if cast.cast_type() == &DataType::Float64 => {
                 return ScanColOrigin::CastToF64 { name, src_dt };
             }
             ScanColOrigin::Direct { name, dt }
@@ -629,9 +637,250 @@ fn clear_v4_slice_range(mut file: PartitionedFile) -> PartitionedFile {
     file
 }
 
+/// Extract a 100%-exact native `(ColumnBound, VixV4StrPredicate)` representation
+/// of `filter.predicate()` over `base_scan_cols`. Returns `None` on ANY conjunct
+/// that cannot be proven 100% equivalent so `FilterExec` is never dropped unsafely.
+fn extract_exact_v4_filter(
+    predicate: &Arc<dyn PhysicalExpr>,
+    base_scan_cols: &[ScanColOrigin],
+) -> Option<(Vec<ColumnBound>, Vec<VixV4StrPredicate>)> {
+    let mut bounds = Vec::new();
+    let mut str_preds = Vec::new();
+    if !extract_exact_conjunct(predicate, base_scan_cols, &mut bounds, &mut str_preds) {
+        return None;
+    }
+    Some((bounds, str_preds))
+}
+
+fn resolve_plain_col<'a>(
+    expr: &Arc<dyn PhysicalExpr>,
+    base_scan_cols: &'a [ScanColOrigin],
+) -> Option<(&'a str, &'a DataType)> {
+    if let Some(col) = expr.downcast_ref::<Column>() {
+        if let Some(ScanColOrigin::Direct { name, dt }) = base_scan_cols.get(col.index()) {
+            return Some((name.as_str(), dt));
+        }
+        return None;
+    }
+    if let Some(cast) = expr.downcast_ref::<CastExpr>()
+        && is_utf8_dt(cast.cast_type())
+        && let Some(col) = cast.expr().downcast_ref::<Column>()
+        && let Some(ScanColOrigin::Direct { name, dt }) = base_scan_cols.get(col.index())
+        && is_utf8_dt(dt)
+    {
+        return Some((name.as_str(), dt));
+    }
+    None
+}
+
+fn exact_literal_for_dtype(val: &ScalarValue, dt: &DataType) -> Option<BoundValue> {
+    match (val, dt) {
+        (ScalarValue::Int64(Some(v)), DataType::Int64) => Some(BoundValue::I64(*v)),
+        (ScalarValue::Int32(Some(v)), DataType::Int32 | DataType::Int64) => {
+            Some(BoundValue::I64(i64::from(*v)))
+        }
+        (ScalarValue::Int64(Some(v)), DataType::Int32) if i32::try_from(*v).is_ok() => {
+            Some(BoundValue::I64(*v))
+        }
+        (ScalarValue::UInt64(Some(v)), DataType::UInt64) => Some(BoundValue::U64(*v)),
+        (ScalarValue::UInt32(Some(v)), DataType::UInt32 | DataType::UInt64) => {
+            Some(BoundValue::U64(u64::from(*v)))
+        }
+        (ScalarValue::UInt64(Some(v)), DataType::UInt32) if u32::try_from(*v).is_ok() => {
+            Some(BoundValue::U64(*v))
+        }
+        (ScalarValue::Float64(Some(v)), DataType::Float64) if v.is_finite() => {
+            Some(BoundValue::F64(*v))
+        }
+        (
+            ScalarValue::Utf8(Some(s))
+            | ScalarValue::LargeUtf8(Some(s))
+            | ScalarValue::Utf8View(Some(s)),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
+        ) => Some(BoundValue::Str(s.clone())),
+        _ => None,
+    }
+}
+
+fn extract_exact_conjunct(
+    predicate: &Arc<dyn PhysicalExpr>,
+    base_scan_cols: &[ScanColOrigin],
+    bounds: &mut Vec<ColumnBound>,
+    str_preds: &mut Vec<VixV4StrPredicate>,
+) -> bool {
+    if let Some(bin) = predicate.downcast_ref::<BinaryExpr>() {
+        if *bin.op() == Operator::And {
+            return extract_exact_conjunct(bin.left(), base_scan_cols, bounds, str_preds)
+                && extract_exact_conjunct(bin.right(), base_scan_cols, bounds, str_preds);
+        }
+        let (col_expr, lit, op) = if let Some(l) = bin.right().downcast_ref::<Literal>() {
+            (bin.left(), l, *bin.op())
+        } else if let Some(l) = bin.left().downcast_ref::<Literal>() {
+            let flipped = match bin.op() {
+                Operator::Gt => Operator::Lt,
+                Operator::GtEq => Operator::LtEq,
+                Operator::Lt => Operator::Gt,
+                Operator::LtEq => Operator::GtEq,
+                Operator::Eq => Operator::Eq,
+                _ => return false,
+            };
+            (bin.right(), l, flipped)
+        } else {
+            return false;
+        };
+        if !matches!(
+            op,
+            Operator::Eq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
+        ) || lit.value().is_null()
+        {
+            return false;
+        }
+        let Some((col_name, col_dt)) = resolve_plain_col(col_expr, base_scan_cols) else {
+            return false;
+        };
+        let Some(bv) = exact_literal_for_dtype(lit.value(), col_dt) else {
+            return false;
+        };
+        let b = match op {
+            Operator::Eq => ColumnBound {
+                column: col_name.to_string(),
+                min: Some((bv.clone(), true)),
+                max: Some((bv, true)),
+            },
+            Operator::Gt => ColumnBound {
+                column: col_name.to_string(),
+                min: Some((bv, false)),
+                max: None,
+            },
+            Operator::GtEq => ColumnBound {
+                column: col_name.to_string(),
+                min: Some((bv, true)),
+                max: None,
+            },
+            Operator::Lt => ColumnBound {
+                column: col_name.to_string(),
+                min: None,
+                max: Some((bv, false)),
+            },
+            Operator::LtEq => ColumnBound {
+                column: col_name.to_string(),
+                min: None,
+                max: Some((bv, true)),
+            },
+            _ => return false,
+        };
+        bounds.push(b);
+        return true;
+    }
+
+    if let Some(like) = predicate.downcast_ref::<LikeExpr>() {
+        if like.negated() {
+            return false;
+        }
+        let Some((col_name, col_dt)) = resolve_plain_col(like.expr(), base_scan_cols) else {
+            return false;
+        };
+        if !is_utf8_dt(col_dt) {
+            return false;
+        }
+        let Some(lit) = like.pattern().downcast_ref::<Literal>() else {
+            return false;
+        };
+        let Some(pat) = scalar_as_str(lit.value()) else {
+            return false;
+        };
+        let has_wild = |s: &str| s.contains(['%', '_', '\\']);
+        // Exact substring: `%needle%` with no inner wildcards or escapes.
+        if let Some(inner) = pat.strip_prefix('%').and_then(|s| s.strip_suffix('%'))
+            && !inner.is_empty()
+            && !has_wild(inner)
+        {
+            str_preds.push(VixV4StrPredicate::substring(
+                col_name,
+                inner,
+                like.case_insensitive(),
+            ));
+            return true;
+        }
+        // Exact case-sensitive prefix: `prefix%` with no wildcards or escapes.
+        if !like.case_insensitive()
+            && let Some(prefix) = pat.strip_suffix('%')
+            && !prefix.is_empty()
+            && !has_wild(prefix)
+            && let Some(upper) = crate::index::pruning::prefix_upper_bound(prefix)
+        {
+            bounds.push(ColumnBound {
+                column: col_name.to_string(),
+                min: Some((BoundValue::Str(prefix.to_string()), true)),
+                max: Some((BoundValue::Str(upper), false)),
+            });
+            return true;
+        }
+        // Exact literal match: no wildcards, case-sensitive.
+        if !like.case_insensitive() && !has_wild(pat) {
+            bounds.push(ColumnBound {
+                column: col_name.to_string(),
+                min: Some((BoundValue::Str(pat.to_string()), true)),
+                max: Some((BoundValue::Str(pat.to_string()), true)),
+            });
+            return true;
+        }
+        return false;
+    }
+
+    if let Some(sfn) = predicate.downcast_ref::<datafusion::physical_expr::ScalarFunctionExpr>() {
+        let fn_name = sfn.name().to_ascii_lowercase();
+        let args = sfn.args();
+        if args.len() != 2 {
+            return false;
+        }
+        let Some((col_name, col_dt)) = resolve_plain_col(&args[0], base_scan_cols) else {
+            return false;
+        };
+        if !is_utf8_dt(col_dt) {
+            return false;
+        }
+        let Some(lit) = args[1].downcast_ref::<Literal>() else {
+            return false;
+        };
+        let Some(arg_str) = scalar_as_str(lit.value()) else {
+            return false;
+        };
+        match fn_name.as_str() {
+            "str_match" | "str_match_ignore_case" => {
+                if arg_str.is_empty() {
+                    return false;
+                }
+                str_preds.push(VixV4StrPredicate::substring(
+                    col_name,
+                    arg_str,
+                    fn_name == "str_match_ignore_case",
+                ));
+                return true;
+            }
+            "re_match" | "re_not_match" => {
+                let Ok(re) = regex::Regex::new(arg_str) else {
+                    return false;
+                };
+                str_preds.push(VixV4StrPredicate::regex(
+                    col_name,
+                    arg_str,
+                    Arc::new(re),
+                    fn_name == "re_not_match",
+                ));
+                return true;
+            }
+            _ => return false,
+        }
+    }
+
+    false
+}
+
 fn try_build_v4_partial_agg(
     agg: &AggregateExec,
     dse: &DataSourceExec,
+    filter_opt: Option<&FilterExec>,
     proj_opt: Option<&ProjectionExec>,
     slice_budget: Option<usize>,
 ) -> Result<Option<V4PartialAggExec>> {
@@ -639,8 +888,7 @@ fn try_build_v4_partial_agg(
         return Ok(None);
     };
     let file_source_any: &dyn std::any::Any = file_scan_config.file_source.as_ref();
-    let Some(source) = file_source_any.downcast_ref::<VixCoreSource>()
-    else {
+    let Some(source) = file_source_any.downcast_ref::<VixCoreSource>() else {
         return Ok(None);
     };
     if source.has_late_source_predicate() || !file_scan_config.table_partition_cols().is_empty() {
@@ -655,14 +903,37 @@ fn try_build_v4_partial_agg(
     }
 
     let base_scan_cols = resolve_scan_outputs(source);
+    let (extra_column_bounds, extra_str_predicates, after_filter_cols) = if let Some(filter) =
+        filter_opt
+    {
+        let Some((eb, esp)) = extract_exact_v4_filter(filter.predicate(), &base_scan_cols) else {
+            return Ok(None);
+        };
+        let cols = if let Some(fproj) = filter.projection() {
+            fproj
+                .iter()
+                .map(|&idx| {
+                    base_scan_cols
+                        .get(idx)
+                        .cloned()
+                        .unwrap_or(ScanColOrigin::Unsupported)
+                })
+                .collect()
+        } else {
+            base_scan_cols
+        };
+        (eb, esp, cols)
+    } else {
+        (Vec::new(), Vec::new(), base_scan_cols)
+    };
     let scan_cols: Vec<ScanColOrigin> = if let Some(proj) = proj_opt {
-        let lookup = |col: &Column| base_scan_cols.get(col.index()).cloned();
+        let lookup = |col: &Column| after_filter_cols.get(col.index()).cloned();
         proj.expr()
             .iter()
             .map(|pe| resolve_proj_expr(pe.expr.as_ref(), &lookup))
             .collect()
     } else {
-        base_scan_cols
+        after_filter_cols
     };
     let out_schema = agg.schema();
 
@@ -789,9 +1060,7 @@ fn try_build_v4_partial_agg(
                         }
                         (DataType::Float64, ScanColOrigin::CastToF64 { name, src_dt })
                             if is_numeric_dt(src_dt)
-                                && cast_dt
-                                    .as_ref()
-                                    .is_none_or(|c| *c == DataType::Float64) =>
+                                && cast_dt.as_ref().is_none_or(|c| *c == DataType::Float64) =>
                         {
                             V4AggExprSpec::SumF64 { col: name.clone() }
                         }
@@ -805,8 +1074,7 @@ fn try_build_v4_partial_agg(
                 if st_types.as_slice() != [DataType::UInt64, DataType::Float64] || args.len() != 1 {
                     return Ok(None);
                 }
-                let Some((origin, cast_dt)) = resolve_expr_to_scan_col(&args[0], &scan_cols)
-                else {
+                let Some((origin, cast_dt)) = resolve_expr_to_scan_col(&args[0], &scan_cols) else {
                     return Ok(None);
                 };
                 match origin {
@@ -820,9 +1088,7 @@ fn try_build_v4_partial_agg(
                     }
                     ScanColOrigin::CastToF64 { name, src_dt }
                         if is_numeric_dt(src_dt)
-                            && cast_dt
-                                .as_ref()
-                                .is_none_or(|c| *c == DataType::Float64) =>
+                            && cast_dt.as_ref().is_none_or(|c| *c == DataType::Float64) =>
                     {
                         V4AggExprSpec::AvgF64 { col: name.clone() }
                     }
@@ -869,8 +1135,7 @@ fn try_build_v4_partial_agg(
             }
             shared_percentile::NAME => {
                 let inner_any: &dyn std::any::Any = aggr_expr.fun().inner().as_ref();
-                let Some(sp) = inner_any.downcast_ref::<SharedPercentiles>()
-                else {
+                let Some(sp) = inner_any.downcast_ref::<SharedPercentiles>() else {
                     return Ok(None);
                 };
                 if st_types.len() != 6
@@ -898,9 +1163,7 @@ fn try_build_v4_partial_agg(
                     }
                     ScanColOrigin::CastToF64 { name, src_dt }
                         if is_numeric_dt(src_dt)
-                            && cast_dt
-                                .as_ref()
-                                .is_none_or(|c| *c == DataType::Float64) =>
+                            && cast_dt.as_ref().is_none_or(|c| *c == DataType::Float64) =>
                     {
                         name.clone()
                     }
@@ -945,11 +1208,22 @@ fn try_build_v4_partial_agg(
         file_scan_config: effective_scan_config,
         vix_source: source.clone(),
         lowered,
+        extra_column_bounds,
+        extra_str_predicates,
+        fallback_filter: filter_opt.map(|f| {
+            (
+                Arc::clone(f.predicate()),
+                f.projection().as_ref().map(|p| p.to_vec()),
+            )
+        }),
         fallback_projection: proj_opt.map(|p| p.expr().to_vec()),
         fallback_group_by: agg.group_expr().clone(),
         fallback_aggr_expr: agg.aggr_expr().to_vec(),
         fallback_filter_expr: agg.filter_expr().to_vec(),
-        fallback_input_schema: proj_opt.map_or_else(|| dse.schema(), |p| p.schema()),
+        fallback_input_schema: proj_opt.map_or_else(
+            || filter_opt.map_or_else(|| dse.schema(), |f| f.schema()),
+            |p| p.schema(),
+        ),
         schema: out_schema,
         properties,
         metrics: ExecutionPlanMetricsSet::new(),
@@ -1037,9 +1311,7 @@ impl TDigestSlot {
             .iter()
             .map(|b| b.capacity() * std::mem::size_of::<f64>())
             .sum();
-        digest_bytes
-            + buf_bytes
-            + self.bufs.capacity() * std::mem::size_of::<Vec<f64>>()
+        digest_bytes + buf_bytes + self.bufs.capacity() * std::mem::size_of::<Vec<f64>>()
     }
 }
 
@@ -1380,6 +1652,9 @@ pub struct V4PartialAggExec {
     file_scan_config: FileScanConfig,
     vix_source: VixCoreSource,
     lowered: Arc<LoweredAggSpec>,
+    extra_column_bounds: Vec<ColumnBound>,
+    extra_str_predicates: Vec<VixV4StrPredicate>,
+    fallback_filter: Option<(Arc<dyn PhysicalExpr>, Option<Vec<usize>>)>,
     fallback_projection: Option<Vec<datafusion::physical_expr::projection::ProjectionExpr>>,
     fallback_group_by: PhysicalGroupBy,
     fallback_aggr_expr: Vec<Arc<datafusion::physical_expr::aggregate::AggregateFunctionExpr>>,
@@ -1489,14 +1764,28 @@ impl ExecutionPlan for V4PartialAggExec {
             .object_store(&self.file_scan_config.object_store_url)?;
         let lowered = Arc::clone(&self.lowered);
         let timestamp_filter = self.vix_source.timestamp_filter();
-        let column_bounds = self.vix_source.column_bounds().to_vec();
+        let mut column_bounds = self.vix_source.column_bounds().to_vec();
+        for b in &self.extra_column_bounds {
+            if !column_bounds.contains(b) {
+                column_bounds.push(b.clone());
+            }
+        }
         let null_rejected_columns = self.vix_source.null_rejected_columns().to_vec();
-        let source_str_predicates = self.vix_source.str_predicates().to_vec();
+        let mut source_str_predicates = self.vix_source.str_predicates().to_vec();
+        for sp in &self.extra_str_predicates {
+            if !source_str_predicates
+                .iter()
+                .any(|p| p.is_same_predicate(sp))
+            {
+                source_str_predicates.push(sp.clone());
+            }
+        }
         let batch_size = self.vix_source.batch_size_or_default();
 
         let metrics = self.metrics.clone();
         let shared_opens = Arc::clone(&self.shared_opens);
         let fallback_scan_config = self.file_scan_config.clone();
+        let fallback_filter = self.fallback_filter.clone();
         let fallback_projection = self.fallback_projection.clone();
         let fallback_group_by = self.fallback_group_by.clone();
         let fallback_aggr_expr = self.fallback_aggr_expr.clone();
@@ -1955,12 +2244,17 @@ impl ExecutionPlan for V4PartialAggExec {
                     .with_file_groups(vec![FileGroup::new(fallback_files)])
                     .build();
                 let fb_input: Arc<dyn ExecutionPlan> = {
-                    let dse = DataSourceExec::from_data_source(fb_conf);
-                    if let Some(proj_exprs) = fallback_projection {
-                        Arc::new(ProjectionExec::try_new(proj_exprs, dse)?)
-                    } else {
-                        dse
+                    let mut node: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(fb_conf);
+                    if let Some((pred, fproj)) = fallback_filter {
+                        let fe = FilterExecBuilder::new(pred, node)
+                            .apply_projection(fproj)?
+                            .build()?;
+                        node = Arc::new(fe);
                     }
+                    if let Some(proj_exprs) = fallback_projection {
+                        node = Arc::new(ProjectionExec::try_new(proj_exprs, node)?);
+                    }
+                    node
                 };
                 let fb_agg = Arc::new(AggregateExec::try_new(
                     AggregateMode::Partial,
@@ -2088,7 +2382,11 @@ mod tests {
             let g = offset + i;
             ts.push(1_700_000_000_000_000i64 - (g as i64) * 1_000);
             svc.push(if g % 5 == 0 { None } else { Some("svc-v3") });
-            status.push(if g % 3 == 0 { Some("ERROR") } else { Some("OK") });
+            status.push(if g % 3 == 0 {
+                Some("ERROR")
+            } else {
+                Some("OK")
+            });
             dur.push(Some((g % 500 + 5) as i64));
             bytes_col.push(Some(100i64));
             src.push(format!("{{\"id\":{g}}}"));
@@ -2117,10 +2415,7 @@ mod tests {
         let f2 = build_v4_file(9_000, 10_000);
         let f3 = build_v3_file(1_000, 19_000);
         for (name, data) in [("f1.vix", f1), ("f2.vix", f2), ("f3.vix", f3)] {
-            store
-                .put(&ObjPath::from(name), data.into())
-                .await
-                .unwrap();
+            store.put(&ObjPath::from(name), data.into()).await.unwrap();
         }
 
         let ctx = SessionContext::new();
@@ -2131,8 +2426,10 @@ mod tests {
                 .clone(),
         );
         let store_url = ObjectStoreUrl::parse("mem://v4agg/").unwrap();
-        ctx.runtime_env()
-            .register_object_store(store_url.as_ref(), Arc::clone(&store) as Arc<dyn ObjectStore>);
+        ctx.runtime_env().register_object_store(
+            store_url.as_ref(),
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+        );
 
         let logical_schema = Arc::new(Schema::new(vec![
             Field::new("_timestamp", DataType::Int64, false),
@@ -2178,11 +2475,24 @@ mod tests {
         );
         let v4_batches = collect(rewritten, ctx.task_ctx()).await.unwrap();
 
-        type RowVal = (i64, i64, Option<i64>, Option<i64>, Option<i64>, Option<i64>, Option<f64>, Option<f64>);
+        type RowVal = (
+            i64,
+            i64,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            Option<f64>,
+            Option<f64>,
+        );
         let extract = |batches: &[RecordBatch]| -> BTreeMap<Option<String>, RowVal> {
             let mut m = BTreeMap::new();
             for b in batches {
-                let k = b.column(0).as_any().downcast_ref::<StringViewArray>().unwrap();
+                let k = b
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<StringViewArray>()
+                    .unwrap();
                 let c = b.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
                 let cb = b.column(2).as_any().downcast_ref::<Int64Array>().unwrap();
                 let sb = b.column(3).as_any().downcast_ref::<Int64Array>().unwrap();
@@ -2191,7 +2501,11 @@ mod tests {
                 let mind = b.column(6).as_any().downcast_ref::<Int64Array>().unwrap();
                 let maxd = b.column(7).as_any().downcast_ref::<Int64Array>().unwrap();
                 let pct = b.column(8).as_any().downcast_ref::<StructArray>().unwrap();
-                let p50 = pct.column(0).as_any().downcast_ref::<Float64Array>().unwrap();
+                let p50 = pct
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap();
                 for r in 0..b.num_rows() {
                     let key = k.is_valid(r).then(|| k.value(r).to_string());
                     m.insert(
@@ -2225,12 +2539,17 @@ mod tests {
             assert_eq!(bv.4, vv.4, "MIN(duration) mismatch for {k:?}");
             assert_eq!(bv.5, vv.5, "MAX(duration) mismatch for {k:?}");
             match (bv.6, vv.6) {
-                (Some(a), Some(b)) => assert!((a - b).abs() < 1e-6, "AVG mismatch for {k:?}: {a} vs {b}"),
+                (Some(a), Some(b)) => {
+                    assert!((a - b).abs() < 1e-6, "AVG mismatch for {k:?}: {a} vs {b}")
+                }
                 (None, None) => {}
                 other => panic!("AVG nullability mismatch for {k:?}: {other:?}"),
             }
             match (bv.7, vv.7) {
-                (Some(a), Some(b)) => assert!((a - b).abs() / a.abs().max(1.0) < 0.03, "p50 mismatch for {k:?}: {a} vs {b}"),
+                (Some(a), Some(b)) => assert!(
+                    (a - b).abs() / a.abs().max(1.0) < 0.03,
+                    "p50 mismatch for {k:?}: {a} vs {b}"
+                ),
                 (None, None) => {}
                 other => panic!("p50 nullability mismatch for {k:?}: {other:?}"),
             }
@@ -2268,7 +2587,11 @@ mod tests {
                 bytes_col.push(Some(50));
             } else {
                 svc.push(Some("mix"));
-                status.push(if i % 4 == 0 { Some("ERROR") } else { Some("OK") });
+                status.push(if i % 4 == 0 {
+                    Some("ERROR")
+                } else {
+                    Some("OK")
+                });
                 dur.push(Some((i as i64) * 5));
                 bytes_col.push(Some(i as i64));
             }
@@ -2304,8 +2627,10 @@ mod tests {
                 .clone(),
         );
         let store_url = ObjectStoreUrl::parse("mem://v4edge/").unwrap();
-        ctx.runtime_env()
-            .register_object_store(store_url.as_ref(), Arc::clone(&store) as Arc<dyn ObjectStore>);
+        ctx.runtime_env().register_object_store(
+            store_url.as_ref(),
+            Arc::clone(&store) as Arc<dyn ObjectStore>,
+        );
         let logical_schema = Arc::new(Schema::new(vec![
             Field::new("_timestamp", DataType::Int64, false),
             Field::new("service_name", DataType::Utf8View, true),
@@ -2337,39 +2662,79 @@ mod tests {
             SUM(CASE WHEN span_status = 'ERROR' THEN 1 END) AS enull, \
             __oo_shared_percentiles(CAST(duration AS DOUBLE)) AS pct \
             FROM t GROUP BY service_name ORDER BY service_name";
-        let base1 = ctx.sql(sql1).await.unwrap().create_physical_plan().await.unwrap();
+        let base1 = ctx
+            .sql(sql1)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
         let base1_out = collect(Arc::clone(&base1), ctx.task_ctx()).await.unwrap();
         let rw1 = push_v4_partial_agg(base1).unwrap();
         let p1 = displayable(rw1.as_ref()).indent(true).to_string();
         assert!(p1.contains("V4PartialAggExec"), "rw1 plan:\n{p1}");
         let v4_1_out = collect(rw1, ctx.task_ctx()).await.unwrap();
         assert_eq!(
-            arrow::util::pretty::pretty_format_batches(&base1_out).unwrap().to_string(),
-            arrow::util::pretty::pretty_format_batches(&v4_1_out).unwrap().to_string()
+            arrow::util::pretty::pretty_format_batches(&base1_out)
+                .unwrap()
+                .to_string(),
+            arrow::util::pretty::pretty_format_batches(&v4_1_out)
+                .unwrap()
+                .to_string()
         );
 
         let sql2 = "SELECT service_name, span_status, COUNT(*) AS c, AVG(duration) AS av \
             FROM t GROUP BY service_name, span_status ORDER BY service_name, span_status";
-        let base2 = ctx.sql(sql2).await.unwrap().create_physical_plan().await.unwrap();
+        let base2 = ctx
+            .sql(sql2)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
         let base2_out = collect(Arc::clone(&base2), ctx.task_ctx()).await.unwrap();
         let rw2 = push_v4_partial_agg(base2).unwrap();
-        assert!(displayable(rw2.as_ref()).indent(true).to_string().contains("V4PartialAggExec"));
+        assert!(
+            displayable(rw2.as_ref())
+                .indent(true)
+                .to_string()
+                .contains("V4PartialAggExec")
+        );
         let v4_2_out = collect(rw2, ctx.task_ctx()).await.unwrap();
         assert_eq!(
-            arrow::util::pretty::pretty_format_batches(&base2_out).unwrap().to_string(),
-            arrow::util::pretty::pretty_format_batches(&v4_2_out).unwrap().to_string()
+            arrow::util::pretty::pretty_format_batches(&base2_out)
+                .unwrap()
+                .to_string(),
+            arrow::util::pretty::pretty_format_batches(&v4_2_out)
+                .unwrap()
+                .to_string()
         );
 
         let sql3 = "SELECT COUNT(*) AS c, SUM(bytes) AS sb, AVG(duration) AS av, \
             MIN(duration) AS mi, MAX(duration) AS ma FROM t";
-        let base3 = ctx.sql(sql3).await.unwrap().create_physical_plan().await.unwrap();
+        let base3 = ctx
+            .sql(sql3)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
         let base3_out = collect(Arc::clone(&base3), ctx.task_ctx()).await.unwrap();
         let rw3 = push_v4_partial_agg(base3).unwrap();
-        assert!(displayable(rw3.as_ref()).indent(true).to_string().contains("V4PartialAggExec"));
+        assert!(
+            displayable(rw3.as_ref())
+                .indent(true)
+                .to_string()
+                .contains("V4PartialAggExec")
+        );
         let v4_3_out = collect(rw3, ctx.task_ctx()).await.unwrap();
         assert_eq!(
-            arrow::util::pretty::pretty_format_batches(&base3_out).unwrap().to_string(),
-            arrow::util::pretty::pretty_format_batches(&v4_3_out).unwrap().to_string()
+            arrow::util::pretty::pretty_format_batches(&base3_out)
+                .unwrap()
+                .to_string(),
+            arrow::util::pretty::pretty_format_batches(&v4_3_out)
+                .unwrap()
+                .to_string()
         );
 
         let wal_batch = RecordBatch::try_new(
@@ -2405,15 +2770,28 @@ mod tests {
                   UNION ALL \
                   SELECT service_name, span_status, duration FROM t_wal) u \
             GROUP BY service_name ORDER BY service_name";
-        let base4 = ctx.sql(sql4).await.unwrap().create_physical_plan().await.unwrap();
+        let base4 = ctx
+            .sql(sql4)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
         let base4_out = collect(Arc::clone(&base4), ctx.task_ctx()).await.unwrap();
         let rw4 = push_v4_partial_agg(base4).unwrap();
         let p4 = displayable(rw4.as_ref()).indent(true).to_string();
-        assert!(p4.contains("V4PartialAggExec"), "expected V4PartialAggExec in UNION+Projection plan:\n{p4}");
+        assert!(
+            p4.contains("V4PartialAggExec"),
+            "expected V4PartialAggExec in UNION+Projection plan:\n{p4}"
+        );
         let v4_4_out = collect(rw4, ctx.task_ctx()).await.unwrap();
         assert_eq!(
-            arrow::util::pretty::pretty_format_batches(&base4_out).unwrap().to_string(),
-            arrow::util::pretty::pretty_format_batches(&v4_4_out).unwrap().to_string()
+            arrow::util::pretty::pretty_format_batches(&base4_out)
+                .unwrap()
+                .to_string(),
+            arrow::util::pretty::pretty_format_batches(&v4_4_out)
+                .unwrap()
+                .to_string()
         );
 
         let sql5 = "SELECT service_name, \
@@ -2423,23 +2801,44 @@ mod tests {
                   UNION ALL \
                   SELECT service_name, span_status, duration FROM t_wal) u \
             GROUP BY service_name ORDER BY service_name";
-        let base5 = ctx.sql(sql5).await.unwrap().create_physical_plan().await.unwrap();
+        let base5 = ctx
+            .sql(sql5)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
         let base5_out = collect(base5, ctx.task_ctx()).await.unwrap();
-        let plan5 = ctx.sql(sql5).await.unwrap().create_physical_plan().await.unwrap();
+        let plan5 = ctx
+            .sql(sql5)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
         let rw5 = push_v4_partial_agg(plan5).unwrap();
         let p5 = displayable(rw5.as_ref()).indent(true).to_string();
-        assert!(p5.contains("V4PartialAggExec"), "expected V4PartialAggExec on Projection->Union CSE EqStr:\n{p5}");
+        assert!(
+            p5.contains("V4PartialAggExec"),
+            "expected V4PartialAggExec on Projection->Union CSE EqStr:\n{p5}"
+        );
         let v4_5_out = collect(rw5, ctx.task_ctx()).await.unwrap();
         assert_eq!(
-            arrow::util::pretty::pretty_format_batches(&base5_out).unwrap().to_string(),
-            arrow::util::pretty::pretty_format_batches(&v4_5_out).unwrap().to_string()
+            arrow::util::pretty::pretty_format_batches(&base5_out)
+                .unwrap()
+                .to_string(),
+            arrow::util::pretty::pretty_format_batches(&v4_5_out)
+                .unwrap()
+                .to_string()
         );
     }
 
     #[tokio::test]
     async fn v4_partial_agg_review_fixes_memory_pool_lossy_cast_and_i32_truncation() {
-        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::execution::{
+            memory_pool::{GreedyMemoryPool, MemoryPool},
+            runtime_env::RuntimeEnvBuilder,
+        };
 
         let rows = 60_000usize;
         let hc_schema = Arc::new(Schema::new(vec![
@@ -2461,11 +2860,15 @@ mod tests {
         )
         .unwrap();
         let mut w = VixV4Writer::new(&hc_schema, VixV4WriteOptions::default(), false).unwrap();
-        w.push_batch(hc_batch, vec!["{}".to_string(); rows], None).unwrap();
+        w.push_batch(hc_batch, vec!["{}".to_string(); rows], None)
+            .unwrap();
         let hc_bytes = bytes::Bytes::from(w.finish().unwrap().output.to_bytes().unwrap());
         let store = Arc::new(InMemory::new());
         for name in ["hc1.vix", "hc2.vix"] {
-            store.put(&ObjPath::from(name), hc_bytes.clone().into()).await.unwrap();
+            store
+                .put(&ObjPath::from(name), hc_bytes.clone().into())
+                .await
+                .unwrap();
         }
         let pool = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
         let rt = RuntimeEnvBuilder::new()
@@ -2489,8 +2892,10 @@ mod tests {
             ListingTableUrl::parse("mem://hc_fix/").unwrap(),
         )
         .with_listing_options(
-            datafusion::datasource::listing::ListingOptions::new(Arc::new(VixCoreFormat::new(None)))
-                .with_file_extension(".vix"),
+            datafusion::datasource::listing::ListingOptions::new(Arc::new(VixCoreFormat::new(
+                None,
+            )))
+            .with_file_extension(".vix"),
         )
         .with_schema(hc_logical);
         ctx.register_table(
@@ -2521,8 +2926,16 @@ mod tests {
         let out = collect(leaf, ctx.task_ctx()).await.unwrap();
         let total_rows: usize = out.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(total_rows, rows * 2);
-        assert!(out.len() >= 2, "expected early-emit multiple batches, got {}", out.len());
-        assert_eq!(pool.reserved(), 0, "MemoryPool reservation leaked after stream completion");
+        assert!(
+            out.len() >= 2,
+            "expected early-emit multiple batches, got {}",
+            out.len()
+        );
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "MemoryPool reservation leaked after stream completion"
+        );
 
         let bad_schema = Arc::new(Schema::new(vec![
             Field::new("_timestamp", DataType::Int64, false),
@@ -2535,17 +2948,24 @@ mod tests {
             vec![
                 Arc::new(Int64Array::from(vec![100i64, 99])),
                 Arc::new(StringViewArray::from(vec![Some("g1"), Some("g1")])),
-                Arc::new(StringViewArray::from(vec![Some("123"), Some("not_a_number")])),
+                Arc::new(StringViewArray::from(vec![
+                    Some("123"),
+                    Some("not_a_number"),
+                ])),
                 Arc::new(Int64Array::from(vec![5_000_000_000i64, 5_000_000_000i64])),
             ],
         )
         .unwrap();
         let mut bw = VixV4Writer::new(&bad_schema, VixV4WriteOptions::default(), false).unwrap();
-        bw.push_batch(bad_batch, vec!["{}".to_string(); 2], None).unwrap();
+        bw.push_batch(bad_batch, vec!["{}".to_string(); 2], None)
+            .unwrap();
         let bad_bytes = bytes::Bytes::from(bw.finish().unwrap().output.to_bytes().unwrap());
         let store2 = Arc::new(InMemory::new());
         for name in ["b1.vix", "b2.vix"] {
-            store2.put(&ObjPath::from(name), bad_bytes.clone().into()).await.unwrap();
+            store2
+                .put(&ObjPath::from(name), bad_bytes.clone().into())
+                .await
+                .unwrap();
         }
         let ctx2 = SessionContext::new_with_config(
             datafusion::prelude::SessionConfig::new().with_target_partitions(2),
@@ -2565,8 +2985,10 @@ mod tests {
             ListingTableUrl::parse("mem://cast_fix/").unwrap(),
         )
         .with_listing_options(
-            datafusion::datasource::listing::ListingOptions::new(Arc::new(VixCoreFormat::new(None)))
-                .with_file_extension(".vix"),
+            datafusion::datasource::listing::ListingOptions::new(Arc::new(VixCoreFormat::new(
+                None,
+            )))
+            .with_file_extension(".vix"),
         )
         .with_schema(bad_logical);
         ctx2.register_table(
@@ -2584,7 +3006,10 @@ mod tests {
             .unwrap();
         let rw_cast = push_v4_partial_agg(p_cast).unwrap();
         assert!(
-            !displayable(rw_cast.as_ref()).indent(true).to_string().contains("V4PartialAggExec"),
+            !displayable(rw_cast.as_ref())
+                .indent(true)
+                .to_string()
+                .contains("V4PartialAggExec"),
             "lossy COUNT(CAST(str AS BIGINT)) must NOT hit V4PartialAggExec"
         );
         assert!(
@@ -2711,13 +3136,25 @@ mod tests {
 
     #[test]
     fn v4_slice_page_range_is_disjoint_and_complete() {
-        for (total, slices) in [(0, 4), (2, 8), (4, 8), (47, 8), (182, 8), (547, 8), (547, 16)] {
+        for (total, slices) in [
+            (0, 4),
+            (2, 8),
+            (4, 8),
+            (47, 8),
+            (182, 8),
+            (547, 8),
+            (547, 16),
+        ] {
             let mut covered = Vec::new();
             for s in 0..slices {
                 let r = compute_v4_slice_page_range(total, s, slices);
                 if !r.is_empty() {
                     if let Some(&last) = covered.last() {
-                        assert_eq!(r.start, last + 1, "gap/overlap for total={total}, slices={slices}");
+                        assert_eq!(
+                            r.start,
+                            last + 1,
+                            "gap/overlap for total={total}, slices={slices}"
+                        );
                     } else {
                         assert_eq!(r.start, 0);
                     }
@@ -2766,8 +3203,10 @@ mod tests {
             ListingTableUrl::parse("mem://v4slice1/").unwrap(),
         )
         .with_listing_options(
-            datafusion::datasource::listing::ListingOptions::new(Arc::new(VixCoreFormat::new(None)))
-                .with_file_extension(".vix"),
+            datafusion::datasource::listing::ListingOptions::new(Arc::new(VixCoreFormat::new(
+                None,
+            )))
+            .with_file_extension(".vix"),
         )
         .with_schema(Arc::clone(&logical_schema));
         ctx1.register_table(
@@ -2841,8 +3280,10 @@ mod tests {
             ListingTableUrl::parse("mem://v4slice_mix/").unwrap(),
         )
         .with_listing_options(
-            datafusion::datasource::listing::ListingOptions::new(Arc::new(VixCoreFormat::new(None)))
-                .with_file_extension(".vix"),
+            datafusion::datasource::listing::ListingOptions::new(Arc::new(VixCoreFormat::new(
+                None,
+            )))
+            .with_file_extension(".vix"),
         )
         .with_schema(logical_schema);
         ctx2.register_table(
@@ -3019,10 +3460,7 @@ mod tests {
         ) -> object_store::Result<Vec<bytes::Bytes>> {
             self.gets
                 .fetch_add(ranges.len(), std::sync::atomic::Ordering::Relaxed);
-            let total: u64 = ranges
-                .iter()
-                .map(|r| r.end.saturating_sub(r.start))
-                .sum();
+            let total: u64 = ranges.iter().map(|r| r.end.saturating_sub(r.start)).sum();
             self.bytes
                 .fetch_add(total, std::sync::atomic::Ordering::Relaxed);
             self.inner.get_ranges(location, ranges).await
@@ -3066,11 +3504,21 @@ mod tests {
         assert!(v3_file.len() as u64 >= MIN_BYTES_PER_V4_SLICE * 2);
 
         assert_eq!(
-            VixDocs::open(v4_m1.clone()).unwrap().as_v4().unwrap().meta().meta_version,
+            VixDocs::open(v4_m1.clone())
+                .unwrap()
+                .as_v4()
+                .unwrap()
+                .meta()
+                .meta_version,
             1
         );
         assert_eq!(
-            VixDocs::open(v4_m2.clone()).unwrap().as_v4().unwrap().meta().meta_version,
+            VixDocs::open(v4_m2.clone())
+                .unwrap()
+                .as_v4()
+                .unwrap()
+                .meta()
+                .meta_version,
             2
         );
 
@@ -3105,8 +3553,10 @@ mod tests {
             ListingTableUrl::parse("mem://v4m2u/").unwrap(),
         )
         .with_listing_options(
-            datafusion::datasource::listing::ListingOptions::new(Arc::new(VixCoreFormat::new(None)))
-                .with_file_extension(".vix"),
+            datafusion::datasource::listing::ListingOptions::new(Arc::new(VixCoreFormat::new(
+                None,
+            )))
+            .with_file_extension(".vix"),
         )
         .with_schema(Arc::clone(&logical_schema));
         ctx_u
@@ -3123,8 +3573,8 @@ mod tests {
             .await
             .unwrap();
         store_u.reset();
-        let plan_u = push_v4_partial_agg_with_options(Arc::clone(&plan_u_base), Some(4), false)
-            .unwrap();
+        let plan_u =
+            push_v4_partial_agg_with_options(Arc::clone(&plan_u_base), Some(4), false).unwrap();
         let out_u = collect(plan_u, ctx_u.task_ctx()).await.unwrap();
         let (gets_u, bytes_u) = store_u.stats();
 
@@ -3145,8 +3595,10 @@ mod tests {
             ListingTableUrl::parse("mem://v4m2s/").unwrap(),
         )
         .with_listing_options(
-            datafusion::datasource::listing::ListingOptions::new(Arc::new(VixCoreFormat::new(None)))
-                .with_file_extension(".vix"),
+            datafusion::datasource::listing::ListingOptions::new(Arc::new(VixCoreFormat::new(
+                None,
+            )))
+            .with_file_extension(".vix"),
         )
         .with_schema(Arc::clone(&logical_schema));
         ctx_s
@@ -3163,8 +3615,8 @@ mod tests {
             .await
             .unwrap();
         store_s.reset();
-        let plan_s = push_v4_partial_agg_with_options(Arc::clone(&plan_s_base), Some(4), true)
-            .unwrap();
+        let plan_s =
+            push_v4_partial_agg_with_options(Arc::clone(&plan_s_base), Some(4), true).unwrap();
         let plan_s_str = displayable(plan_s.as_ref()).indent(true).to_string();
         assert!(
             plan_s_str.contains("V4PartialAggExec") && plan_s_str.contains("partitions=4"),
@@ -3214,8 +3666,10 @@ mod tests {
             ListingTableUrl::parse("mem://v4m1m2v3/").unwrap(),
         )
         .with_listing_options(
-            datafusion::datasource::listing::ListingOptions::new(Arc::new(VixCoreFormat::new(None)))
-                .with_file_extension(".vix"),
+            datafusion::datasource::listing::ListingOptions::new(Arc::new(VixCoreFormat::new(
+                None,
+            )))
+            .with_file_extension(".vix"),
         )
         .with_schema(Arc::clone(&logical_schema));
         ctx_mix
@@ -3282,8 +3736,10 @@ mod tests {
             ListingTableUrl::parse("mem://v4sel/").unwrap(),
         )
         .with_listing_options(
-            datafusion::datasource::listing::ListingOptions::new(Arc::new(VixCoreFormat::new(None)))
-                .with_file_extension(".vix"),
+            datafusion::datasource::listing::ListingOptions::new(Arc::new(VixCoreFormat::new(
+                None,
+            )))
+            .with_file_extension(".vix"),
         )
         .with_schema(logical_schema);
         ctx_sel
@@ -3385,8 +3841,7 @@ mod tests {
             Field::new("_source", DataType::Utf8View, false),
         ]));
 
-        let obj_path =
-            ObjPath::from("files/org1/logs/s1/2026/12/21/00/deleted_sliced_v4_test.vix");
+        let obj_path = ObjPath::from("files/org1/logs/s1/2026/12/21/00/deleted_sliced_v4_test.vix");
         let raw = Arc::new(InMemory::new());
         raw.put(&obj_path, v4_bytes.into()).await.unwrap();
         let store = CountingMemStore::new(Arc::clone(&raw));
@@ -3401,8 +3856,10 @@ mod tests {
             ListingTableUrl::parse("mem://v4notfound/files/org1/logs/s1/2026/12/21/00/").unwrap(),
         )
         .with_listing_options(
-            datafusion::datasource::listing::ListingOptions::new(Arc::new(VixCoreFormat::new(None)))
-                .with_file_extension(".vix"),
+            datafusion::datasource::listing::ListingOptions::new(Arc::new(VixCoreFormat::new(
+                None,
+            )))
+            .with_file_extension(".vix"),
         )
         .with_schema(logical_schema);
         ctx.register_table(
@@ -3430,7 +3887,10 @@ mod tests {
 
         let out = collect(sliced, ctx.task_ctx()).await.unwrap();
         let total_rows: usize = out.iter().map(RecordBatch::num_rows).sum();
-        assert_eq!(total_rows, 0, "externally deleted file must degrade to 0 groups");
+        assert_eq!(
+            total_rows, 0,
+            "externally deleted file must degrade to 0 groups"
+        );
         let (gets, _) = store.stats();
         assert_eq!(
             gets, 1,
@@ -3516,5 +3976,216 @@ mod tests {
             fresh_unloaded_bytes,
             "provably skippable cold file must not preload/decode column page tables into cache"
         );
+    }
+
+    #[tokio::test]
+    async fn v4_partial_agg_penetrates_exact_filter_and_supports_3_and_4_group_keys() {
+        use arrow::array::{Float64Array, Int64Array, StringArray};
+        use vortex_index::{VixOutput, VixV4WriteOptions, VixV4Writer};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("_timestamp", DataType::Int64, false),
+            Field::new("env", DataType::Utf8, true),
+            Field::new("region", DataType::Utf8, true),
+            Field::new("service", DataType::Utf8, true),
+            Field::new("status", DataType::Int64, true),
+            Field::new("msg", DataType::Utf8, true),
+            Field::new("latency", DataType::Float64, true),
+        ]));
+        let n = 16_384usize;
+        let ts: Vec<i64> = (0..n).map(|i| 1_700_000_000_000 + i as i64).collect();
+        let env: Vec<&str> = vec!["prod"; n];
+        let region: Vec<&str> = (0..n)
+            .map(|i| if i < 8192 { "ap-se-1" } else { "us-east-1" })
+            .collect();
+        let svc: Vec<String> = (0..n).map(|i| format!("svc-{}", i % 12)).collect();
+        let status: Vec<i64> = (0..n).map(|i| if i % 5 == 0 { 500 } else { 200 }).collect();
+        let msg: Vec<&str> = (0..n)
+            .map(|i| {
+                if i % 3 == 0 {
+                    "upstream timeout retrying"
+                } else {
+                    "request ok"
+                }
+            })
+            .collect();
+        let latency: Vec<f64> = (0..n).map(|i| (i % 100) as f64 + 0.5).collect();
+        let sources: Vec<String> = vec!["{}".to_string(); n];
+
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(ts)),
+                Arc::new(StringArray::from(env)),
+                Arc::new(StringArray::from(region)),
+                Arc::new(StringArray::from(svc)),
+                Arc::new(Int64Array::from(status)),
+                Arc::new(StringArray::from(msg)),
+                Arc::new(Float64Array::from(latency)),
+            ],
+        )
+        .unwrap();
+        let mut w = VixV4Writer::new(&schema, VixV4WriteOptions::default(), false).unwrap();
+        for off in (0..n).step_by(4096) {
+            w.push_batch(
+                batch.slice(off, 4096),
+                sources[off..off + 4096].to_vec(),
+                None,
+            )
+            .unwrap();
+        }
+        let VixOutput::Bytes(v4_bytes) = w.finish().unwrap().output else {
+            unreachable!();
+        };
+
+        // Second file with dtype drift on `status` (Utf8 instead of Int64) to prove
+        // `V4AggOutcome::Fallback` re-executes `fallback_filter` cleanly.
+        let drifted_schema = Arc::new(Schema::new(vec![
+            Field::new("_timestamp", DataType::Int64, false),
+            Field::new("env", DataType::Utf8, true),
+            Field::new("region", DataType::Utf8, true),
+            Field::new("service", DataType::Utf8, true),
+            Field::new("status", DataType::Utf8, true),
+            Field::new("msg", DataType::Utf8, true),
+            Field::new("latency", DataType::Float64, true),
+        ]));
+        let drifted_batch = RecordBatch::try_new(
+            drifted_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1_700_000_999_001, 1_700_000_999_002])),
+                Arc::new(StringArray::from(vec!["prod", "prod"])),
+                Arc::new(StringArray::from(vec!["ap-se-1", "ap-se-1"])),
+                Arc::new(StringArray::from(vec!["svc-0", "svc-1"])),
+                Arc::new(StringArray::from(vec!["200", "500"])),
+                Arc::new(StringArray::from(vec![
+                    "upstream timeout retrying",
+                    "upstream timeout retrying",
+                ])),
+                Arc::new(Float64Array::from(vec![10.0, 20.0])),
+            ],
+        )
+        .unwrap();
+        let mut wd =
+            VixV4Writer::new(&drifted_schema, VixV4WriteOptions::default(), false).unwrap();
+        wd.push_batch(drifted_batch, vec!["{}".into(); 2], None)
+            .unwrap();
+        let VixOutput::Bytes(drifted_bytes) = wd.finish().unwrap().output else {
+            unreachable!();
+        };
+
+        let store = Arc::new(InMemory::new());
+        store
+            .put(&ObjPath::from("f1.vix"), v4_bytes.into())
+            .await
+            .unwrap();
+        store
+            .put(&ObjPath::from("f2_drift.vix"), drifted_bytes.into())
+            .await
+            .unwrap();
+
+        let ctx = SessionContext::new_with_config(
+            datafusion::prelude::SessionConfig::new().with_target_partitions(2),
+        );
+        let url = ObjectStoreUrl::parse("mem://v4u6/").unwrap();
+        ctx.runtime_env()
+            .register_object_store(url.as_ref(), store as Arc<dyn ObjectStore>);
+        let cfg = datafusion::datasource::listing::ListingTableConfig::new(
+            ListingTableUrl::parse("mem://v4u6/").unwrap(),
+        )
+        .with_listing_options(
+            datafusion::datasource::listing::ListingOptions::new(Arc::new(VixCoreFormat::new(
+                None,
+            )))
+            .with_file_extension(".vix"),
+        )
+        .with_schema(schema);
+        ctx.register_table(
+            "t",
+            Arc::new(datafusion::datasource::listing::ListingTable::try_new(cfg).unwrap()),
+        )
+        .unwrap();
+
+        // 1. Exact FilterExec penetration (with dtype-drifted sibling file falling back cleanly)
+        let sql_filt = "SELECT service, COUNT(*) AS c, SUM(latency) AS sl \
+                        FROM t WHERE status = 200 AND msg LIKE '%timeout%' \
+                        GROUP BY service ORDER BY service";
+        let base_filt = crate::datafusion::vix_format::inject_vix_scan_pruning(
+            ctx.sql(sql_filt)
+                .await
+                .unwrap()
+                .create_physical_plan()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let rw_filt = push_v4_partial_agg(Arc::clone(&base_filt)).unwrap();
+        let rw_filt_str = displayable(rw_filt.as_ref()).indent(true).to_string();
+        assert!(
+            rw_filt_str.contains("V4PartialAggExec"),
+            "exact FilterExec should penetrate into V4PartialAggExec:\n{rw_filt_str}"
+        );
+        let base_out = collect(base_filt, ctx.task_ctx()).await.unwrap();
+        let rw_out = collect(rw_filt, ctx.task_ctx()).await.unwrap();
+        assert_eq!(
+            arrow::util::pretty::pretty_format_batches(&base_out)
+                .unwrap()
+                .to_string(),
+            arrow::util::pretty::pretty_format_batches(&rw_out)
+                .unwrap()
+                .to_string()
+        );
+
+        // 2. Inexact FilterExec (`!=` / `OR`) must NOT penetrate
+        let sql_inexact = "SELECT service, COUNT(*) FROM t WHERE status != 500 OR service = 'svc-1' GROUP BY service";
+        let base_inexact = ctx
+            .sql(sql_inexact)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let rw_inexact = push_v4_partial_agg(base_inexact).unwrap();
+        assert!(
+            !displayable(rw_inexact.as_ref())
+                .indent(true)
+                .to_string()
+                .contains("V4PartialAggExec"),
+            "inexact OR/!= FilterExec must refuse penetration"
+        );
+
+        // 3. 3-key and 4-key GROUP BY parity
+        for sql_multi in [
+            "SELECT env, region, service, COUNT(*) AS c, SUM(latency) AS sl \
+             FROM t GROUP BY env, region, service ORDER BY env, region, service",
+            "SELECT env, region, service, status, COUNT(*) AS c \
+             FROM t GROUP BY env, region, service, status ORDER BY env, region, service, status",
+        ] {
+            let base = ctx
+                .sql(sql_multi)
+                .await
+                .unwrap()
+                .create_physical_plan()
+                .await
+                .unwrap();
+            let rw = push_v4_partial_agg(Arc::clone(&base)).unwrap();
+            assert!(
+                displayable(rw.as_ref())
+                    .indent(true)
+                    .to_string()
+                    .contains("V4PartialAggExec"),
+                "expected V4PartialAggExec for {sql_multi}"
+            );
+            let b_out = collect(base, ctx.task_ctx()).await.unwrap();
+            let r_out = collect(rw, ctx.task_ctx()).await.unwrap();
+            assert_eq!(
+                arrow::util::pretty::pretty_format_batches(&b_out)
+                    .unwrap()
+                    .to_string(),
+                arrow::util::pretty::pretty_format_batches(&r_out)
+                    .unwrap()
+                    .to_string(),
+                "mismatch for {sql_multi}"
+            );
+        }
     }
 }

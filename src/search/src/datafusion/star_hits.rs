@@ -18,7 +18,8 @@ use std::collections::HashSet;
 use arrow::{
     array::{Array, AsArray},
     datatypes::{
-        Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+        Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type,
+        UInt64Type,
     },
     record_batch::RecordBatch,
 };
@@ -31,25 +32,40 @@ use super::{StarExpandStats, expand_star_source, expand_star_source_hits};
 
 fn supports_direct_star_hits(batch: &RecordBatch) -> bool {
     let mut names = HashSet::with_capacity(batch.num_columns());
-    batch.schema_ref().fields().iter().all(|field| {
-        names.insert(field.name())
-            && matches!(
-                field.data_type(),
+    batch
+        .schema_ref()
+        .fields()
+        .iter()
+        .zip(batch.columns())
+        .all(|(field, array)| {
+            if !names.insert(field.name()) {
+                return false;
+            }
+            match field.data_type() {
                 DataType::Null
-                    | DataType::Boolean
-                    | DataType::Int8
-                    | DataType::Int16
-                    | DataType::Int32
-                    | DataType::Int64
-                    | DataType::UInt8
-                    | DataType::UInt16
-                    | DataType::UInt32
-                    | DataType::UInt64
-                    | DataType::Utf8
-                    | DataType::LargeUtf8
-                    | DataType::Utf8View
-            )
-    })
+                | DataType::Boolean
+                | DataType::Int8
+                | DataType::Int16
+                | DataType::Int32
+                | DataType::Int64
+                | DataType::UInt8
+                | DataType::UInt16
+                | DataType::UInt32
+                | DataType::UInt64
+                | DataType::Utf8
+                | DataType::LargeUtf8
+                | DataType::Utf8View => true,
+                DataType::Float64 => {
+                    let a = array.as_primitive::<Float64Type>();
+                    if a.null_count() == 0 {
+                        a.values().iter().all(|v| v.is_finite())
+                    } else {
+                        (0..a.len()).all(|i| a.is_null(i) || a.value(i).is_finite())
+                    }
+                }
+                _ => false,
+            }
+        })
 }
 
 fn direct_string(array: &dyn Array, row: usize) -> Option<&str> {
@@ -72,6 +88,10 @@ fn direct_value(array: &dyn Array, row: usize) -> Value {
         DataType::UInt16 => Value::from(array.as_primitive::<UInt16Type>().value(row)),
         DataType::UInt32 => Value::from(array.as_primitive::<UInt32Type>().value(row)),
         DataType::UInt64 => Value::from(array.as_primitive::<UInt64Type>().value(row)),
+        DataType::Float64 => Value::Number(
+            serde_json::Number::from_f64(array.as_primitive::<Float64Type>().value(row))
+                .expect("validated finite Float64 star column"),
+        ),
         _ => Value::from(direct_string(array, row).expect("validated direct star column")),
     }
 }

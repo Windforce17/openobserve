@@ -28,7 +28,7 @@ use super::{
 };
 use crate::{
     TIMESTAMP_COL_NAME,
-    docs::ColumnBound,
+    docs::{BoundValue, ColumnBound},
     error::{Result, VixError},
     source::check_read_cancelled,
 };
@@ -304,6 +304,7 @@ pub struct V4AggTable {
     str1_null_gid: Option<usize>,
     gen1_map: HashMap<V4KeyVal, usize, GlobalState>,
     gen2_map: HashMap<(V4KeyVal, V4KeyVal), usize, GlobalState>,
+    gen_n_map: HashMap<Box<[V4KeyVal]>, usize, GlobalState>,
     key_heap_bytes: usize,
     /// Column-major group key vectors (`key_cols[k][group_id]`).
     pub key_cols: Vec<Vec<V4KeyVal>>,
@@ -320,6 +321,7 @@ impl V4AggTable {
             str1_null_gid: None,
             gen1_map: HashMap::with_hasher(GlobalState::default()),
             gen2_map: HashMap::with_hasher(GlobalState::default()),
+            gen_n_map: HashMap::with_hasher(GlobalState::default()),
             key_heap_bytes: 0,
             key_cols: (0..keys.len()).map(|_| Vec::new()).collect(),
             agg_cols: aggs.iter().map(V4AggColState::new_for_spec).collect(),
@@ -342,6 +344,8 @@ impl V4AggTable {
         self.gen1_map.shrink_to_fit();
         self.gen2_map.clear();
         self.gen2_map.shrink_to_fit();
+        self.gen_n_map.clear();
+        self.gen_n_map.shrink_to_fit();
         self.key_heap_bytes = 0;
         for col in &mut self.key_cols {
             col.clear();
@@ -357,7 +361,11 @@ impl V4AggTable {
         let map_bytes = self.str1_non_null.capacity()
             * (std::mem::size_of::<(Arc<str>, usize)>() + 8)
             + self.gen1_map.capacity() * (std::mem::size_of::<(V4KeyVal, usize)>() + 8)
-            + self.gen2_map.capacity() * (std::mem::size_of::<((V4KeyVal, V4KeyVal), usize)>() + 8);
+            + self.gen2_map.capacity() * (std::mem::size_of::<((V4KeyVal, V4KeyVal), usize)>() + 8)
+            + self.gen_n_map.capacity()
+                * (std::mem::size_of::<(Box<[V4KeyVal]>, usize)>()
+                    + self.key_count * std::mem::size_of::<V4KeyVal>()
+                    + 8);
         let key_vec_bytes: usize = self
             .key_cols
             .iter()
@@ -444,6 +452,21 @@ impl V4AggTable {
         self.key_cols[0].push(pair.0.clone());
         self.key_cols[1].push(pair.1.clone());
         self.gen2_map.insert(pair, gid);
+        gid
+    }
+
+    #[inline]
+    fn intern_gen_n(&mut self, keys: &[V4KeyVal], sink: &mut dyn V4F64Sink) -> usize {
+        if let Some(&gid) = self.gen_n_map.get(keys) {
+            return gid;
+        }
+        let gid = self.alloc_group(sink);
+        for (k_idx, val) in keys.iter().enumerate() {
+            self.key_heap_bytes += val.heap_bytes();
+            self.key_cols[k_idx].push(val.clone());
+        }
+        let boxed: Box<[V4KeyVal]> = keys.to_vec().into_boxed_slice();
+        self.gen_n_map.insert(boxed, gid);
         gid
     }
 
@@ -777,7 +800,7 @@ impl VixDocsV4 {
         f64_sink: &mut S,
         on_after_page: &mut dyn FnMut(&mut V4AggTable, &mut S) -> Result<()>,
     ) -> Result<V4AggOutcome> {
-        if query.keys.len() > 2 || table.key_count != query.keys.len() {
+        if query.keys.len() > 4 || table.key_count != query.keys.len() {
             return Ok(V4AggOutcome::Fallback);
         }
         let meta = &self.shared.meta;
@@ -846,7 +869,10 @@ impl VixDocsV4 {
         let mut bound_col_indices: Vec<(usize, usize, &ColumnBound)> = Vec::new();
         for b in query.column_bounds {
             match meta.find_column(&b.column) {
-                Some((idx, _)) => {
+                Some((idx, entry)) => {
+                    if !bound_matches_col_dtype(b, entry.dtype) {
+                        return Ok(V4AggOutcome::Fallback);
+                    }
                     let slot = add_needed(idx);
                     bound_col_indices.push((idx, slot, b));
                 }
@@ -1724,8 +1750,205 @@ fn resolve_page_grouping<'a>(
                 gids: gids_buf.as_slice(),
             }
         }
-        _ => unreachable!("keys.len() checked <= 2"),
+        n => {
+            let pages: Vec<Option<&DecodedColPage>> = (0..n)
+                .map(|k| key_local_slots[k].and_then(|s| decoded_cols[s].as_ref()))
+                .collect();
+            let const_keys: Vec<Option<V4KeyVal>> = pages
+                .iter()
+                .map(|&p| try_single_page_key(p, row_count))
+                .collect();
+            if const_keys.iter().all(Option::is_some) {
+                let vals: Vec<V4KeyVal> = const_keys.into_iter().map(Option::unwrap).collect();
+                let gid = table.intern_gen_n(&vals, f64_sink);
+                return PageGrouping::Single {
+                    gid,
+                    surviving_rows,
+                };
+            }
+            let var_indices: Vec<usize> = (0..n).filter(|&k| const_keys[k].is_none()).collect();
+            // Fast path 1: exactly one non-constant key and it is DictUtf8 -> reuse Dict1 directly!
+            if var_indices.len() == 1
+                && let Some(DecodedColPage::DictUtf8(view)) = pages[var_indices[0]]
+            {
+                let vk = var_indices[0];
+                let n_dict = view.dict_len();
+                let n_local = n_dict + 1;
+                local_counts_buf.clear();
+                local_counts_buf.resize(n_local, 0);
+                match local_sel {
+                    None => {
+                        for &c in &view.codes {
+                            let slot = if c == u32::MAX { n_dict } else { c as usize };
+                            local_counts_buf[slot] += 1;
+                        }
+                    }
+                    Some(rows) => {
+                        for &r in rows {
+                            let c = view.codes[r as usize];
+                            let slot = if c == u32::MAX { n_dict } else { c as usize };
+                            local_counts_buf[slot] += 1;
+                        }
+                    }
+                }
+                local_to_global_buf.clear();
+                local_to_global_buf.resize(n_local, usize::MAX);
+                let mut key_buf: Vec<V4KeyVal> = const_keys
+                    .iter()
+                    .map(|c| c.clone().unwrap_or(V4KeyVal::Null))
+                    .collect();
+                for slot in 0..n_local {
+                    if local_counts_buf[slot] > 0 {
+                        key_buf[vk] = if slot == n_dict {
+                            V4KeyVal::Null
+                        } else {
+                            V4KeyVal::Str(Arc::from(view.dict_value(slot)))
+                        };
+                        local_to_global_buf[slot] = table.intern_gen_n(&key_buf, f64_sink);
+                    }
+                }
+                return PageGrouping::Dict1 {
+                    view,
+                    local_to_global: local_to_global_buf.as_slice(),
+                    local_counts: local_counts_buf.as_slice(),
+                };
+            }
+            // Fast path 2: all non-constant keys are DictUtf8 with small Cartesian product (<=
+            // 4096).
+            let all_var_dict: Option<Vec<(usize, &DictPageView)>> = var_indices
+                .iter()
+                .map(|&k| match pages[k] {
+                    Some(DecodedColPage::DictUtf8(v)) => Some((k, v)),
+                    _ => None,
+                })
+                .collect();
+            if let Some(var_dicts) = all_var_dict {
+                let prod = var_dicts.iter().try_fold(1usize, |acc, (_, v)| {
+                    acc.checked_mul(v.dict_len() + 1).filter(|&p| p <= 4096)
+                });
+                if let Some(prod) = prod {
+                    local_to_global_buf.clear();
+                    local_to_global_buf.resize(prod, usize::MAX);
+                    gids_buf.clear();
+                    gids_buf.reserve(surviving_rows as usize);
+                    let mut key_buf: Vec<V4KeyVal> = const_keys
+                        .iter()
+                        .map(|c| c.clone().unwrap_or(V4KeyVal::Null))
+                        .collect();
+                    let mut resolve_tuple = |r: usize| {
+                        let mut pidx = 0usize;
+                        for &(_, v) in &var_dicts {
+                            let d = v.dict_len();
+                            let c = v.codes[r];
+                            let s = if c == u32::MAX { d } else { c as usize };
+                            pidx = pidx * (d + 1) + s;
+                        }
+                        let mut gid = local_to_global_buf[pidx];
+                        if gid == usize::MAX {
+                            for &(k, v) in &var_dicts {
+                                let c = v.codes[r];
+                                key_buf[k] = if c == u32::MAX {
+                                    V4KeyVal::Null
+                                } else {
+                                    V4KeyVal::Str(Arc::from(v.dict_value(c as usize)))
+                                };
+                            }
+                            gid = table.intern_gen_n(&key_buf, f64_sink);
+                            local_to_global_buf[pidx] = gid;
+                        }
+                        gids_buf.push(gid);
+                    };
+                    match local_sel {
+                        None => {
+                            for r in 0..row_count {
+                                resolve_tuple(r);
+                            }
+                        }
+                        Some(rows) => {
+                            for &r in rows {
+                                resolve_tuple(r as usize);
+                            }
+                        }
+                    }
+                    return PageGrouping::PerSurvivingRow {
+                        gids: gids_buf.as_slice(),
+                    };
+                }
+            }
+            // Pre-intern per-page DictUtf8 dictionary entries as `Arc<str>` once
+            // so multi-key lookups never allocate a new `Arc<str>` per row.
+            let dict_arcs: Vec<Option<Vec<Arc<str>>>> = pages
+                .iter()
+                .enumerate()
+                .map(|(k, p)| {
+                    if const_keys[k].is_some() {
+                        return None;
+                    }
+                    match p {
+                        Some(DecodedColPage::DictUtf8(view)) => Some(
+                            (0..view.dict_len())
+                                .map(|di| Arc::from(view.dict_value(di)))
+                                .collect(),
+                        ),
+                        _ => None,
+                    }
+                })
+                .collect();
+            gids_buf.clear();
+            gids_buf.reserve(surviving_rows as usize);
+            let mut key_buf: Vec<V4KeyVal> = Vec::with_capacity(n);
+            let mut push_row = |r: usize| {
+                key_buf.clear();
+                for k in 0..n {
+                    if let Some(cv) = &const_keys[k] {
+                        key_buf.push(cv.clone());
+                    } else if let (Some(DecodedColPage::DictUtf8(view)), Some(arcs)) =
+                        (pages[k], dict_arcs[k].as_ref())
+                    {
+                        let c = view.codes[r];
+                        if c == u32::MAX {
+                            key_buf.push(V4KeyVal::Null);
+                        } else {
+                            key_buf.push(V4KeyVal::Str(Arc::clone(&arcs[c as usize])));
+                        }
+                    } else {
+                        let kv = pages[k].map_or(V4KeyVal::Null, |p| p.key_val_at(r, keys[k].kind));
+                        key_buf.push(kv);
+                    }
+                }
+                gids_buf.push(table.intern_gen_n(&key_buf, f64_sink));
+            };
+            match local_sel {
+                None => {
+                    for r in 0..row_count {
+                        push_row(r);
+                    }
+                }
+                Some(rows) => {
+                    for &r in rows {
+                        push_row(r as usize);
+                    }
+                }
+            }
+            PageGrouping::PerSurvivingRow {
+                gids: gids_buf.as_slice(),
+            }
+        }
     }
+}
+
+#[inline]
+fn bound_matches_col_dtype(bound: &ColumnBound, dtype: ColDType) -> bool {
+    let check = |bv: &BoundValue| -> bool {
+        match bv {
+            BoundValue::I64(_) => matches!(dtype, ColDType::Int64 | ColDType::Int32),
+            BoundValue::U64(_) => matches!(dtype, ColDType::UInt64 | ColDType::UInt32),
+            BoundValue::F64(v) => v.is_finite() && dtype == ColDType::Float64,
+            BoundValue::Str(_) => dtype == ColDType::Utf8,
+        }
+    };
+    bound.min.as_ref().is_none_or(|(v, _)| check(v))
+        && bound.max.as_ref().is_none_or(|(v, _)| check(v))
 }
 
 #[inline]

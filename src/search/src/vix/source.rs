@@ -641,9 +641,7 @@ impl DecodeGate {
                     gate: Arc::clone(self),
                 });
             }
-            let _ = self
-                .released
-                .wait_for(&mut used, Duration::from_millis(50));
+            let _ = self.released.wait_for(&mut used, Duration::from_millis(50));
         }
     }
 }
@@ -1341,20 +1339,23 @@ fn spawn_ranges(
             drop(queue);
             // Each coalesced backend request gets its own count permit. There is
             // no outer batch permit that could deadlock subordinate admission.
-            let fetched: Vec<Bytes> = futures::stream::iter(physical.iter().cloned())
-                .map(|range| {
-                    physical_fetch(
-                        &backend,
-                        range,
-                        path,
-                        operation.as_ref(),
-                        Arc::clone(&reservation),
-                        timeout,
-                    )
+            let mut fetched_slots: Vec<Option<Bytes>> = vec![None; physical.len()];
+            let mut fetch_stream = futures::stream::iter(physical.iter().cloned().enumerate())
+                .map(|(idx, range)| {
+                    let backend = &backend;
+                    let op = operation.as_ref();
+                    let res = Arc::clone(&reservation);
+                    async move {
+                        let bytes = physical_fetch(backend, range, path, op, res, timeout).await?;
+                        Ok::<_, anyhow::Error>((idx, bytes))
+                    }
                 })
-                .buffered(64)
-                .try_collect()
-                .await?;
+                .buffer_unordered(64);
+            while let Some((idx, bytes)) = fetch_stream.try_next().await? {
+                fetched_slots[idx] = Some(bytes);
+            }
+            drop(fetch_stream);
+            let fetched: Vec<Bytes> = fetched_slots.into_iter().map(Option::unwrap).collect();
             let mut result = Vec::with_capacity(ranges.len());
             for range in &ranges {
                 if range.is_empty() {
@@ -2922,9 +2923,8 @@ mod tests {
         let cancelled = Arc::new(AtomicBool::new(false));
         let c_flag = Arc::clone(&cancelled);
         let gate_waiter = Arc::clone(&gate);
-        let waiter = std::thread::spawn(move || {
-            gate_waiter.acquire(&|| c_flag.load(Ordering::SeqCst))
-        });
+        let waiter =
+            std::thread::spawn(move || gate_waiter.acquire(&|| c_flag.load(Ordering::SeqCst)));
         std::thread::sleep(Duration::from_millis(15));
         cancelled.store(true, Ordering::SeqCst);
         let res = waiter.join().unwrap();
