@@ -43,6 +43,3 @@ zstd = { workspace = true, features = ["experimental"] }
 
 [dev-dependencies]
 rand.workspace = true
-# examples/source_read_probe.rs only: match the server global allocator, so that the
-# resident memory and the allocation cost it reports are those of a querier.
-mimalloc = { version = "0.1.48", features = ["v3"] }

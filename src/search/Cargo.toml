@@ -68,6 +68,4 @@ vortex_index.workspace = true
 vrl.workspace = true
 
 [dev-dependencies]
-# The allocator of the release binary, for the RSS numbers of examples/.
-mimalloc = { version = "0.1.48", features = ["v3"] }
 tempfile.workspace = true
