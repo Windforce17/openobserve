@@ -525,6 +525,7 @@ fn merge_ranges(ranges: impl Iterator<Item = Range<u64>>) -> Vec<Range<u64>> {
     merged
 }
 
+#[cfg(test)]
 fn coalesce_block_runs(
     runs: Vec<Range<u64>>,
     block_size: u64,
@@ -605,13 +606,18 @@ fn plan_ranges(
     // The next piece of a range starting at `pos`: `runs[*i]` is the first
     // run whose span ends after `pos` (fill runs are disjoint and sorted).
     let next_piece = |i: &mut usize, pos: &mut u64, end: u64| -> Piece {
+        while runs.get(*i).is_some_and(|(run, _)| run.end <= *pos) {
+            *i += 1;
+        }
         match runs.get(*i) {
             Some((run, bytes)) if run.start <= *pos => {
                 let piece_end = run.end.min(end);
                 let piece = Piece::Fill(
                     bytes.slice((*pos - run.start) as usize..(piece_end - run.start) as usize),
                 );
-                *i += 1;
+                if piece_end == run.end {
+                    *i += 1;
+                }
                 *pos = piece_end;
                 piece
             }
@@ -850,6 +856,11 @@ struct Bucket {
     /// Keys are added under the `index` write lock, in the critical section
     /// that takes their entry out; lock order is `index` then `unlinking`.
     unlinking: Arc<Mutex<HashMap<Arc<str>, usize>>>,
+    /// Per-bucket single-flight map (`(entry_ptr, block_idx) -> InflightRun`)
+    /// deduplicating concurrent cold misses with zero per-Entry memory overhead.
+    /// `InflightLeader` retains `Arc<Entry>` until all its keys are removed,
+    /// guaranteeing pointer identity cannot suffer ABA across eviction.
+    inflight: Arc<Mutex<HashMap<(usize, u64), Arc<InflightRun>>>>,
 }
 
 impl Bucket {
@@ -923,6 +934,81 @@ struct State {
     evicted: bool,
 }
 
+struct InflightRun {
+    run: Range<u64>,
+    notify: tokio::sync::Notify,
+    result: Mutex<Option<InflightResult>>,
+}
+
+#[derive(Clone)]
+enum InflightResult {
+    Ready { bytes: Bytes, object_size: u64 },
+    Aborted,
+}
+
+struct InflightLeader {
+    inflight: Arc<Mutex<HashMap<(usize, u64), Arc<InflightRun>>>>,
+    _entry: Arc<Entry>,
+    entry_id: usize,
+    slot: Arc<InflightRun>,
+    completed: bool,
+}
+
+impl InflightLeader {
+    fn run(&self) -> Range<u64> {
+        self.slot.run.clone()
+    }
+
+    fn finish(&mut self, outcome: InflightResult) {
+        if self.completed {
+            return;
+        }
+        self.completed = true;
+        {
+            let mut res = self.slot.result.lock();
+            *res = Some(outcome);
+        }
+        {
+            let mut map = self.inflight.lock();
+            for b in self.slot.run.clone() {
+                let k = (self.entry_id, b);
+                if map.get(&k).is_some_and(|cur| Arc::ptr_eq(cur, &self.slot)) {
+                    map.remove(&k);
+                }
+            }
+        }
+        self.slot.notify.notify_waiters();
+    }
+
+    fn complete(mut self, bytes: Bytes, object_size: u64) {
+        self.finish(InflightResult::Ready { bytes, object_size });
+    }
+
+    fn abort(mut self) {
+        self.finish(InflightResult::Aborted);
+    }
+}
+
+impl Drop for InflightLeader {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.finish(InflightResult::Aborted);
+        }
+    }
+}
+
+async fn wait_inflight(slot: &InflightRun) -> InflightResult {
+    loop {
+        let notified = slot.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if let Some(res) = slot.result.lock().clone() {
+            return res;
+        }
+        notified.await;
+    }
+}
+
 /// A file found at startup and scanned for adoption, with the open handle
 /// of the inode the scan read.
 struct Adoption {
@@ -959,6 +1045,7 @@ impl Entry {
     /// Contiguous runs of absent blocks over the union of `block_ranges`,
     /// treating `covered` (a run whose bytes the caller already holds) as
     /// present. Runs closer than the coalescing gap merge into one span.
+    #[cfg(test)]
     fn missing_runs(
         &self,
         block_ranges: &[Range<u64>],
@@ -982,6 +1069,92 @@ impl Entry {
         }
         drop(state);
         coalesce_block_runs(runs, self.block_size, max_gap_bytes)
+    }
+
+    /// Partition missing blocks into `(leaders, waits)` under per-entry single-flight:
+    /// blocks already being fetched by another task are returned in `waits`; unclaimed
+    /// missing blocks are coalesced, registered in `self.inflight`, and returned as
+    /// RAII [`InflightLeader`]s (auto-aborting on error or cancellation).
+    fn claim_missing_runs(
+        self: &Arc<Self>,
+        bucket_inflight: &Arc<Mutex<HashMap<(usize, u64), Arc<InflightRun>>>>,
+        block_ranges: &[Range<u64>],
+        covered: &[(Range<u64>, Bytes)],
+        max_gap_bytes: Option<u64>,
+    ) -> (Vec<InflightLeader>, Vec<Arc<InflightRun>>) {
+        let missing_blocks: Vec<u64> = {
+            let state = self.state.lock();
+            let mut out = Vec::new();
+            for range in merge_ranges(block_ranges.iter().cloned()) {
+                for block in range {
+                    if !is_set(&state.bits, block)
+                        && !covered.iter().any(|(c, _)| c.contains(&block))
+                    {
+                        out.push(block);
+                    }
+                }
+            }
+            out
+        };
+        if missing_blocks.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+
+        let entry_id = Arc::as_ptr(self) as usize;
+        let mut inflight = bucket_inflight.lock();
+        let mut waits: Vec<Arc<InflightRun>> = Vec::new();
+        let mut unclaimed: Vec<Range<u64>> = Vec::new();
+        for block in missing_blocks {
+            if let Some(existing) = inflight.get(&(entry_id, block)) {
+                if !waits.iter().any(|w| Arc::ptr_eq(w, existing)) {
+                    waits.push(Arc::clone(existing));
+                }
+            } else {
+                match unclaimed.last_mut() {
+                    Some(last) if last.end == block => last.end += 1,
+                    _ => unclaimed.push(block..block + 1),
+                }
+            }
+        }
+        let gap_blocks = max_gap_bytes
+            .unwrap_or(COALESCE_GAP_BYTES)
+            .div_ceil(self.block_size);
+        let mut coalesced: Vec<Range<u64>> = Vec::with_capacity(unclaimed.len());
+        for run in unclaimed {
+            let can_merge = coalesced.last().is_some_and(|last| {
+                run.start.saturating_sub(last.end) <= gap_blocks
+                    && (last.end..run.start).all(|b| {
+                        !inflight.contains_key(&(entry_id, b))
+                            && !covered.iter().any(|(c, _)| c.contains(&b))
+                    })
+            });
+            if can_merge {
+                coalesced.last_mut().unwrap().end = run.end;
+            } else {
+                coalesced.push(run);
+            }
+        }
+        let mut leaders = Vec::with_capacity(coalesced.len());
+        for run in coalesced {
+            let slot = Arc::new(InflightRun {
+                run: run.clone(),
+                notify: tokio::sync::Notify::new(),
+                result: Mutex::new(None),
+            });
+            for b in run {
+                inflight
+                    .entry((entry_id, b))
+                    .or_insert_with(|| Arc::clone(&slot));
+            }
+            leaders.push(InflightLeader {
+                inflight: Arc::clone(bucket_inflight),
+                _entry: Arc::clone(self),
+                entry_id,
+                slot,
+                completed: false,
+            });
+        }
+        (leaders, waits)
     }
 
     /// Mark `blocks` present after their bytes were written; returns the
@@ -1154,6 +1327,7 @@ impl BlockCache {
                     order: CacheStrategy::new(strategy),
                 }),
                 unlinking: Arc::new(Mutex::new(HashMap::new())),
+                inflight: Arc::new(Mutex::new(HashMap::new())),
             })
             .collect();
         let fills = FillQueue::new(fill_queue_bytes);
@@ -1379,6 +1553,8 @@ impl BlockCache {
         let bs = self.block_size;
         let mut fills: Vec<(Range<u64>, Bytes)> = Vec::new();
         let mut remote_bytes = 0u64;
+        let mut check_known_size: Option<u64> = None;
+        let mut created_cold = false;
         let entry = match self.get_entry(key) {
             Some(entry) => entry,
             None if known_object_size.is_some_and(|sz| sz > 0) => {
@@ -1393,42 +1569,11 @@ impl BlockCache {
                         remote_bytes: 0,
                     });
                 }
-                let cold_runs = coalesce_block_runs(
-                    merge_ranges(wanted.iter().map(|r| r.start / bs..r.end.div_ceil(bs))),
-                    bs,
-                    max_coalesce_gap_bytes,
-                );
-                let fetches: Vec<FetchFuture> = cold_runs
-                    .iter()
-                    .map(|run| fetch(run.start * bs..(run.end * bs).min(known_size)))
-                    .collect();
-                let results: Vec<Fetched> = futures::stream::iter(fetches)
-                    .buffered(FILL_CONCURRENCY)
-                    .try_collect()
-                    .await?;
-                let mut size_mismatch = false;
-                for (run, fetched) in cold_runs.into_iter().zip(results) {
-                    if fetched.object_size != known_size {
-                        size_mismatch = true;
-                        break;
-                    }
-                    let expected = (run.end * bs).min(known_size) - run.start * bs;
-                    if fetched.bytes.len() as u64 != expected {
-                        return Err(short_response(key, expected, fetched.bytes.len()));
-                    }
-                    remote_bytes += expected;
-                    fills.push((run, fetched.bytes));
-                }
-                if size_mismatch {
-                    log::warn!(
-                        "[BlockCache] {key} known_object_size={known_size} disagreed with remote; retrying unsized"
-                    );
-                    return Box::pin(self.read_through_many(key, requested, owner, fetch)).await;
-                }
                 match self.insert_or_get(key, known_size) {
                     Some(entry) => {
-                        if entry.object_size != known_size {
-                            fills.clear();
+                        if entry.object_size == known_size {
+                            check_known_size = Some(known_size);
+                            created_cold = true;
                         }
                         entry
                     }
@@ -1478,25 +1623,129 @@ impl BlockCache {
             .iter()
             .map(|r| r.start / bs..r.end.div_ceil(bs))
             .collect();
-        let missing = entry.missing_runs(&wanted_blocks, &fills, max_coalesce_gap_bytes);
-        if !missing.is_empty() {
-            // Futures are created eagerly: a lazy map over `&missing` held
-            // across the await makes this future's type non-spawnable.
-            let fetches: Vec<FetchFuture> = missing
-                .iter()
-                .map(|run| fetch(run.start * bs..(run.end * bs).min(object_size)))
+        let mut in_hand: Vec<(Range<u64>, Bytes)> = fills.clone();
+        let bucket_inflight = Arc::clone(&self.bucket(key).inflight);
+        let entry_id = Arc::as_ptr(&entry) as usize;
+        loop {
+            let (leaders, waits) = entry.claim_missing_runs(
+                &bucket_inflight,
+                &wanted_blocks,
+                &in_hand,
+                max_coalesce_gap_bytes,
+            );
+            if leaders.is_empty() && waits.is_empty() {
+                break;
+            }
+
+            // Eagerly construct leader fetch futures so `&entry`/`&fetch` do not
+            // make the returned future non-Send/non-spawnable.
+            let leader_futs: Vec<_> = leaders
+                .into_iter()
+                .map(|leader| {
+                    let run = leader.run();
+                    let byte_range = run.start * bs..(run.end * bs).min(object_size);
+                    let fut = fetch(byte_range);
+                    async move {
+                        match fut.await {
+                            Ok(fetched) => {
+                                if let Some(ks) = check_known_size
+                                    && fetched.object_size != ks
+                                {
+                                    leader.abort();
+                                    return Ok((run, None, true));
+                                }
+                                let expected = (run.end * bs).min(object_size) - run.start * bs;
+                                if fetched.bytes.len() as u64 != expected {
+                                    leader.abort();
+                                    return Err(short_response(key, expected, fetched.bytes.len()));
+                                }
+                                let bytes = fetched.bytes;
+                                leader.complete(bytes.clone(), fetched.object_size);
+                                Ok((run, Some((bytes, expected)), false))
+                            }
+                            Err(e) => {
+                                leader.abort();
+                                Err(e)
+                            }
+                        }
+                    }
+                })
                 .collect();
-            let results: Vec<Fetched> = futures::stream::iter(fetches)
-                .buffered(FILL_CONCURRENCY)
-                .try_collect()
-                .await?;
-            for (run, fetched) in missing.into_iter().zip(results) {
-                let expected = (run.end * bs).min(object_size) - run.start * bs;
-                if fetched.bytes.len() as u64 != expected {
-                    return Err(short_response(key, expected, fetched.bytes.len()));
+
+            let wait_fut = async {
+                let mut waited_ready: Vec<(Range<u64>, Bytes, u64)> = Vec::new();
+                let mut any_aborted = false;
+                let wait_results =
+                    futures::future::join_all(waits.iter().map(|s| wait_inflight(s))).await;
+                for (slot, res) in waits.into_iter().zip(wait_results) {
+                    match res {
+                        InflightResult::Ready {
+                            bytes,
+                            object_size: rem_sz,
+                        } => {
+                            waited_ready.push((slot.run.clone(), bytes, rem_sz));
+                        }
+                        InflightResult::Aborted => {
+                            any_aborted = true;
+                        }
+                    }
                 }
-                remote_bytes += expected;
-                fills.push((run, fetched.bytes));
+                (waited_ready, any_aborted)
+            };
+
+            let leader_fut = futures::stream::iter(leader_futs)
+                .buffer_unordered(FILL_CONCURRENCY)
+                .try_collect::<Vec<_>>();
+
+            let (leader_res, (waited_ready, any_aborted)) =
+                futures::future::join(leader_fut, wait_fut).await;
+
+            let leader_items = match leader_res {
+                Ok(items) => items,
+                Err(e) => {
+                    if created_cold
+                        && entry.state.lock().present_bytes == 0
+                        && !bucket_inflight.lock().keys().any(|&(eid, _)| eid == entry_id)
+                    {
+                        self.drop_entry(&entry);
+                    }
+                    return Err(e);
+                }
+            };
+
+            let mut size_mismatch = false;
+            for (run, data_opt, mismatch) in leader_items {
+                if mismatch {
+                    size_mismatch = true;
+                    break;
+                }
+                if let Some((bytes, expected)) = data_opt {
+                    remote_bytes += expected;
+                    fills.push((run.clone(), bytes.clone()));
+                    in_hand.push((run, bytes));
+                }
+            }
+            if !size_mismatch {
+                for (run, bytes, rem_sz) in waited_ready {
+                    if let Some(ks) = check_known_size
+                        && rem_sz != ks
+                    {
+                        size_mismatch = true;
+                        break;
+                    }
+                    in_hand.push((run, bytes));
+                }
+            }
+            if size_mismatch {
+                let ks = check_known_size.unwrap_or(object_size);
+                log::warn!(
+                    "[BlockCache] {key} known_object_size={ks} disagreed with remote; retrying unsized"
+                );
+                self.drop_entry(&entry);
+                return Box::pin(self.read_through_many(key, requested, owner, fetch)).await;
+            }
+            if !any_aborted {
+                break;
             }
         }
         let wanted_block_count: u64 = merge_ranges(wanted_blocks.iter().cloned())
@@ -1533,7 +1782,7 @@ impl BlockCache {
         // and the file's present blocks - never from a fill read back out of
         // the file: the fills are written behind this read (if at all), so
         // the file still has a hole where one has not landed.
-        let plans = plan_ranges(&ranges, &fills, bs, object_size);
+        let plans = plan_ranges(&ranges, &in_hand, bs, object_size);
         // Hand the fetched runs to the fill writers before the local read so
         // the write overlaps it. Over the queue budget the job is dropped:
         // the blocks stay absent and a later reader fetches them again.
@@ -4526,5 +4775,209 @@ mod tests {
         );
         assert_eq!(reloaded.load().await.unwrap(), 1);
         assert_eq!(reloaded.stats().1, expected_used);
+    }
+
+    #[tokio::test]
+    async fn concurrent_cold_miss_singleflight_deduplicates_remote_gets() {
+        let dir = tempfile::tempdir().unwrap();
+        let bs: u64 = 4096;
+        let object_size = 8 * bs;
+        let cache = BlockCache::new_with_direct_io(
+            dir.path().to_path_buf(),
+            bs,
+            1 << 20,
+            bs,
+            "lru",
+            2,
+            1 << 20,
+            false,
+        );
+        let remote = Remote::new(object_size as usize);
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let cache = Arc::clone(&cache);
+            let remote = remote.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                let fetch = move |r: Range<u64>| -> FetchFuture {
+                    let inner = remote.fetcher()(r);
+                    Box::pin(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        inner.await
+                    })
+                };
+                barrier.wait().await;
+                cache
+                    .read_through_many_sized(
+                        "files/o/logs/s/2026/01/01/00/sf.vix",
+                        &[100..2000, (4 * bs + 50)..(5 * bs - 50)],
+                        Some(object_size),
+                        Some(0),
+                        None,
+                        &fetch,
+                    )
+                    .await
+                    .unwrap()
+            }));
+        }
+        for h in handles {
+            let res = h.await.unwrap();
+            assert_eq!(res.bytes[0], remote.data.slice(100..2000));
+            assert_eq!(
+                res.bytes[1],
+                remote.data.slice((4 * bs + 50) as usize..(5 * bs - 50) as usize)
+            );
+        }
+        assert_eq!(
+            remote.calls.load(Ordering::Relaxed),
+            2,
+            "8 concurrent cold readers requesting 2 distant blocks must issue exactly 2 remote GETs"
+        );
+    }
+
+    #[tokio::test]
+    async fn singleflight_leader_cancellation_wakes_waiter_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let bs: u64 = 4096;
+        let object_size = 4 * bs;
+        let cache = BlockCache::new_with_direct_io(
+            dir.path().to_path_buf(),
+            bs,
+            1 << 20,
+            bs,
+            "lru",
+            1,
+            1 << 20,
+            false,
+        );
+        let remote = Remote::new(object_size as usize);
+        let leader_entered = Arc::new(tokio::sync::Notify::new());
+        let never_release = Arc::new(tokio::sync::Notify::new());
+
+        let c1 = Arc::clone(&cache);
+        let le = Arc::clone(&leader_entered);
+        let nr = Arc::clone(&never_release);
+        let leader_task = tokio::spawn(async move {
+            let fetch = move |_r: Range<u64>| -> FetchFuture {
+                let le = Arc::clone(&le);
+                let nr = Arc::clone(&nr);
+                Box::pin(async move {
+                    le.notify_one();
+                    nr.notified().await;
+                    unreachable!()
+                })
+            };
+            let _ = c1
+                .read_through_many_sized(
+                    "files/o/logs/s/2026/01/01/00/cancel.vix",
+                    &[0..1000],
+                    Some(object_size),
+                    Some(0),
+                    None,
+                    &fetch,
+                )
+                .await;
+        });
+        leader_entered.notified().await;
+
+        let c2 = Arc::clone(&cache);
+        let r2 = remote.clone();
+        let waiter_task = tokio::spawn(async move {
+            let fetch = r2.fetcher();
+            c2.read_through_many_sized(
+                "files/o/logs/s/2026/01/01/00/cancel.vix",
+                &[0..1000],
+                Some(object_size),
+                Some(0),
+                None,
+                &fetch,
+            )
+            .await
+            .unwrap()
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        leader_task.abort();
+        let res = tokio::time::timeout(std::time::Duration::from_secs(5), waiter_task)
+            .await
+            .expect("waiter must not hang after leader cancellation")
+            .unwrap();
+        assert_eq!(res.bytes[0], remote.data.slice(0..1000));
+    }
+
+    #[tokio::test]
+    async fn singleflight_does_not_coalesce_across_inflight_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let bs: u64 = 4096;
+        let object_size = 4 * bs;
+        let cache = BlockCache::new_with_direct_io(
+            dir.path().to_path_buf(),
+            bs,
+            1 << 20,
+            bs,
+            "lru",
+            1,
+            1 << 20,
+            false,
+        );
+        let remote = Remote::new(object_size as usize);
+        let leader_entered = Arc::new(tokio::sync::Notify::new());
+        let release_leader = Arc::new(tokio::sync::Notify::new());
+
+        let c1 = Arc::clone(&cache);
+        let r1 = remote.clone();
+        let le = Arc::clone(&leader_entered);
+        let rl = Arc::clone(&release_leader);
+        let t1 = tokio::spawn(async move {
+            let fetch = move |r: Range<u64>| -> FetchFuture {
+                let inner = r1.fetcher()(r);
+                let le = Arc::clone(&le);
+                let rl = Arc::clone(&rl);
+                Box::pin(async move {
+                    le.notify_one();
+                    rl.notified().await;
+                    inner.await
+                })
+            };
+            c1.read_through_many_sized(
+                "files/o/logs/s/2026/01/01/00/gap.vix",
+                &[bs..(2 * bs)],
+                Some(object_size),
+                Some(2 * bs),
+                None,
+                &fetch,
+            )
+            .await
+            .unwrap()
+        });
+        leader_entered.notified().await;
+
+        let c2 = Arc::clone(&cache);
+        let r2 = remote.clone();
+        let t2 = tokio::spawn(async move {
+            let fetch = r2.fetcher();
+            c2.read_through_many_sized(
+                "files/o/logs/s/2026/01/01/00/gap.vix",
+                &[0..(3 * bs)],
+                Some(object_size),
+                Some(2 * bs),
+                None,
+                &fetch,
+            )
+            .await
+            .unwrap()
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        release_leader.notify_one();
+
+        let res1 = t1.await.unwrap();
+        let res2 = t2.await.unwrap();
+        assert_eq!(res1.bytes[0], remote.data.slice(bs as usize..(2 * bs) as usize));
+        assert_eq!(res2.bytes[0], remote.data.slice(0..(3 * bs) as usize));
+        assert_eq!(
+            remote.calls.load(Ordering::Relaxed),
+            3,
+            "block 1 must not be re-fetched when coalescing blocks 0 and 2 around inflight block 1"
+        );
     }
 }
